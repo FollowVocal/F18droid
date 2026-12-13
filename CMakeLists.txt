@@ -52,6 +52,8 @@ add_executable(ikernel
   ${CMAKE_CURRENT_BINARY_DIR}/wallpaper_jpeg.S
 )
 target_include_directories(ikernel PRIVATE kernel)
+set_source_files_properties(kernel/wallpaper_jpeg.cpp
+  PROPERTIES COMPILE_DEFINITIONS IDROID_EMBEDDED_WALLPAPER_JPEG)
 target_link_options(ikernel PRIVATE -static)
 
 # The wallpaper encoder runs under the guest's ABI. Link its freestanding code

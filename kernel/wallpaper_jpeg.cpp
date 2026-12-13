@@ -2,6 +2,8 @@
 
 #include "wallpaper_jpeg.h"
 
+#ifdef IDROID_EMBEDDED_WALLPAPER_JPEG
+
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -115,3 +117,16 @@ void install(const char* path) {
 }
 
 }  // namespace idroid::wallpaper_jpeg
+
+#else
+
+namespace idroid::wallpaper_jpeg {
+
+// Firmware-free host tests compile the kernel sources without the embedded encoder.
+void load_metadata(const char*) {}
+bool applies(const char*) { return false; }
+void install(const char*) {}
+
+}  // namespace idroid::wallpaper_jpeg
+
+#endif
