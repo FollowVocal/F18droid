@@ -70,11 +70,11 @@ else()
 endif()
 add_custom_command(OUTPUT "${wallpaper_bin}"
   COMMAND "${CMAKE_C_COMPILER}" ${wallpaper_cflags}
-    -O2 -ffreestanding -fno-stack-protector -fno-jump-tables
+    -O2 -ffreestanding -ffixed-x18 -fno-stack-protector -fno-jump-tables
     -nostdlib -static
     -Wl,-e,export_layer -Wl,--no-undefined "${wallpaper_src}" -o "${wallpaper_elf}"
   COMMAND "${CMAKE_OBJCOPY}" -O binary --only-section=.text "${wallpaper_elf}" "${wallpaper_bin}"
-  DEPENDS "${wallpaper_src}"
+  DEPENDS "${wallpaper_src}" "${CMAKE_CURRENT_SOURCE_DIR}/guest/wallpaper/jpeg_abi.h"
   VERBATIM)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/wallpaper_jpeg.S" CONTENT
 ".section .rodata

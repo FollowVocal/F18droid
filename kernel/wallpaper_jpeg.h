@@ -4,6 +4,7 @@
 
 namespace idroid::wallpaper_jpeg {
 
+void load_metadata(const char* cache_dir);
 bool applies(const char* path);
 void install(const char* path);
 
