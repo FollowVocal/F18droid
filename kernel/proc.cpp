@@ -205,7 +205,9 @@ int guest_env(const char* gpath, const char** out) {
         replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
       if (!replaced) out[n++] = g_guest_env[i];
     }
-  if (wallpaper_jpeg::applies(gpath)) {
+  // A host test links this file without the encoder, which is a guest object built only for the
+  // device: the reference is weak, so the call is skipped where the encoder is absent.
+  if (wallpaper_jpeg::applies && wallpaper_jpeg::applies(gpath)) {
     out[n++] = "CI_LOSSLESS_COMPRESSED_INTERMEDIATES=0";
     out[n++] = "CI_LOSSY_COMPRESSED_INTERMEDIATES=0";
   }
