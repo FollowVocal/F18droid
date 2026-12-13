@@ -299,6 +299,12 @@ var launchdDisabledLabels = []string{
 //	com.apple.jetpackassetd: the App Store's. It looks up com.apple.xpc.amsaccountsd as it
 //	opens, and with these disabled the lookup fails ("No such process") and the store shows
 //	only that it cannot connect (issue #804). They start only when asked for.
+//	com.apple.duetexpertd: Settings' and the Lock Screen's wallpaper gallery (Add New
+//	Wallpaper) is the poster suggestions it serves: with the daemon gone the gallery waits on
+//	its spinner for good (issue #847).
+//	com.apple.mobileassetd: duetexpertd has it make the data vault of its
+//	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
+//	mobileassetd duetexpertd ends on a breakpoint each time it starts.
 var launchdReenabledLabels = []string{
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
@@ -322,6 +328,8 @@ var launchdReenabledLabels = []string{
 	"com.apple.appstored",
 	"com.apple.itunesstored",
 	"com.apple.jetpackassetd",
+	"com.apple.duetexpertd",
+	"com.apple.mobileassetd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
