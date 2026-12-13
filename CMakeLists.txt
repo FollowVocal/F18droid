@@ -59,10 +59,19 @@ target_link_options(ikernel PRIVATE -static)
 set(wallpaper_src "${CMAKE_CURRENT_SOURCE_DIR}/guest/wallpaper/jpeg_layer.c")
 set(wallpaper_elf "${CMAKE_CURRENT_BINARY_DIR}/wallpaper_jpeg.elf")
 set(wallpaper_bin "${CMAKE_CURRENT_BINARY_DIR}/wallpaper_jpeg.bin")
+set(wallpaper_cflags)
+if(CMAKE_C_COMPILER_TARGET)
+  list(APPEND wallpaper_cflags "--target=${CMAKE_C_COMPILER_TARGET}")
+endif()
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  list(APPEND wallpaper_cflags -fno-tree-vectorize -fno-tree-slp-vectorize)
+else()
+  list(APPEND wallpaper_cflags -fno-vectorize -fno-slp-vectorize)
+endif()
 add_custom_command(OUTPUT "${wallpaper_bin}"
-  COMMAND "${CMAKE_C_COMPILER}" --target=aarch64-linux-android33
+  COMMAND "${CMAKE_C_COMPILER}" ${wallpaper_cflags}
     -O2 -ffreestanding -fno-stack-protector -fno-jump-tables
-    -fno-vectorize -fno-slp-vectorize -nostdlib -static
+    -nostdlib -static
     -Wl,-e,export_layer -Wl,--no-undefined "${wallpaper_src}" -o "${wallpaper_elf}"
   COMMAND "${CMAKE_OBJCOPY}" -O binary --only-section=.text "${wallpaper_elf}" "${wallpaper_bin}"
   DEPENDS "${wallpaper_src}"
