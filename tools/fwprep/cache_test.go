@@ -483,3 +483,66 @@ func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 		t.Fatal("saveAppsRestore wrote apps restore file for non-GPU-restorable macOS cache")
 	}
 }
+
+func TestWallpaperMetadataPreparationPaths(t *testing.T) {
+	cache := make([]byte, 0x200)
+	copy(cache, "dyld_v1  arm64e")
+	copy(cache[0x58:], []byte{
+		0x20, 0x31, 0xcc, 0x2c, 0xa3, 0x38, 0x37, 0x4f,
+		0xac, 0x86, 0xd0, 0x4d, 0x7e, 0x4b, 0x2b, 0x5c,
+	})
+	writeCache := func(dir string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), cache, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readMetadata := func(dir string) []byte {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(dir, wallpaperCacheMetadata))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	fresh, patchOnly, upgrade := t.TempDir(), t.TempDir(), t.TempDir()
+	upgradeCache := filepath.Join(upgrade, "private/preboot/Cryptexes/OS", iosCacheDir)
+	for _, dir := range []string{fresh, patchOnly, upgradeCache} {
+		writeCache(dir)
+	}
+	if err := prepareCache(fresh, Options{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := patchCache(patchOnly); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshWallpaperCacheMetadata(upgrade); err != nil {
+		t.Fatal(err)
+	}
+	want := readMetadata(fresh)
+	if len(want) != 264 || string(want[:8]) != "IDRJPEG1" ||
+		le.Uint64(want[32:]) != 0x1b41a920c || le.Uint32(want[248:]) != 0xf0165188 {
+		t.Fatalf("unexpected process patch metadata: %x", want)
+	}
+	for _, dir := range []string{patchOnly, upgradeCache} {
+		if got := readMetadata(dir); string(got) != string(want) {
+			t.Fatalf("%s produced different metadata", dir)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+		if err != nil || string(got) != string(cache) {
+			t.Fatalf("%s cache changed: %v", dir, err)
+		}
+	}
+	cache[0x58] ^= 1
+	other := t.TempDir()
+	writeCache(other)
+	if err := patchCache(other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(other, wallpaperCacheMetadata)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected metadata for another cache: %v", err)
+	}
+}
