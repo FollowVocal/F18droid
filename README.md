@@ -48,7 +48,7 @@ release binaries in this repository.
 
 The actual GPU changes are present in **both** forms: the applied source snapshots under
 `third_party/` and the patch series under `gpu/patches/metal2vulkan/` (48 patches) and
-`gpu/patches/reims-vgpu/` (prepare step + 28 patches). See [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)
+`gpu/patches/reims-vgpu/` (prepare step + numbered patches, with exact R114 subset noted in `SOURCE-MAPPING.md`). See [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)
 for exact commit and patch correspondence.
 
 ## Build and development

@@ -58,9 +58,14 @@ git remote add upstream https://github.com/tiann/iDroid.git
   `gpu/patches/metal2vulkan/`). `third_party/metal2vulkan/Cargo.lock` is the lockfile
   from the R114 build (upstream `.gitignore` normally ignores `Cargo.lock`, so it is
   included explicitly here for dependency pinning).
-- **reims-vgpu**: `third_party/reims-vgpu/` is upstream `abc5591f` with
-  `gpu/patches/reims-vgpu/prepare.sh` and the 28 patches in
-  `gpu/patches/reims-vgpu/` already applied.
+- **reims-vgpu**: `third_party/reims-vgpu/` is the exact R114 source snapshot:
+  upstream `abc5591f` after `gpu/patches/reims-vgpu/prepare.sh` (`android-as-linux.py`),
+  patches `0001`–`0023`, patch `0028`, and the five-file worktree-local diagnostic delta
+  in `gpu/patches/reims-vgpu-r114-diag.diff` (verified by tree diff). Patches
+  `0024`–`0027` are retained in `gpu/patches/reims-vgpu/` as part of the R114 main-repo
+  patch series but were **not** applied in the R114 working snapshot; `gpu-sources.sh`
+  applying all 28 patches therefore produces a different tree and is not an exact R114
+  reproduction.
 - **Driver target**: `libadrenotools` and Mesa Turnip are listed in `gpu/sources.lock`
   as optional inputs for `scripts/build-gpu.sh driver`. They are **not** part of the
   R114 APK and are not vendored here; if you build or distribute a driver target, add
@@ -74,9 +79,14 @@ mkdir -p work/src
 cp -a third_party/metal2vulkan work/src/metal2vulkan
 cp -a third_party/reims-vgpu work/src/reims-vgpu
 
-# Alternative (network required; reproduces the pins + patches into work/src):
-# scripts/gpu-sources.sh reims-vgpu metal2vulkan
-```
+# Alternative for metal2vulkan (network required; 48 patches reproduce 9eefd45):
+# scripts/gpu-sources.sh metal2vulkan
+
+# For exact R114 reims-vgpu reconstruction from upstream instead of the vendored
+# snapshot: clone abc5591f, run gpu/patches/reims-vgpu/prepare.sh, apply patches
+# 0001-0023 and 0028, then `git apply gpu/patches/reims-vgpu-r114-diag.diff`.
+# (`scripts/gpu-sources.sh reims-vgpu` currently applies all 28 patches and is NOT
+# identical to the R114 snapshot; see SOURCE-MAPPING.md.)
 
 `work/` and `build/` are local build directories and are ignored by Git.
 
@@ -133,7 +143,7 @@ The Guest installer itself and its runtime behaviour are unchanged.
 | `libidroidpanel.so` | `app/jni/display.c` | `scripts/build-apk.sh` |
 | `libidroidrelay.so` | `tools/display-relay.c` | `scripts/build-apk.sh` |
 | `libgpuhost.so` | `gpu/host/` + `third_party/reims-vgpu` + `third_party/metal2vulkan` | `scripts/build-gpu.sh host` |
-| `libreims_vgpu.so`, `libreims_vgpu_compile.so` | `third_party/reims-vgpu` + `gpu/patches/reims-vgpu/` | `scripts/build-gpu.sh lib` |
+| `libreims_vgpu.so`, `libreims_vgpu_compile.so` | `third_party/reims-vgpu` (exact R114 snapshot) + `gpu/patches/reims-vgpu/` | `scripts/build-gpu.sh lib` |
 | `assets/gpu/reims-graphics.bundle/*` | `third_party/reims-vgpu/guest/bundle` + `gpu/bundle/compat/` | `scripts/build-gpu.sh bundle` |
 | `libfwprep.so` | `tools/fwprep/` | `scripts/build-fwprep.sh android` |
 | `assets/camera/ISP.mediacapture` | `guest/camera/` | `scripts/build-camera.sh` |

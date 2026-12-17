@@ -146,8 +146,8 @@ No standalone `hacktivation`/`activation` patch file or secret credential was fo
 - **metal2vulkan**: GPL-2.0-or-later OR LGPL-3.0-or-later; full source snapshot
   `third_party/metal2vulkan/`, patch series `gpu/patches/metal2vulkan/`, license texts
   `licenses/metal2vulkan/`.
-- **reims-vgpu**: GPL-2.0-or-later OR LGPL-3.0-or-later; full patched source snapshot
-  `third_party/reims-vgpu/`, prepare/patches `gpu/patches/reims-vgpu/`, license texts
+- **reims-vgpu**: GPL-2.0-or-later OR LGPL-3.0-or-later; exact R114 source snapshot
+  `third_party/reims-vgpu/`, prepare/patches `gpu/patches/reims-vgpu/` and diagnostic delta `gpu/patches/reims-vgpu-r114-diag.diff`, license texts
   `licenses/reims-vgpu/` and `third_party/reims-vgpu/LICENSES/`.
 - **Go standard library/modules**: license notices from the R114 APK build are in
   `licenses/GO-NOTICES.txt`; versions pinned in `tools/fwprep/go.mod` / `go.sum`.

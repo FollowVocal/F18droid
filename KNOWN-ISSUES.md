@@ -52,9 +52,14 @@ known limits and unverified areas.
 
 - The repository contains **no APK**, no firmware and no Apple system image. No public
   APK download or GitHub Release is provided.
-- `third_party/reims-vgpu/` is a patched working snapshot. The patch series is in
-  `gpu/patches/reims-vgpu/`; re-applying patches to a newer upstream commit is not
-  guaranteed to apply cleanly without review.
+- `third_party/reims-vgpu/` is the exact R114 working snapshot. Its exact composition
+  is upstream `abc5591f` + prepare + patches `0001`–`0023` + `0028` + the five-file
+  diagnostic delta in `gpu/patches/reims-vgpu-r114-diag.diff`; patches `0024`–`0027`
+  are preserved in the main patch directory but were not applied in the snapshot.
+  `scripts/gpu-sources.sh reims-vgpu` applies all 28 patches and is therefore not an
+  exact R114 reproduction; use the vendored snapshot or the documented sequence.
+- Re-applying patches to a newer upstream commit is not guaranteed to apply cleanly
+  without review.
 - `third_party/metal2vulkan/Cargo.lock` is included even though upstream ignores
   `Cargo.lock`; it records the R114 dependency resolution and is not a claim that future
   `cargo update` runs are forbidden.

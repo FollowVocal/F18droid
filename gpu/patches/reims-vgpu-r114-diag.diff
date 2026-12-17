@@ -1,0 +1,581 @@
+R114 worktree-local diagnostic delta for reims-vgpu.
+Apply with: git apply gpu/patches/reims-vgpu-r114-diag.diff
+This captures the five files' R114 snapshot delta not present in patches 0001-0023 or 0028.
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -892,7 +892,131 @@
+             );
+             surface_cache::CacheLayout::Unknown
+         }
++    }
++}
++
++/// The refreshes of the host's screen (DIAG): how many there were, and how many drew the scanout.
++pub(crate) fn refresh_present(drew: bool) {
++    struct Refreshes {
++        since: std::time::Instant,
++        all: u64,
++        drew: u64,
++    }
++    static REFRESHES: OnceLock<std::sync::Mutex<Refreshes>> = OnceLock::new();
++    let refreshes = REFRESHES.get_or_init(|| {
++        std::sync::Mutex::new(Refreshes {
++            since: std::time::Instant::now(),
++            all: 0,
++            drew: 0,
++        })
++    });
++    let mut refreshes = refreshes.lock().unwrap_or_else(|e| e.into_inner());
++    refreshes.all += 1;
++    if drew {
++        refreshes.drew += 1;
++    }
++    if refreshes.since.elapsed() < std::time::Duration::from_secs(2) {
++        return;
++    }
++    log::warn!(
++        target: "reims_vgpu::graphics",
++        "DIAGR refreshes={} drew={}",
++        refreshes.all,
++        refreshes.drew
++    );
++    refreshes.since = std::time::Instant::now();
++    refreshes.all = 0;
++    refreshes.drew = 0;
++}
++
++/// The presents the guest made, by the display and the IOSurface they name (DIAG).
++pub(crate) fn present_called(display: u32, surface: u32) {
++    struct Calls {
++        since: std::time::Instant,
++        calls: u64,
++        by: std::collections::BTreeMap<(u32, u32), u64>,
++    }
++    static CALLS: OnceLock<std::sync::Mutex<Calls>> = OnceLock::new();
++    let calls = CALLS.get_or_init(|| {
++        std::sync::Mutex::new(Calls {
++            since: std::time::Instant::now(),
++            calls: 0,
++            by: Default::default(),
++        })
++    });
++    let mut calls = calls.lock().unwrap_or_else(|e| e.into_inner());
++    calls.calls += 1;
++    *calls.by.entry((display, surface)).or_default() += 1;
++    if calls.since.elapsed() < std::time::Duration::from_secs(2) {
++        return;
++    }
++    log::warn!(target: "reims_vgpu::graphics", "DIAGC presents={} by={:?}", calls.calls, calls.by);
++    let now = std::time::Instant::now();
++    calls.since = now;
++    calls.calls = 0;
++    calls.by.clear();
++}
++
++/// The presents of an IOSurface the decoder could not show, by display and surface (DIAG).
++pub(crate) fn present_missed(display: u32, surface: u32) {
++    log::warn!(target: "reims_vgpu::graphics", "DIAGM present not shown display={display} surface={surface}");
++}
++
++/// What the presents' writer lists held (DIAG): how many presents there were, how many named no
++/// writer at all (a present shown without waiting for any command buffer), and which lists they
++/// named. Logged every [`PRESENT_DIAG_EVERY`], so that the flash's frame can be found by shape
++/// where the recording's clock and the log's cannot be tied together.
++fn present_writers_seen(surface: u32, named: bool, writers: &[RgfxSurfaceWriter]) {
++    struct Seen {
++        since: std::time::Instant,
++        presents: u64,
++        empty: u64,
++        unnamed: u64,
++        lists: std::collections::BTreeMap<Vec<(u64, u64)>, u64>,
++        surfaces: std::collections::BTreeMap<u32, u64>,
++    }
++    const PRESENT_DIAG_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
++    static SEEN: OnceLock<std::sync::Mutex<Seen>> = OnceLock::new();
++    let seen = SEEN.get_or_init(|| {
++        std::sync::Mutex::new(Seen {
++            since: std::time::Instant::now(),
++            presents: 0,
++            empty: 0,
++            unnamed: 0,
++            lists: Default::default(),
++            surfaces: Default::default(),
++        })
++    });
++    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
++    seen.presents += 1;
++    if writers.is_empty() {
++        seen.empty += 1;
+     }
++    if !named {
++        seen.unnamed += 1;
++    }
++    *seen.surfaces.entry(surface).or_default() += 1;
++    let list: Vec<(u64, u64)> = writers.iter().map(|w| (w.queue_obj_id, w.seqno)).collect();
++    *seen.lists.entry(list).or_default() += 1;
++    if seen.since.elapsed() < PRESENT_DIAG_EVERY {
++        return;
++    }
++    log::warn!(
++        target: "reims_vgpu::graphics",
++        "DIAGW presents={} empty={} unnamed={} surfaces={:?} lists={:?}",
++        seen.presents,
++        seen.empty,
++        seen.unnamed,
++        seen.surfaces,
++        seen.lists
++    );
++    let now = std::time::Instant::now();
++    seen.since = now;
++    seen.presents = 0;
++    seen.empty = 0;
++    seen.unnamed = 0;
++    seen.lists.clear();
++    seen.surfaces.clear();
+ }
+ 
+ /// Whether a `SURFACE_PAGES` logs what the surface views did at `now`, the last log having been
+@@ -4603,10 +4727,11 @@
+     /// the device caches' copies are staged ([`surface_cache::Caches::count_present`]).
+     pub(crate) fn surface_present(&self, iosurface_id: u32) -> Option<SurfacePresent<P>> {
+         self.surface_caches.count_present();
+-        let (obj_id, writers_at) = {
++        let (obj_id, writers_at, names_all) = {
+             let names = self.shared.surfaces.lock();
+-            let obj_id = *names.by_surface.get(&iosurface_id)?.last()?;
+-            (obj_id, names.writers.get(&obj_id).copied())
++            let list = names.by_surface.get(&iosurface_id).cloned().unwrap_or_default();
++            let obj_id = *list.last()?;
++            (obj_id, names.writers.get(&obj_id).copied(), list)
+         };
+         let (texture, view, span, over_cache) = self
+             .context_state(context_of(obj_id))?
+@@ -4643,6 +4768,19 @@
+             let now = self.shared.platform.clock().now_mono();
+             writers.extend(kept.present_writers(block, &writers, now));
+         }
++        present_writers_seen(iosurface_id, writers_at.is_some(), &writers);
++        log::debug!(
++            target: "reims_vgpu::graphics::present_src",
++            "present: IOSurface {iosurface_id} tex_obj {obj_id:#x} names {names_all:x?} \
++             span {span:x?} over_cache {over_cache} queued {queued} writers {} view {:p} \
++             view_made {} tex {}x{} fmt {}",
++            writers.len(),
++            Arc::as_ptr(&view),
++            view.is_made(),
++            texture.width(),
++            texture.height(),
++            texture.pixel_format()
++        );
+         Some(SurfacePresent {
+             texture,
+             view,
+@@ -4656,11 +4794,25 @@
+     /// Forgets texture `obj_id` as a name of the surfaces it lies over.
+     fn forget_surface_texture(&self, obj_id: u64) {
+         let mut names = self.shared.surfaces.lock();
+-        names.by_surface.retain(|_, textures| {
+-            textures.retain(|t| *t != obj_id);
++        let mut removed = Vec::new();
++        names.by_surface.retain(|surface, textures| {
++            textures.retain(|t| {
++                if *t == obj_id {
++                    removed.push(*surface);
++                    false
++                } else {
++                    true
++                }
++            });
+             !textures.is_empty()
+         });
+         names.writers.remove(&obj_id);
++        if !removed.is_empty() {
++            log::debug!(
++                target: "reims_vgpu::graphics::present_src",
++                "name-: tex_obj {obj_id:#x} was on IOSurfaces {removed:?}"
++            );
++        }
+     }
+ 
+     /// Forgets the surface names of context `context`'s textures: at its close, so a later object
+@@ -6019,6 +6171,7 @@
+                         // A present shows the texture over plane 0: the display's view of it
+                         // lives with its entry (`ShownView`).
+                         entry.shown_view = (m.plane == 0).then(Arc::default);
++                        let (log_over_cache, log_shaped) = (entry.over_cache, entry.shape.is_some());
+                         self.store(m.obj_id, entry);
+                         if m.plane == 0 {
+                             let mut names = self.shared.surfaces.lock();
+@@ -6027,6 +6180,19 @@
+                                 .entry(m.iosurface_id)
+                                 .or_default()
+                                 .push(m.obj_id);
++                            let list = names.by_surface.get(&m.iosurface_id).cloned().unwrap_or_default();
++                            log::debug!(
++                                target: "reims_vgpu::graphics::present_src",
++                                "name+: IOSurface {} tex_obj {:#x} names {list:x?} span {span:x?} \
++                                 over_cache {} shape {} size {}x{} fmt {}",
++                                m.iosurface_id,
++                                m.obj_id,
++                                log_over_cache,
++                                log_shaped,
++                                m.desc.width,
++                                m.desc.height,
++                                m.desc.pixel_format,
++                            );
+                             if let Some(at) = writers {
+                                 names.writers.insert(m.obj_id, at);
+                             }
+--- a/crates/reims-vgpu/src/graphics/read.rs
++++ b/crates/reims-vgpu/src/graphics/read.rs
+@@ -189,7 +189,7 @@
+                 if !recorded.recorded() {
+                     return None;
+                 }
+-                let Some((command_buffer, hold)) = shown else {
++                let Some((command_buffer, hold, _source)) = shown else {
+                     return Some(None);
+                 };
+                 no_catch(command_buffer.commit(OnFault::Die));
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -599,6 +599,9 @@
+ /// `MTLPixelFormatBGRA8Unorm` and its sRGB form: the drawables whose middle row the shown
+ /// frame's log reads, 4 bytes a pixel in BGRA order.
+ const BGRA8_FORMATS: [u64; 2] = [80, 81];
++
++/// `MTLPixelFormatRGBA8Unorm` and its sRGB form: the same, 4 bytes a pixel in RGBA order.
++const RGBA8_FORMATS: [u64; 2] = [70, 71];
+ 
+ /// The target of the shown frame's middle-row lines, at debug, which the filter names to turn
+ /// them on (the module doc, "The shown frame's middle row").
+@@ -627,9 +630,10 @@
+ /// hex: 0 black (no channel over 64), 1 white (none under 192), 2 green (green at least 64 and 48
+ /// over red and over blue), 3 any other, tested in that order. A last byte of fewer than four
+ /// pixels is padded with 0.
+-fn row_classes(row: &[u8]) -> String {
++fn row_classes(row: &[u8], rgba: bool) -> String {
+     use std::fmt::Write as _;
+-    let class = |&[b, g, r, _]: &[u8; 4]| -> u8 {
++    let class = |&[p0, p1, p2, _]: &[u8; 4]| -> u8 {
++        let (b, g, r) = if rgba { (p2, p1, p0) } else { (p0, p1, p2) };
+         if r.max(g).max(b) <= 64 {
+             0
+         } else if r.min(g).min(b) >= 192 {
+@@ -959,15 +963,21 @@
+                     // Nothing of the display's: the overlay over black (the module doc).
+                     let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
+                     fold(&mut recorded, self.clear(&command_buffer, texture));
+-                    (command_buffer, None)
++                    (command_buffer, None, None)
+                 }
+                 None => return None,
+             };
+-            let (command_buffer, hold) = shown;
++            let (command_buffer, hold, source) = shown;
+             if hold.is_some() && shown_pixels_on() {
+                 // Before the cursor's pass and the overlay's (the module doc, "The shown frame's
+                 // middle row").
+-                self.encode_shown_row(&command_buffer, texture, region, presents.latest());
++                self.encode_shown_row(
++                    &command_buffer,
++                    texture,
++                    region,
++                    presents.latest(),
++                    source.as_ref(),
++                );
+             }
+             if let Some(hold) = hold {
+                 // The surface's block stays until the draw has read it.
+@@ -1000,6 +1010,7 @@
+         texture: &P::Texture,
+         region: PixelRect,
+         (latest, took): (Option<u64>, u64),
++        source: Option<&(P::Texture, usize)>,
+     ) {
+         let (texture_width, texture_height) = (texture.width(), texture.height());
+         let x = region.x.min(texture_width);
+@@ -1015,7 +1026,8 @@
+         );
+         let not_read = |why: &str| log::debug!(target: SHOWN_PIXELS, "{head}: not read, {why}");
+         let format = texture.pixel_format();
+-        if !BGRA8_FORMATS.contains(&format) {
++        let bgra = BGRA8_FORMATS.contains(&format);
++        if !bgra && !RGBA8_FORMATS.contains(&format) {
+             not_read(&format!("the drawable's pixel format is {format}"));
+             return;
+         }
+@@ -1053,6 +1065,59 @@
+             },
+         ))
+         .recorded();
++        // The presented surface's own texture (the decoder's, over the IOSurface), the one the
++        // pass sampled: its middle row copied too, to tell a frame the guest wrote from one the
++        // draw of it differs from.
++        let mut src_copy: Option<(P::Buffer, String, usize, bool)> = None;
++        let mut src_note = String::new();
++        match source {
++            None => src_note = "no presented surface's texture".to_owned(),
++            Some((src_tex, view_ptr)) => {
++                let (sw, sh) = (src_tex.width(), src_tex.height());
++                let sfmt = src_tex.pixel_format();
++                let srgba = RGBA8_FORMATS.contains(&sfmt);
++                if !srgba && !BGRA8_FORMATS.contains(&sfmt) {
++                    src_note = format!("source format {sfmt} is not 8-bit");
++                } else if sw == 0 || sh == 0 {
++                    src_note = "source is empty".to_owned();
++                } else {
++                    let srow = sh / 2;
++                    let slen = sw.saturating_mul(4);
++                    match (
++                        usize::try_from(slen),
++                        no_catch(self.device.new_buffer_of_length(OnFault::Die, slen, 0)),
++                    ) {
++                        (Ok(sbytes), Some(sbuf)) => {
++                            let sc = no_catch(blit.get().encode(
++                                OnFault::Die,
++                                BlitCmd::CopyTextureToBuffer {
++                                    source_texture: src_tex,
++                                    source_slice: 0,
++                                    source_level: 0,
++                                    source_origin: MtlOrigin::new(0, srow, 0),
++                                    source_size: MtlSize::new(sw, 1, 1),
++                                    destination_buffer: &sbuf,
++                                    destination_offset: 0,
++                                    destination_bytes_per_row: slen,
++                                    destination_bytes_per_image: slen,
++                                },
++                            ))
++                            .recorded();
++                            if sc {
++                                let shead = format!(
++                                    "present {latest} ({took} taken), source {sw}x{sh} fmt \
++                                     {sfmt} view {view_ptr:x}, row {srow} from x 0, {sw} wide"
++                                );
++                                src_copy = Some((sbuf, shead, sbytes, srgba));
++                            } else {
++                                src_note = "the platform refused its copy".to_owned();
++                            }
++                        }
++                        _ => src_note = "the platform refused its buffer".to_owned(),
++                    }
++                }
++            }
++        }
+         blit.end();
+         if !copied {
+             not_read("the platform refused its copy");
+@@ -1074,7 +1139,29 @@
+             // SAFETY: the buffer is `bytes` bytes of shared memory, its contents mapped while it
+             // lives, and the draw that wrote them has finished.
+             let pixels = unsafe { std::slice::from_raw_parts(contents, bytes) };
+-            log::debug!(target: SHOWN_PIXELS, "{head}: middle {}", row_classes(pixels));
++            log::debug!(target: SHOWN_PIXELS, "{head}: middle {}", row_classes(pixels, !bgra));
++            match &src_copy {
++                Some((sbuf, shead, sbytes, srgba)) => {
++                    let sptr: *const u8 = sbuf.contents().as_ptr();
++                    if sptr.is_null() {
++                        log::debug!(
++                            target: SHOWN_PIXELS,
++                            "{shead}: not read, its buffer has no contents"
++                        );
++                    } else {
++                        // SAFETY: as `pixels` above, for the source's buffer.
++                        let spix = unsafe { std::slice::from_raw_parts(sptr, *sbytes) };
++                        log::debug!(
++                            target: SHOWN_PIXELS,
++                            "{shead}: middle {}", row_classes(spix, *srgba)
++                        );
++                    }
++                }
++                None => log::debug!(
++                    target: SHOWN_PIXELS,
++                    "{head}: source not read, {src_note}"
++                ),
++            }
+         };
+         no_catch(command_buffer.add_completed_handler(OnFault::Die, Box::new(read)));
+     }
+@@ -1248,13 +1335,17 @@
+         texture: &P::Texture,
+         region: PixelRect,
+         recorded: &mut Encoded,
+-    ) -> Option<(P::CommandBuffer, Option<Arc<DisplayHold>>)> {
++    ) -> Option<(
++        P::CommandBuffer,
++        Option<Arc<DisplayHold>>,
++        Option<(P::Texture, usize)>,
++    )> {
+         self.forget_if_recovered();
+         if self.shown.asleep() {
+             // The display's panel is off: black, whatever the guest shows.
+             let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
+             fold(recorded, self.clear(&command_buffer, texture));
+-            return Some((command_buffer, None));
++            return Some((command_buffer, None, None));
+         }
+         let (changes, color) = self.presented.color();
+         let color = (!color.is_identity()).then_some((changes, color));
+@@ -1282,7 +1373,15 @@
+                 None => self.encode_converted(read, texture, region, recorded),
+             };
+             if let Some(drawn) = drawn {
+-                return Some((drawn, Some(hold)));
++                let view_ptr = Arc::as_ptr(&view) as usize;
++                let source = (surface, view_ptr);
++                log::debug!(
++                    target: "reims_vgpu::graphics::present_src",
++                    "draw: surface {from} {}x{} view {view_ptr:x}",
++                    source.0.width(),
++                    source.0.height()
++                );
++                return Some((drawn, Some(hold), Some(source)));
+             }
+             self.presented.refuse_format(from, to);
+         }
+@@ -1290,7 +1389,7 @@
+             // A display the guest does not drive: black (the module doc).
+             let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
+             fold(recorded, self.clear(&command_buffer, texture));
+-            return Some((command_buffer, None));
++            return Some((command_buffer, None, None));
+         }
+         let scanout = (*self.shown.scanout.lock())?;
+         let frame = (u64::from(scanout.width), u64::from(scanout.height));
+@@ -1315,7 +1414,7 @@
+                 }
+             }
+         }?;
+-        Some((command_buffer, None))
++        Some((command_buffer, None, None))
+     }
+ 
+     /// A command buffer of the sink's queue for a draw of a presented surface.
+@@ -2128,6 +2227,7 @@
+         let mut recorded = Encoded::RECORDED;
+         let shown = draw.encode_shown(texture, region, &mut recorded);
+         assert!(recorded.recorded(), "a pass or a command refused");
++        let shown = shown.map(|(command_buffer, hold, _source)| (command_buffer, hold));
+         shown
+     }
+ 
+@@ -2400,13 +2500,13 @@
+         .into_iter()
+         .flatten()
+         .collect();
+-        assert_eq!(row_classes(&row), "1bc0");
++        assert_eq!(row_classes(&row, false), "1bc0");
+         let zeros: Vec<u8> = [[0, 77, 0, 0], [0, 87, 0, 0], [0, 135, 0, 0], [0, 64, 0, 0]]
+             .into_iter()
+             .flatten()
+             .collect();
+-        assert_eq!(row_classes(&zeros), "a8");
+-        assert_eq!(row_classes(&[]), "");
++        assert_eq!(row_classes(&zeros, false), "a8");
++        assert_eq!(row_classes(&[], false), "");
+     }
+ 
+     /// A cursor of a 4 × 4 glyph, its hot spot at (1, 1), at (10, 20) in a 64 × 32 mode.
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5640,9 +5640,11 @@
+         generation: Option<u64>,
+         answer: PresentAnswer,
+     ) {
++        crate::graphics::decode::present_called(display as u32, iosurface_id);
+         let (Some(presented), Some(staging)) =
+             (self.presented.get(display), self.colors.get(display))
+         else {
++            crate::graphics::decode::present_missed(display as u32, iosurface_id);
+             answer.answer(RGFX_STATUS_INVALID_ARGUMENT);
+             return;
+         };
+@@ -5702,7 +5704,10 @@
+                     fill,
+                 );
+             }
+-            None => answer.answer(RGFX_STATUS_INVALID_ARGUMENT),
++            None => {
++                crate::graphics::decode::present_missed(display as u32, iosurface_id);
++                answer.answer(RGFX_STATUS_INVALID_ARGUMENT)
++            }
+         }
+     }
+ 
+@@ -7161,7 +7166,9 @@
+     /// or black while the display's panel is off, a refresh draws nothing, and the guest's
+     /// presents draw (`Presented`).
+     fn present(&self) {
+-        if !self.shown.asleep() && !(self.shows_surface)() {
++        let draws = !self.shown.asleep() && !(self.shows_surface)();
++        crate::graphics::decode::refresh_present(draws);
++        if draws {
+             self.window.new_frame();
+         }
+     }
+--- a/crates/reims-vgpu-graphics/src/control.rs
++++ b/crates/reims-vgpu-graphics/src/control.rs
+@@ -618,6 +618,47 @@
+     }
+ }
+ 
++/// The `PRESENT_SURFACE`s this device took, by what they named (DIAG): the keeps, the surfaces,
++/// and which surface each named. Logged every two seconds.
++fn present_count(keep: bool, surface: u32) {
++    struct Counts {
++        since: std::time::Instant,
++        keeps: u64,
++        surfaces: u64,
++        by: std::collections::BTreeMap<u32, u64>,
++    }
++    static COUNTS: std::sync::OnceLock<std::sync::Mutex<Counts>> = std::sync::OnceLock::new();
++    let counts = COUNTS.get_or_init(|| {
++        std::sync::Mutex::new(Counts {
++            since: std::time::Instant::now(),
++            keeps: 0,
++            surfaces: 0,
++            by: Default::default(),
++        })
++    });
++    let mut counts = counts.lock().unwrap_or_else(|e| e.into_inner());
++    if keep {
++        counts.keeps += 1;
++    } else {
++        counts.surfaces += 1;
++        *counts.by.entry(surface).or_default() += 1;
++    }
++    if counts.since.elapsed() < std::time::Duration::from_secs(2) {
++        return;
++    }
++    log::warn!(
++        target: "reims_vgpu_graphics",
++        "DIAGP presents keeps={} surfaces={} by={:?}",
++        counts.keeps,
++        counts.surfaces,
++        counts.by
++    );
++    counts.since = std::time::Instant::now();
++    counts.keeps = 0;
++    counts.surfaces = 0;
++    counts.by.clear();
++}
++
+ /// `PRESENT_SURFACE`, with no ring held, taken at reset count `epoch`: what answers it where it is
+ /// refused here, else `None`.
+ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
+@@ -632,6 +673,7 @@
+         }
+         Some(command) if shared.seen_display(command.display).is_some() => {
+             if command.flags & RGFX_PRESENT_KEEP != 0 {
++                present_count(true, 0);
+                 log::trace!(
+                     target: "reims_vgpu_graphics",
+                     "PRESENT_SURFACE of transaction {}: display {} keeps what it shows",
+@@ -645,6 +687,7 @@
+             let generation =
+                 read_at::<RgfxPresentSurfaceGen>(message, RGFX_PRESENT_SURFACE_GEN_OFFSET)
+                     .map(|g| g.cpu_gen);
++            present_count(false, command.iosurface_id);
+             present_surface(shared, &command, generation, seqno, epoch);
+             return None;
+         }

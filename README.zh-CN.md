@@ -30,7 +30,7 @@ F18droid 是基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid)�
 | `docs/` | 架构、构建、源码映射、第三方权利及上游参考文档 |
 | `site/` | 为署名保留的上游 iDroid 网站源码；本仓库**不自动部署** |
 
-实际 GPU 修改同时以两种形式保留：`third_party/` 下已应用修改的源码快照，以及 `gpu/patches/metal2vulkan/`（48 个补丁）与 `gpu/patches/reims-vgpu/`（预处理步骤 + 28 个补丁）的补丁系列。精确提交和补丁对应关系见 [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)。
+实际 GPU 修改同时以两种形式保留：`third_party/` 下已应用修改的源码快照，以及 `gpu/patches/metal2vulkan/`（48 个补丁）与 `gpu/patches/reims-vgpu/`（预处理步骤与编号补丁；R114 实际应用子集见 `SOURCE-MAPPING.md`）的补丁系列。精确提交和补丁对应关系见 [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)。
 
 ## 构建与开发
 
