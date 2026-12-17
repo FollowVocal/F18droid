@@ -70,6 +70,12 @@ import; it is **not** a push of the private R114 Git history.
      worktree-local diagnostic delta found in the exact R114 reims snapshot; verification
      showed R114 applied 0001–0023 + 0028 + that delta, while 0024–0027 were not applied
      in the snapshot (see `SOURCE-MAPPING.md`).
+   - R115.1 build-consistency fix: added `gpu/r114-series.conf` and updated
+     `scripts/gpu-sources.sh` so the default R114 preparation path selects the exact
+     R114 patch lists, applies `gpu/patches/reims-vgpu-r114-diag.diff`, and copies the
+     pinned `third_party/metal2vulkan/Cargo.lock`; historical experiment patches
+     `0024`–`0027` remain in `gpu/patches/reims-vgpu/` but are not applied by default.
+     Updated related documentation only; no GPU runtime logic was changed.
 
 6. **Unchanged runtime baseline**
    - No changes were made to GPU translator/host logic, kernel code, swap synchronization,

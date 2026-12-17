@@ -13,6 +13,7 @@ F18droid 是基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid)�
 - **已验证范围：** 在一台所有者测试设备（OPPO PMX110，Android 17）上，R114/378 在启用 GPU 渲染路径时可进入 iOS 主屏幕、设置和 Safari 起始页；所有者已确认核心渲染表现正常并接受 R114 作为稳定基线。
 - **尚未完整验证：** 全新安装、干净设备冷启动耗时、其他 Android 版本 / GPU 型号、广泛应用兼容性尚未完整验收；请勿将未列出的设备或功能视为已支持。
 - **不含 Apple 专有固件：** 本仓库不包含 Apple 专有固件、IPSW、系统镜像或 Apple 二进制；任何运行时下载均受 Apple 自身条款约束。
+- **源码准备一致性验证（R115.1）：** 已从公开仓库全新克隆静态验证 `scripts/gpu-sources.sh reims-vgpu metal2vulkan` 可复现 R114 GPU 源码快照（含 reims-vgpu 精确补丁子集与诊断差异、metal2vulkan 固定 `Cargo.lock`）；本轮未验证完整干净环境 APK 构建或逐位可复现构建。
 
 ## 仓库内容
 
@@ -30,7 +31,7 @@ F18droid 是基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid)�
 | `docs/` | 架构、构建、源码映射、第三方权利及上游参考文档 |
 | `site/` | 为署名保留的上游 iDroid 网站源码；本仓库**不自动部署** |
 
-实际 GPU 修改同时以两种形式保留：`third_party/` 下已应用修改的源码快照，以及 `gpu/patches/metal2vulkan/`（48 个补丁）与 `gpu/patches/reims-vgpu/`（预处理步骤与编号补丁；R114 实际应用子集见 `SOURCE-MAPPING.md`）的补丁系列。精确提交和补丁对应关系见 [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)。
+实际 GPU 修改同时以两种形式保留：`third_party/` 下已应用修改的源码快照，以及 `gpu/patches/metal2vulkan/`（48 个补丁）与 `gpu/patches/reims-vgpu/`（预处理步骤与编号补丁；R114 实际应用子集见 `SOURCE-MAPPING.md`）的补丁系列；默认 R114 源码准备配置见 `gpu/r114-series.conf`。精确提交和补丁对应关系见 [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)。
 
 ## 构建与开发
 

@@ -29,6 +29,11 @@ release binaries in this repository.
   firmware, IPSW, system image, or Apple binaries. Firmware is not bundled in source or
   in any build produced from this repository; any runtime download is governed by
   Apple's own terms.
+- **Source-preparation verification (R115.1):** `scripts/gpu-sources.sh reims-vgpu
+  metal2vulkan` was statically verified from a fresh public clone to reproduce the R114
+  GPU source snapshots, including the exact reims-vgpu patch subset/diagnostic delta and
+  the pinned metal2vulkan `Cargo.lock`. No full clean-host APK build or bit-for-bit
+  reproducible build has been verified in this round.
 
 ## What is in this repository
 
@@ -48,7 +53,7 @@ release binaries in this repository.
 
 The actual GPU changes are present in **both** forms: the applied source snapshots under
 `third_party/` and the patch series under `gpu/patches/metal2vulkan/` (48 patches) and
-`gpu/patches/reims-vgpu/` (prepare step + numbered patches, with exact R114 subset noted in `SOURCE-MAPPING.md`). See [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)
+`gpu/patches/reims-vgpu/` (prepare step + numbered patches, with exact R114 subset noted in `SOURCE-MAPPING.md`). The default R114 preparation recipe is in `gpu/r114-series.conf`. See [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)
 for exact commit and patch correspondence.
 
 ## Build and development

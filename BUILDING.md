@@ -62,10 +62,9 @@ git remote add upstream https://github.com/tiann/iDroid.git
   upstream `abc5591f` after `gpu/patches/reims-vgpu/prepare.sh` (`android-as-linux.py`),
   patches `0001`–`0023`, patch `0028`, and the five-file worktree-local diagnostic delta
   in `gpu/patches/reims-vgpu-r114-diag.diff` (verified by tree diff). Patches
-  `0024`–`0027` are retained in `gpu/patches/reims-vgpu/` as part of the R114 main-repo
-  patch series but were **not** applied in the R114 working snapshot; `gpu-sources.sh`
-  applying all 28 patches therefore produces a different tree and is not an exact R114
-  reproduction.
+  `0024`–`0027` are retained in `gpu/patches/reims-vgpu/` as historical experiment patches
+  but are **not** applied in the R114 snapshot or by the default R114 recipe; the recipe
+  is defined in `gpu/r114-series.conf`.
 - **Driver target**: `libadrenotools` and Mesa Turnip are listed in `gpu/sources.lock`
   as optional inputs for `scripts/build-gpu.sh driver`. They are **not** part of the
   R114 APK and are not vendored here; if you build or distribute a driver target, add
@@ -79,14 +78,20 @@ mkdir -p work/src
 cp -a third_party/metal2vulkan work/src/metal2vulkan
 cp -a third_party/reims-vgpu work/src/reims-vgpu
 
-# Alternative for metal2vulkan (network required; 48 patches reproduce 9eefd45):
-# scripts/gpu-sources.sh metal2vulkan
+# Alternative for both GPU sources (network required; uses gpu/r114-series.conf):
+# - metal2vulkan: 48 patches 0001-0048 + pinned third_party/metal2vulkan/Cargo.lock
+# - reims-vgpu: abc5591f + prepare.sh + patches 0001-0023 + 0028
+#   + git apply gpu/patches/reims-vgpu-r114-diag.diff
+# Patches 0024-0027 remain in gpu/patches/reims-vgpu/ but are not applied.
+# scripts/gpu-sources.sh reims-vgpu metal2vulkan
 
-# For exact R114 reims-vgpu reconstruction from upstream instead of the vendored
-# snapshot: clone abc5591f, run gpu/patches/reims-vgpu/prepare.sh, apply patches
-# 0001-0023 and 0028, then `git apply gpu/patches/reims-vgpu-r114-diag.diff`.
-# (`scripts/gpu-sources.sh reims-vgpu` currently applies all 28 patches and is NOT
-# identical to the R114 snapshot; see SOURCE-MAPPING.md.)
+## Verification scope and build limits
+
+R115.1 verifies **GPU source preparation consistency** from a fresh clone of the public
+repository: `scripts/gpu-sources.sh reims-vgpu metal2vulkan` reproduces the R114 source
+snapshots file-for-file (excluding Git metadata and local R114 build cache), with the
+expected `Cargo.lock` and diagnostic delta. This is a static source-preparation check, not
+a claim that a full clean-host APK build or bit-for-bit reproducible build was performed.
 
 `work/` and `build/` are local build directories and are ignored by Git.
 

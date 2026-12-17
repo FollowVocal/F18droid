@@ -53,6 +53,8 @@ F18droid's changes are maintained as patch series under `gpu/patches/`:
   `0001`–`0023` and `0028` plus the five-file diagnostic delta in
   `gpu/patches/reims-vgpu-r114-diag.diff`; patches `0024`–`0027` are retained in the
   series but not applied in the R114 snapshot (see `SOURCE-MAPPING.md`).
+  `gpu/r114-series.conf` encodes this default R114 recipe for `scripts/gpu-sources.sh`
+  (including the metal2vulkan pinned `Cargo.lock`; unselected patches remain on disk).
 - `gpu/patches/mesa/`: optional Mesa Turnip patches for the alternate driver target
   (not used by the R114 APK).
 

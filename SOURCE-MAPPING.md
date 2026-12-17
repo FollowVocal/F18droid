@@ -49,17 +49,22 @@ Verification against upstream `abc5591f` found that the exact composition is:
 
 Applying those steps yields zero content differences from `third_party/reims-vgpu/`
 (excluding Git metadata and empty upstream submodule directories). Patches `0024`–`0027`
-in `gpu/patches/reims-vgpu/` are retained because they are part of the R114 main-repo
-patch directory, but they were **not** applied in the R114 working snapshot. Therefore
-`scripts/gpu-sources.sh reims-vgpu` (which applies all 28 patches in filename order)
-produces a newer/different tree and is **not** an exact R114 reproduction. Use the
-vendored snapshot, or the exact sequence above and the diagnostic delta, for R114.
+in `gpu/patches/reims-vgpu/` are retained as historical experiment patches, but they were
+**not** applied in the R114 working snapshot. `gpu/r114-series.conf` encodes the exact
+R114 selection for `scripts/gpu-sources.sh reims-vgpu` (patches `0001`–`0023` + `0028`,
+followed by `reims-vgpu-r114-diag.diff`); the default R114 preparation path therefore
+reproduces `third_party/reims-vgpu/` and the R114 working snapshot file-for-file.
 
 ## Patch and build-script relation
 
 - `scripts/gpu-sources.sh` reads `gpu/sources.lock`, fetches pinned upstream commits into
-  the ignored `work/src/`, runs the prepare step where present, and applies
-  `gpu/patches/<name>/*.patch` with `git am -3`.
+  the ignored `work/src/`, runs the prepare step where present, and applies the selected
+  patches with `git am -3`. The R114 recipe in `gpu/r114-series.conf` selects patches and
+  post-patch steps: metal2vulkan applies all 48 patches `0001`–`0048` and copies the pinned
+  `third_party/metal2vulkan/Cargo.lock`; reims-vgpu applies `0001`–`0023` + `0028` and
+  the five-file `reims-vgpu-r114-diag.diff`. Patches `0024`–`0027` remain in
+  `gpu/patches/reims-vgpu/` but are not selected by the default R114 recipe. Sources
+  without a recipe default to all `*.patch` files.
 - For an offline/local build, copy `third_party/metal2vulkan` and
   `third_party/reims-vgpu` into `work/src/` as described in `BUILDING.md`. The patches
   are still included for inspection and reproduction.

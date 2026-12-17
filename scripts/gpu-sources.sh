@@ -25,10 +25,14 @@
 #                                 on the sources there, commit, then save and commit the patches)
 # Names after that are the sources it is about, all of them where there is none
 # (scripts/gpu-sources.sh reims-vgpu metal2vulkan: the two with patches, and no Mesa).
+# The R114 default GPU recipe in gpu/r114-series.conf selects the exact R114 patch subset,
+# historical extra patches that are not applied, worktree diffs and pinned Cargo.lock.
 # IDROID_GPU_SRC names another directory than work/src. gpu/README.md, "The patches", says how
 # to change a patch, move to a newer upstream commit and send a patch upstream.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
+R114_SERIES_CONF=$REPO/gpu/r114-series.conf
+if [ -f "$R114_SERIES_CONF" ]; then . "$R114_SERIES_CONF"; fi
 SOURCES=$(grep -v -e '^#' -e '^$' "$REPO/gpu/sources.lock")
 save=
 if [ "${1:-}" = save ]; then save=1 && shift; fi
@@ -88,6 +92,177 @@ prepare_files() {
         if [ -f "$f" ] && [ "${f%.patch}" = "$f" ]; then cat "$f" || return 1; fi
     done
 }
+# r114_configured NAME: gpu/r114-series.conf supplies an explicit recipe for NAME.
+r114_configured() {
+    case "$1" in
+        reims-vgpu) [ "${reims_vgpu_recipe:-0}" = 1 ] ;;
+        metal2vulkan) [ "${metal2vulkan_recipe:-0}" = 1 ] ;;
+        *) return 1 ;;
+    esac
+}
+# series_patterns NAME: the patch filename globs selected for NAME, one per line. The default
+# remains every *.patch file in gpu/patches/NAME.
+series_patterns() {
+    case "$1" in
+        reims-vgpu) if [ "${reims_vgpu_recipe:-0}" = 1 ]; then printf '%s\n' "${reims_vgpu_series:-*.patch}"; else printf '%s\n' '*.patch'; fi ;;
+        metal2vulkan) if [ "${metal2vulkan_recipe:-0}" = 1 ]; then printf '%s\n' "${metal2vulkan_series:-*.patch}"; else printf '%s\n' '*.patch'; fi ;;
+        *) printf '%s\n' '*.patch' ;;
+    esac
+}
+# configured_extra NAME: repository-relative worktree diffs applied after NAME's patch series.
+configured_extra() {
+    case "$1" in
+        reims-vgpu) [ "${reims_vgpu_recipe:-0}" = 1 ] && printf '%s\n' "${reims_vgpu_extra:-}" ;;
+        metal2vulkan) [ "${metal2vulkan_recipe:-0}" = 1 ] && printf '%s\n' "${metal2vulkan_extra:-}" ;;
+        *) true ;;
+    esac
+}
+# configured_lockfile NAME: repository-relative pinned lockfile copied to Cargo.lock, if any.
+configured_lockfile() {
+    case "$1" in
+        reims-vgpu) [ "${reims_vgpu_recipe:-0}" = 1 ] && printf '%s\n' "${reims_vgpu_lockfile:-}" ;;
+        metal2vulkan) [ "${metal2vulkan_recipe:-0}" = 1 ] && printf '%s\n' "${metal2vulkan_lockfile:-}" ;;
+        *) true ;;
+    esac
+}
+# patch_files NAME: absolute patch paths selected for NAME, in application order.
+patch_files() {
+    local name=$1 p=$REPO/gpu/patches/$1 g f
+    [ -d "$p" ] || return 0
+    for g in $(series_patterns "$name"); do
+        for f in "$p"/$g; do
+            if [ -f "$f" ]; then
+                case "$f" in *.patch) printf '%s\n' "$f" ;; esac
+            fi
+        done
+    done
+}
+# patch_id FILE: git's stable patch id, independent of hunk positions, context line count and
+# whitespace. git am -3 may re-diff an equivalent commit with slightly different hunk framing.
+patch_id() { git patch-id --stable < "$1" | awk '{print $1}'; }
+# same_patch A B: the same patch id and the same set of touched paths. Some historical patches
+# lack a diff --git header, so a false result falls back to the applied-tree check below.
+same_patch() {
+    local a b
+    a=$(patch_id "$1")
+    b=$(patch_id "$2")
+    [ -n "$a" ] && [ "$a" = "$b" ] || return 1
+    cmp -s <(sed -n 's|^diff --git a/\(.*\) b/.*|\1|p' "$1" | LC_ALL=C sort -u) \
+        <(sed -n 's|^diff --git a/\(.*\) b/.*|\1|p' "$2" | LC_ALL=C sort -u)
+}
+# patch_signature FILE: changed non-blank lines per path, without context or hunk positions.
+patch_signature() {
+    awk '
+        /^diff --git / { f=$3; sub(/^[ab]\//,"",f); next }
+        /^--- / { if (f == "") { f=$2; sub(/^a\//,"",f) } next }
+        /^\+\+\+ / { next }
+        /^@@/ { next }
+        /^\+/ { if (length($0) > 1) print "A " f "\t" substr($0,2); next }
+        /^-/ { if (length($0) > 1) print "D " f "\t" substr($0,2); next }
+    ' "$1"
+}
+# same_selected NAME DIR [GITDIR]: the applied patch commits read as the patch files selected
+# for NAME, in order. The historical directory may skip numbers (for example 0028 after 0023),
+# so compare file contents by order rather than requiring identical generated filenames. Where
+# git am re-diffed an equivalent historical patch with a different header, GITDIR lets us
+# verify by applying the expected patch to the commit's parent tree in a temporary index.
+same_selected() {
+    local name=$1 applied=$2 gitdir=${3:-} f g rev idx t1 t2
+    local -a want=() got=() commits=()
+    while IFS= read -r f; do [ -n "$f" ] && want+=("$f"); done < <(patch_files "$name")
+    while IFS= read -r f; do [ -n "$f" ] && got+=("$f"); done < <(ls "$applied"/*.patch 2>/dev/null | sort)
+    [ "${#want[@]}" -eq "${#got[@]}" ] || return 1
+    if [ -n "$gitdir" ]; then
+        while IFS= read -r f; do [ -n "$f" ] && commits+=("$f"); done < <(git -C "$gitdir" rev-list --reverse refs/idroid/base..HEAD)
+        [ "${#commits[@]}" -eq "${#want[@]}" ] || return 1
+    fi
+    local i=0
+    while [ "$i" -lt "${#want[@]}" ]; do
+        if ! same_patch "${got[$i]}" "${want[$i]}"; then
+            [ -n "$gitdir" ] || return 1
+            rev=${commits[$i]}
+            idx=$tmp/patch-check.$$
+            rm -f "$idx"
+            GIT_INDEX_FILE=$idx git -C "$gitdir" read-tree "$rev^" || { rm -f "$idx"; return 1; }
+            if ! GIT_INDEX_FILE=$idx git -C "$gitdir" apply --cached --whitespace=nowarn "${want[$i]}" > /dev/null 2>&1; then
+                rm -f "$idx"
+                return 1
+            fi
+            t1=$(GIT_INDEX_FILE=$idx git -C "$gitdir" write-tree) || { rm -f "$idx"; return 1; }
+            t2=$(git -C "$gitdir" rev-parse "$rev^{tree}") || { rm -f "$idx"; return 1; }
+            rm -f "$idx"
+            [ "$t1" = "$t2" ] || return 1
+        fi
+        i=$((i + 1))
+    done
+}
+# extra_files NAME: tracked paths touched by the configured extra diffs, sorted.
+extra_files() {
+    local name=$1 d
+    for d in $(configured_extra "$name"); do
+        [ -n "$d" ] || continue
+        git -C "$REPO" apply --numstat "$REPO/$d" 2>/dev/null | awk '{print $3}'
+    done | LC_ALL=C sort -u
+}
+# extra_applied NAME DIR: every configured extra diff is already present in DIR.
+extra_applied() {
+    local name=$1 dir=$2 d
+    for d in $(configured_extra "$name"); do
+        [ -n "$d" ] || continue
+        [ -f "$REPO/$d" ] || return 1
+        git -C "$dir" apply --reverse --check "$REPO/$d" > /dev/null 2>&1 || return 1
+    done
+}
+# lockfile_ok NAME DIR: no configured lockfile, or DIR/Cargo.lock matches the pinned one.
+lockfile_ok() {
+    local name=$1 dir=$2 lock
+    lock=$(configured_lockfile "$name") || return 1
+    [ -n "$lock" ] || return 0
+    [ -f "$REPO/$lock" ] && [ -f "$dir/Cargo.lock" ] && cmp -s "$REPO/$lock" "$dir/Cargo.lock"
+}
+# install_lockfile NAME DIR: copy the configured pinned lockfile into DIR/Cargo.lock.
+install_lockfile() {
+    local name=$1 dir=$2 lock
+    lock=$(configured_lockfile "$name") || return 1
+    [ -n "$lock" ] || return 0
+    [ -f "$REPO/$lock" ] || { echo "$name: missing configured lockfile $lock" >&2; return 1; }
+    if [ -f "$dir/Cargo.lock" ] && cmp -s "$REPO/$lock" "$dir/Cargo.lock"; then
+        return 0
+    fi
+    cp "$REPO/$lock" "$dir/Cargo.lock" || return 1
+}
+# apply_extras NAME DIR: apply configured worktree diffs after the patch series, idempotently.
+apply_extras() {
+    local name=$1 dir=$2 d
+    for d in $(configured_extra "$name"); do
+        [ -n "$d" ] || continue
+        [ -f "$REPO/$d" ] || { echo "$name: missing configured extra diff $d" >&2; return 1; }
+        if git -C "$dir" apply --reverse --check "$REPO/$d" > /dev/null 2>&1; then
+            continue
+        fi
+        if ! git -C "$dir" apply --whitespace=nowarn --check "$REPO/$d" > /dev/null 2>&1; then
+            echo "$name: configured extra diff does not apply: $d" >&2
+            return 1
+        fi
+        git -C "$dir" apply --whitespace=nowarn "$REPO/$d" || return 1
+    done
+}
+# worktree_finished NAME DIR: DIR is in the exact completed recipe state: lockfile matches, no
+# staged/untracked non-ignored files, and only the configured extra diffs modify tracked files.
+worktree_finished() {
+    local name=$1 dir=$2 expected got
+    lockfile_ok "$name" "$dir" || return 1
+    [ -z "$(git -C "$dir" ls-files --others --exclude-standard)" ] || return 1
+    [ -z "$(git -C "$dir" diff --cached --name-only)" ] || return 1
+    if [ -n "$(configured_extra "$name")" ]; then
+        extra_applied "$name" "$dir" || return 1
+        expected=$(extra_files "$name")
+        got=$(git -C "$dir" diff --name-only | LC_ALL=C sort -u)
+        [ "$got" = "$expected" ] || return 1
+    else
+        git -C "$dir" diff --quiet || return 1
+    fi
+}
 # pinned NAME DIR REV: the working copy's series starts after REV as NAME's prepare step leaves it.
 pinned() {
     local base
@@ -117,9 +292,12 @@ clean() { [ -z "$(git -C "$1" status --porcelain)" ]; }
 # callers test it, so the shell's -e does not end it at a step that fails: each step says so.)
 apply() {
     local name=$1 dir=$2 rev=$3 p=$REPO/gpu/patches/$1
+    local -a patches=()
+    local f
     git -C "$dir" cat-file -e "$rev^{commit}" 2>/dev/null ||
         git -C "$dir" fetch -q --depth 1 origin "$rev" || return 1
     git -C "$dir" checkout -q -B idroid "$rev" || return 1
+    git -C "$dir" reset -q --hard "$rev" || return 1
     if [ -f "$dir/.gitmodules" ]; then
         git -C "$dir" submodule update -q --init --depth 1 || return 1
     fi
@@ -133,11 +311,12 @@ apply() {
             plain -C "$dir" commit -q --allow-empty -m "$said" || return 1
     fi
     git -C "$dir" update-ref refs/idroid/base HEAD || return 1
-    if ls "$p"/*.patch > /dev/null 2>&1; then
+    while IFS= read -r f; do [ -n "$f" ] && patches+=("$f"); done < <(patch_files "$name")
+    if [ "${#patches[@]}" -gt 0 ]; then
         # Three-way, from the blobs the patches name: a patch whose lines moved still applies,
         # and one that does not leaves its conflict in the files.
         if ! plain -C "$dir" am -q -3 --keep-cr --committer-date-is-author-date \
-            --whitespace=nowarn "$p"/*.patch; then
+            --whitespace=nowarn "${patches[@]}"; then
             echo "$name: a patch of gpu/patches/$name does not apply to ${rev:0:7} (above). In $dir:"
             if [ -n "$(git -C "$dir" diff --name-only --diff-filter=U)" ]; then
                 echo "  resolve it and git am --continue, until the series is through; then gpu-sources.sh save"
@@ -158,10 +337,16 @@ apply() {
     # was written by hand: the working copy is then what a save makes gpu/patches.
     rm -rf "$tmp/applied"
     series "$dir" "$tmp/applied" || return 1
-    if ! same "$tmp/applied" "$p"; then
+    if ! same_selected "$name" "$tmp/applied" "$dir"; then
         git -C "$dir" update-ref -d refs/idroid/applied
-        echo "$name: gpu/patches/$name applied to ${rev:0:7} does not read as it is written (the commit"
-        echo "  holds a patch already, or one was edited by hand): gpu-sources.sh save writes it as applied"
+        echo "$name: gpu/patches/$name applied to ${rev:0:7} does not read as the selected series"
+        echo "  (the commit holds a patch already, one was edited by hand, or gpu/r114-series.conf changed):"
+        echo "  gpu-sources.sh save writes it as applied"
+        return 1
+    fi
+    if ! apply_extras "$name" "$dir" || ! install_lockfile "$name" "$dir" || ! worktree_finished "$name" "$dir"; then
+        git -C "$dir" update-ref -d refs/idroid/applied
+        echo "$name: failed to finish the R114 recipe working tree in $dir"
         return 1
     fi
     git -C "$dir" update-ref refs/idroid/applied HEAD
@@ -183,22 +368,46 @@ while read -r name url rev; do
             echo "$name: $dir is not a line of commits after refs/idroid/base (a merge, or HEAD elsewhere):"
             echo "  nothing saved. Make it one (git rebase refs/idroid/base, keeping a merge's resolution)"
             status=1
-        elif ! clean "$dir"; then
+        elif ! clean "$dir" && ! worktree_finished "$name" "$dir"; then
             echo "$name: $dir has changes no commit holds: commit them (a patch is a commit), then save"
             git -C "$dir" status --short | head -20
             status=1
         else
             series "$dir" "$tmp/$name"
-            # A patch that reads as it did stays as it was written, whichever git writes it now.
-            for f in "$p"/*.patch; do
-                [ -e "$f" ] || continue
-                new=$tmp/$name/${f##*/}
-                if [ -e "$new" ] && cmp -s <(hunks < "$new") <(hunks < "$f"); then cp "$f" "$new"; fi
-                rm "$f"
-            done
-            for f in "$tmp/$name"/*.patch; do [ -e "$f" ] && cp "$f" "$p/"; done
-            git -C "$dir" update-ref refs/idroid/applied HEAD
-            echo "$name: $(ls "$p" | grep -c '\.patch$') patches saved to gpu/patches/$name"
+            if r114_configured "$name"; then
+                # Map the working copy's commits back onto the selected historical patch files in
+                # order; keep unselected experiment patches and the original numeric prefixes.
+                sel_files=()
+                new_files=()
+                while IFS= read -r f; do [ -n "$f" ] && sel_files+=("$f"); done < <(patch_files "$name")
+                while IFS= read -r f; do [ -n "$f" ] && new_files+=("$f"); done < <(ls "$tmp/$name"/*.patch 2>/dev/null | sort)
+                if [ "${#sel_files[@]}" -ne "${#new_files[@]}" ]; then
+                    echo "$name: the working copy has ${#new_files[@]} patches, but gpu/r114-series.conf selects ${#sel_files[@]}: nothing saved"
+                    status=1
+                else
+                    i=0
+                    while [ "$i" -lt "${#sel_files[@]}" ]; do
+                        oldf=${sel_files[$i]} newf=${new_files[$i]}
+                        if ! same_patch "$newf" "$oldf"; then
+                            cmp -s <(patch_signature "$newf") <(patch_signature "$oldf") || cp "$newf" "$oldf"
+                        fi
+                        i=$((i + 1))
+                    done
+                    git -C "$dir" update-ref refs/idroid/applied HEAD
+                    echo "$name: ${#sel_files[@]} selected patches saved to gpu/patches/$name (unselected experiment patches preserved)"
+                fi
+            else
+                # A patch that reads as it did stays as it was written, whichever git writes it now.
+                for f in "$p"/*.patch; do
+                    [ -e "$f" ] || continue
+                    new=$tmp/$name/${f##*/}
+                    if [ -e "$new" ] && cmp -s <(hunks < "$new") <(hunks < "$f"); then cp "$f" "$new"; fi
+                    rm "$f"
+                done
+                for f in "$tmp/$name"/*.patch; do [ -e "$f" ] && cp "$f" "$p/"; done
+                git -C "$dir" update-ref refs/idroid/applied HEAD
+                echo "$name: $(ls "$p" | grep -c '\.patch$') patches saved to gpu/patches/$name"
+            fi
         fi
         continue
     fi
@@ -266,9 +475,13 @@ while read -r name url rev; do
         continue
     fi
     series "$dir" "$tmp/$name"
-    if pinned "$name" "$dir" "$rev" && linear "$dir" && clean "$dir" && same "$tmp/$name" "$p"; then
-        echo "$name: matches gpu/patches/$name"
-    elif clean "$dir" && on_idroid "$dir" && { [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse -q --verify refs/idroid/applied)" ] ||
+    if pinned "$name" "$dir" "$rev" && linear "$dir" && worktree_finished "$name" "$dir" && same_selected "$name" "$tmp/$name" "$dir"; then
+        if r114_configured "$name"; then
+            echo "$name: matches R114 recipe (gpu/r114-series.conf)"
+        else
+            echo "$name: matches gpu/patches/$name"
+        fi
+    elif { clean "$dir" || worktree_finished "$name" "$dir"; } && on_idroid "$dir" && { [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse -q --verify refs/idroid/applied)" ] ||
         [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse refs/idroid/base)" ]; }; then
         # As the patches left it, and they or the pin are others now, or with no commit past its
         # base (a git am given up): nothing of its own to lose.
@@ -280,15 +493,20 @@ while read -r name url rev; do
     else
         echo "$name: $dir differs from gpu/patches/$name (gpu-sources.sh save writes its commits there):"
         pinned "$name" "$dir" "$rev" || echo "  its series does not start at ${rev:0:7} as prepared"
-        clean "$dir" || echo "  it has changes no commit holds"
+        clean "$dir" || worktree_finished "$name" "$dir" || echo "  it has changes no commit holds, or is missing the configured R114 extra diff/Cargo.lock"
         linear "$dir" || echo "  it is not a line of commits after refs/idroid/base (a merge, or HEAD elsewhere)"
         on_idroid "$dir" || echo "  the branch idroid is not the one checked out"
-        diff -q <(cd "$tmp/$name" && ls) <(cd "$p" && ls | grep '\.patch$') > /dev/null ||
-            diff <(cd "$tmp/$name" && ls) <(cd "$p" && ls | grep '\.patch$') | sed -n 's/^</  only there:/p; s/^>/  only in gpu\/patches:/p'
-        for f in "$tmp/$name"/*.patch; do
-            [ -e "$f" ] && [ -e "$p/${f##*/}" ] || continue
-            cmp -s <(hunks < "$f") <(hunks < "$p/${f##*/}") || echo "  differs: ${f##*/}"
-        done
+        if r114_configured "$name"; then
+            same_selected "$name" "$tmp/$name" "$dir" || echo "  its patch commits do not match the selected series in gpu/r114-series.conf"
+            worktree_finished "$name" "$dir" || echo "  its finished worktree does not match the configured R114 recipe (extra diff or Cargo.lock)"
+        else
+            diff -q <(cd "$tmp/$name" && ls) <(cd "$p" && ls | grep '\.patch$') > /dev/null ||
+                diff <(cd "$tmp/$name" && ls) <(cd "$p" && ls | grep '\.patch$') | sed -n 's/^</  only there:/p; s/^>/  only in gpu\/patches:/p'
+            for f in "$tmp/$name"/*.patch; do
+                [ -e "$f" ] && [ -e "$p/${f##*/}" ] || continue
+                cmp -s <(hunks < "$f") <(hunks < "$p/${f##*/}") || echo "  differs: ${f##*/}"
+            done
+        fi
         status=1
     fi
 done <<< "$SOURCES"

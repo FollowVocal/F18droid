@@ -1,5 +1,16 @@
 # Changelog
 
+## R115.1 — public repository build consistency
+
+- Added `gpu/r114-series.conf` and updated `scripts/gpu-sources.sh` so the default R114
+  GPU source preparation path reproduces the exact R114 snapshots: metal2vulkan
+  48 patches + pinned `third_party/metal2vulkan/Cargo.lock`; reims-vgpu upstream
+  `abc5591f` + prepare + patches `0001`–`0023` + `0028` + `reims-vgpu-r114-diag.diff`.
+  Historical patches `0024`–`0027` remain in `gpu/patches/reims-vgpu/` but are not
+  applied by default.
+- Verified source-preparation consistency from a fresh public clone (file-by-file
+  comparison against R114 snapshots); no full clean-host APK build or APK change.
+
 ## v0.1.0-alpha.1 — R114/378 public source candidate
 
 - Public source repository established as an official GitHub fork of `tiann/iDroid`
