@@ -40,7 +40,7 @@ release binaries in this repository.
 | `gpu/` | GPU host, GPU patch series under `gpu/patches/`, bundle support and GPU docs |
 | `guest/` | Guest-side components (audio, camera, DNS, installer, clipboard) |
 | `third_party/metal2vulkan/` | R114 metal2vulkan source snapshot (`9eefd45`, with lockfile) |
-| `third_party/reims-vgpu/` | R114 reims-vgpu source snapshot (`abc5591f` + F18droid patch series applied) |
+| `third_party/reims-vgpu/` | exact R114 reims-vgpu source snapshot (`abc5591f` + R114 patch subset and diagnostic delta; see [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)) |
 | `scripts/` | Build, test, staging and development scripts |
 | `licenses/` | GPL/LGPL texts, third-party notices, Rust/Go license inventories and trademarks |
 | `docs/` | Architecture, build, source mapping, third-party rights and upstream reference docs |

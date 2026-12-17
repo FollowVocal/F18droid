@@ -7,7 +7,7 @@
 - `main` points to the sanitized R114/378 full source tree (based on
   `tiann/iDroid` main at the time of import plus one public import commit).
 - Includes the complete metal2vulkan R114 source snapshot and its 48-patch series, plus
-  the reims-vgpu snapshot at `abc5591f` with prepare step and 28-patch series.
+  the exact R114 reims-vgpu snapshot at `abc5591f` (prepare + patches 0001–0023 + 0028 + five-file diagnostic delta; patches 0024–0027 are retained in the series but not applied in the snapshot).
 - Includes GPL/LGPL texts, Go notices, Rust crate SPDX inventory, third-party rights
   notes, build guide, architecture notes and F18droid-specific issue templates.
 - Public-source sanitization/adaptation: `app/standalone.properties` uses `CHANGE_ME`

@@ -48,8 +48,11 @@ F18droid's changes are maintained as patch series under `gpu/patches/`:
 
 - `gpu/patches/metal2vulkan/`: 48 patches on upstream `ea3ae5c`, producing R114
   `9eefd45`.
-- `gpu/patches/reims-vgpu/`: `prepare.sh` + `android-as-linux.py` + 28 patches on
-  upstream `abc5591f`.
+- `gpu/patches/reims-vgpu/`: `prepare.sh` + `android-as-linux.py` + 28 numbered patches
+  maintained against upstream `abc5591f`. The exact R114 snapshot applies patches
+  `0001`–`0023` and `0028` plus the five-file diagnostic delta in
+  `gpu/patches/reims-vgpu-r114-diag.diff`; patches `0024`–`0027` are retained in the
+  series but not applied in the R114 snapshot (see `SOURCE-MAPPING.md`).
 - `gpu/patches/mesa/`: optional Mesa Turnip patches for the alternate driver target
   (not used by the R114 APK).
 
