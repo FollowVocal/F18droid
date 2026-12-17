@@ -1,0 +1,761 @@
+//! Texture reads, writes, fences, queries, and null checks end to end.
+//!
+//! These are structural and L3 tests: every compiled module passes `spirv-val` under the
+//! profile (`G-val`), and the tests check the declarations, strategies, facts, and interface the
+//! lowering chose. Texel values are checked on the CPU interpreter's image model in
+//! `src/tests/engine_texture_interp.rs`.
+//!
+//! - The storage-image format follows the slot's `StorageImageChoice`: without one, a formatless
+//!   profile declares `Unknown` and every other profile needs the input.
+//! - Texel buffers are buffer images; cube reads by face sample the cube element;
+//!   `is_null_texture` reads the slot's resource ID, and the census counts the code only a nil
+//!   texture's arm runs apart.
+//! - Writes are guarded exactly when `robustImageAccess` is missing; reads clamp exactly under
+//!   containment without it.
+//! - The image-operand legality matrix: the refusals of unmodelled forms.
+//!
+//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::engine_word_phases::identity_profiles;
+use crate::budget::SPIRV_WORDS;
+use crate::device::profile::DeviceProfile;
+use crate::device::requirements::VkFeature;
+use crate::device::{Device, DeviceDescription};
+use crate::error::{Cause, Error, Feature, IdentityCause, LowerFamily, RuntimeInput, Unsupported};
+use crate::library::{FunctionArtifact, FunctionConstantValues};
+use crate::lower::select::LowerInputs;
+use crate::metal::format::storage_image_choice;
+use crate::metal::{PixelFormat, TextureType};
+use crate::pipeline::artifact::PrecisionNote;
+use crate::pipeline::compile::{compile_bitcode, EntryRef};
+use crate::pipeline::facts::RuntimeFact;
+use crate::pipeline::interface::SlotInterface;
+use crate::pipeline::link::{link, LinkInputs};
+use crate::pipeline::lower_inputs::StorageImageClass;
+use crate::pipeline::sym::{
+    HandleClass, ImageAccess, ImageDim, ImageHandleClass, ResourceKind, SampledType, SlotClass,
+    SlotRef, Stage, StorageFormatClass,
+};
+use crate::pipeline::testing::{
+    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, meter, profile,
+    AssembleError,
+};
+use crate::spirv::testing::committed_profiles;
+
+const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
+
+fn fixture(name: &str) -> Option<Vec<u8>> {
+    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
+        Ok(b) => Some(b),
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            None
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
+    }
+}
+
+fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let text = format!(
+        "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "m2v-texture-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let ll = dir.join("k.ll");
+    std::fs::write(&ll, &text).expect("write");
+    let r = llvm_assemble(&ll);
+    let _ = std::fs::remove_dir_all(&dir);
+    match r {
+        Ok(b) => Some(b),
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            None
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
+    }
+}
+
+fn texture_slot(index: u32) -> SlotRef {
+    SlotRef {
+        stage: Stage::Kernel,
+        class: SlotClass::Texture,
+        index,
+    }
+}
+
+fn with_inputs(
+    bc: &[u8],
+    entry: &str,
+    p: &DeviceProfile,
+    inputs: &LowerInputs,
+) -> Result<std::sync::Arc<FunctionArtifact>, Error> {
+    compile_bitcode(
+        bc,
+        EntryRef::Name(entry),
+        &FunctionConstantValues::defaults(),
+        p,
+        inputs,
+        &mut meter(),
+        SPIRV_WORDS,
+    )
+}
+
+fn ok(
+    a: Result<std::sync::Arc<FunctionArtifact>, Error>,
+    p: &DeviceProfile,
+    what: &str,
+) -> std::sync::Arc<FunctionArtifact> {
+    let a = a.unwrap_or_else(|e| panic!("{what}: compile: {e}"));
+    link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+    a
+}
+
+/// The opcodes of a SPIR-V module, in order.
+fn opcodes(words: &[u32]) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        out.push((words[i] & 0xFFFF) as u16);
+        i += n.max(1);
+    }
+    out
+}
+
+const OP_IMAGE_QUERY_SIZE: u16 = 104;
+const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_READ: u16 = 98;
+const OP_IMAGE_WRITE: u16 = 99;
+
+fn uses(a: &FunctionArtifact, name: &str) -> u32 {
+    a.strategies.entries.get(name).map_or(0, |u| u.uses)
+}
+
+/// Without a choice, a profile that writes storage images without a format (every committed one)
+/// declares the write-only storage image `Unknown`, and any other needs the slot's format. With
+/// the planner's rgba8 choice, a formatless choice compiles, and a declared format is refused: the
+/// identity arrays hold formatless storage images only.
+#[test]
+fn storage_format_follows_the_choice_and_the_profile() {
+    let Some(bc) = fixture("storage_texture_write") else {
+        return;
+    };
+    let slot = texture_slot(0);
+    let (mut formatless, mut declared) = (0, 0);
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let images = &p.fields().images;
+        let r = compile(&bc, "storage_texture_write", &p);
+        if images.storage_write_without_format {
+            ok(r, &p, &stem);
+        } else {
+            assert_eq!(
+                r.err(),
+                Some(Error::NeedsInput(RuntimeInput::StorageTextureFormat {
+                    slot
+                })),
+                "{stem}"
+            );
+        }
+        // A profile whose format table lacks rgba8 storage has no rgba8 choice to compile.
+        let Ok(choice) = storage_image_choice(PixelFormat::RGBA8Unorm, &p) else {
+            continue;
+        };
+        let declares = choice.vk_format != crate::vk::Format::UNDEFINED;
+        let mut inputs = LowerInputs::new();
+        inputs.storage_images.insert(slot, choice);
+        let what = format!("{stem} rgba8");
+        let r = with_inputs(&bc, "storage_texture_write", &p, &inputs);
+        if declares {
+            declared += 1;
+            match r {
+                Err(Error::Unsupported(u)) => assert_eq!(
+                    u.cause,
+                    Some(Cause::Identity(IdentityCause::TextureState)),
+                    "{what}: {u}"
+                ),
+                other => panic!("{what}: {:?}", other.map(|_| ())),
+            }
+            continue;
+        }
+        formatless += 1;
+        let a = ok(r, &p, &what);
+        assert_eq!(
+            uses(&a, "texture.write") + uses(&a, "texture.write_guarded"),
+            1
+        );
+        match a.interface.slots.get(&slot) {
+            Some(SlotInterface::Texture(t)) => {
+                assert_eq!(t.texture_type, TextureType::Type2D);
+                assert!(t.access.write && !t.access.read);
+            }
+            other => panic!("{stem}: slot 0 interface {other:?}"),
+        }
+    }
+    // The read-and-write choice declares rgba8 where the device reads no storage image without a
+    // format, and is formatless elsewhere.
+    assert!(formatless > 0 && declared > 0, "{formatless} {declared}");
+}
+
+/// A texture buffer is a buffer image, read by a fetch and written by an image write.
+#[test]
+fn texel_buffers_are_buffer_images() {
+    let Some(bc) = fixture("texture_ops") else {
+        return;
+    };
+    let p = profile("moltenvk-m3").expect("profile");
+    let a = ok(compile(&bc, "texel_buffers", &p), &p, "texel_buffers");
+    for i in [0, 1] {
+        match a.interface.slots.get(&texture_slot(i)) {
+            Some(SlotInterface::Texture(t)) => {
+                assert_eq!(t.texture_type, TextureType::TextureBuffer)
+            }
+            other => panic!("slot {i}: {other:?}"),
+        }
+    }
+    let ops = opcodes(&a.module.words);
+    assert!(ops.contains(&OP_IMAGE_FETCH) && ops.contains(&OP_IMAGE_WRITE));
+}
+
+/// A `half` texel's NaN is the device's decode: Metal hands back the texel's own NaN, and Vulkan
+/// states no encoding for a 16-bit float texel's decode, so a module that reads a `half` texel
+/// records `DeviceNanEncoding`, and one that only reads `float` texels into memory, with no float
+/// arithmetic, does not.
+#[test]
+fn a_half_texel_read_records_the_device_nan_encoding() {
+    let Some(bc) = fixture("texture_ops") else {
+        return;
+    };
+    let mut half = 0;
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let f = ok(compile(&bc, "cube_faces", &p), &p, &stem);
+        assert!(
+            !f.precision.contains(&PrecisionNote::DeviceNanEncoding),
+            "{stem}: {:?}",
+            f.precision
+        );
+        if p.fields().images.storage_write_without_format {
+            let h = ok(compile(&bc, "short_texels", &p), &p, &stem);
+            assert!(
+                h.precision.contains(&PrecisionNote::DeviceNanEncoding),
+                "{stem}: {:?}",
+                h.precision
+            );
+            half += 1;
+        }
+    }
+    assert!(
+        half > 0,
+        "no committed profile compiles short_texels without inputs"
+    );
+}
+
+/// OpIsNan.
+const OP_IS_NAN: u16 = 156;
+
+/// A `half` written to a storage texture stores a NaN as the device converts the half widened,
+/// noted where that need not be Metal's (the half's own bits in a 16-bit float channel,
+/// `0x7fc00000` in a 32-bit one). `txt_level_write` writes halves no arithmetic makes. Under the
+/// identity domains its slot declares no format, so the format bound there may hold a NaN: the
+/// write tests no NaN and records `DeviceNanEncoding` statically, unspecialized, on every
+/// committed profile that compiles it.
+#[test]
+fn a_half_texel_write_records_the_device_nan_encoding_where_it_may_not_be_metal_s() {
+    let Some(bc) = fixture("txt_level_write") else {
+        return;
+    };
+    let mut compiled = 0;
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let a = match compile(&bc, "txt_level_write", &p) {
+            // A profile that cannot index the level views (or asks for more) has no module.
+            Err(Error::NeedsInput(_) | Error::Unsupported(_)) => continue,
+            a => ok(a, &p, &stem),
+        };
+        let tests = opcodes(&a.module.words).contains(&OP_IS_NAN);
+        assert!(!tests, "{stem}: tests a NaN");
+        assert!(
+            a.precision.contains(&PrecisionNote::DeviceNanEncoding),
+            "{stem}: {:?}",
+            a.precision
+        );
+        compiled += 1;
+    }
+    assert!(
+        compiled > 0,
+        "no committed profile compiles txt_level_write"
+    );
+}
+
+/// The NaN of a `half` texel a kernel loads from a buffer and writes (`fpv_srgb_write_half`): the
+/// write's own `DeviceNanEncoding` accounts for it, and the module records `NativeNanEncoding` for
+/// the texel it stores, on `moltenvk-m3` and on `lavapipe`. Under the identity domains the slot
+/// declares no format, so the write records `DeviceNanEncoding` statically, unspecialized: it holds
+/// of every family the bound format may be (a 32-bit float, the packed small float, a 16-bit
+/// float).
+#[test]
+fn a_half_texel_write_s_nan_into_wide_and_small_float_images_is_the_device_s() {
+    let Some(bc) = fixture("fpv_srgb_storage") else {
+        return;
+    };
+    for stem in ["moltenvk-m3", "lavapipe"] {
+        let p = profile(stem).expect(stem);
+        let a = ok(compile(&bc, "fpv_srgb_write_half", &p), &p, stem);
+        for note in [
+            PrecisionNote::NativeNanEncoding,
+            PrecisionNote::DeviceNanEncoding,
+        ] {
+            assert!(
+                a.precision.contains(&note),
+                "{stem}: {note:?}: {:?}",
+                a.precision
+            );
+        }
+    }
+}
+
+/// A constant texel none of whose lanes is a NaN stores no NaN, so its write records no
+/// `DeviceNanEncoding` whatever the device's encoding: `storage_texture_write`'s `float4` constant
+/// and `txt_level_write` with its texel made a `half4` constant, under a choice of each float
+/// format and a formatless one, on every committed profile. The same writes of a computed or NaN
+/// texel record it under the formatless choice.
+#[test]
+fn a_constant_texel_without_a_nan_records_no_nan_encoding() {
+    use crate::pipeline::lower_inputs::StorageImageChoice;
+    use crate::vk::Format as F;
+    let Some(computed) = fixture("txt_level_write") else {
+        return;
+    };
+    let text = std::fs::read_to_string(engine_dir().join("txt_level_write.ll")).expect("fixture");
+    let body: String = text
+        .lines()
+        .filter(|l| !l.starts_with("target "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let texel = "<4 x half> %9, i16 %10";
+    assert_eq!(body.matches(texel).count(), 1, "txt_level_write's write");
+    let constant = |lanes: &str| body.replace(texel, &format!("<4 x half> <{lanes}>, i16 %10"));
+    let Some(zero) = assemble(
+        "half-constant",
+        &constant("half 0xH0000, half 0xH3C00, half 0xH8000, half 0xH7BFF"),
+    ) else {
+        return;
+    };
+    let nan = assemble(
+        "half-nan",
+        &constant("half 0xH0000, half 0xH7E00, half 0xH0000, half 0xH3C00"),
+    )
+    .expect("assembled");
+    let Some(float) = fixture("storage_texture_write") else {
+        return;
+    };
+    let slot = texture_slot(0);
+    let mut formatless = 0;
+    for (stem, p) in committed_profiles().expect("profiles") {
+        for format in [
+            F::R16G16B16A16_SFLOAT,
+            F::R32G32B32A32_SFLOAT,
+            F::B10G11R11_UFLOAT_PACK32,
+            F::UNDEFINED,
+        ] {
+            let mut inputs = LowerInputs::new();
+            inputs.storage_images.insert(
+                slot,
+                StorageImageChoice::new(format, StorageImageClass::Identity),
+            );
+            for (bc, entry, constant) in [
+                (&zero, "txt_level_write", true),
+                (&nan, "txt_level_write", false),
+                (&computed, "txt_level_write", false),
+                (&float, "storage_texture_write", true),
+            ] {
+                let what = format!("{stem}: {entry} under {format:?}, constant {constant}");
+                let a = match with_inputs(bc, entry, &p, &inputs) {
+                    Err(Error::NeedsInput(_) | Error::Unsupported(_)) => continue,
+                    a => ok(a, &p, &what),
+                };
+                let noted = a.precision.contains(&PrecisionNote::DeviceNanEncoding);
+                if constant {
+                    assert!(!noted, "{what}: {:?}", a.precision);
+                } else if format == F::UNDEFINED && entry == "txt_level_write" {
+                    assert!(noted, "{what}");
+                    formatless += 1;
+                }
+            }
+        }
+    }
+    assert!(formatless > 0, "no profile compiled the formatless writes");
+}
+
+/// Under the identity domains a sampled cube or cube array read by face is its cube element, the
+/// texture's cube view, which the read samples at the texel's centre through element 0 of the
+/// plain sampler array (`emit::cube_face_texel`), a depth cube's and depth cube array's as any
+/// other's: `cube_faces` and `unk_read_depth_cube` compile and pass L3 on every profile the
+/// identity domains derive, state no `ImageViewShape`, take their two textures from the sampled
+/// float cube and cube-array classes (the depth ones' for the depth fixture) and their sampler
+/// from the plain array, and sample at an explicit level where they fetch nothing. The texels they
+/// read are a device's (the runtime's `tests::cube_reads`, and the validation case of
+/// `cube_faces`): the CPU interpreter models no sampler.
+#[test]
+fn an_identity_cube_read_by_face_samples_its_cube_element() {
+    let profiles = identity_profiles();
+    assert!(
+        !profiles.is_empty(),
+        "no profile the identity domains derive"
+    );
+    let cube = |arrayed, depth_compare| {
+        ResourceKind::Heap(HandleClass::Image(ImageHandleClass {
+            dim: ImageDim::Cube,
+            arrayed,
+            multisampled: false,
+            sampled_type: SampledType::Float,
+            depth_compare,
+            access: ImageAccess::Sampled,
+            format: StorageFormatClass::NotStorage,
+        }))
+    };
+    for (name, entry, depth) in [
+        ("texture_ops", "cube_faces", false),
+        ("unk_read_depth_cube", "unk_read_depth_cube", true),
+    ] {
+        let Some(bc) = fixture(name) else {
+            return;
+        };
+        for (stem, p) in &profiles {
+            let (a, plan, _) =
+                compile_kept(&bc, entry, p).unwrap_or_else(|e| panic!("{stem}: {entry}: {e}"));
+            link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: {entry}: L3: {e}"));
+            assert!(
+                !(plan.facts.iter()).any(|f| matches!(f, RuntimeFact::ImageViewShape { .. })),
+                "{stem}: {entry}: {:?}",
+                plan.facts
+            );
+            let linked = link(&[&a], &LinkInputs::standalone(), p)
+                .unwrap_or_else(|e| panic!("{stem}: {entry}: {e}"));
+            let at = |binding: (u32, u32)| -> Vec<ResourceKind> {
+                let mut kinds: Vec<ResourceKind> = (linked.table.bindings.iter())
+                    .filter(|(_, b)| **b == binding)
+                    .map(|(s, _)| s.kind)
+                    .collect();
+                kinds.sort();
+                kinds
+            };
+            let mut want = vec![cube(false, depth), cube(true, depth)];
+            want.sort();
+            assert_eq!(at((1, 0)), want, "{stem}: {entry}: the sampled classes");
+            assert_eq!(
+                at((1, 2)),
+                vec![ResourceKind::Heap(HandleClass::Sampler {
+                    compare: false,
+                    integer: false
+                })],
+                "{stem}: {entry}: the sampler arrays"
+            );
+            let ops = opcodes(&a.module.words);
+            assert!(
+                ops.contains(&OP_IMAGE_SAMPLE_EXPLICIT_LOD),
+                "{stem}: {entry}"
+            );
+            assert!(!ops.contains(&OP_IMAGE_FETCH), "{stem}: {entry}");
+        }
+    }
+}
+
+/// `is_null_texture` reads the slot's resource ID; a storage slot only queried needs no format
+/// feature; a size query at a nonzero level answers from the first level on every profile.
+#[test]
+fn queries_and_null_checks() {
+    let Some(bc) = fixture("texture_ops") else {
+        return;
+    };
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let a = ok(compile(&bc, "queries", &p), &p, &stem);
+        // The two queries at level 1 answer from the first level.
+        assert_eq!(uses(&a, "texture.query_level"), 2, "{stem}");
+        assert_eq!(uses(&a, "texture.query"), 6, "{stem}");
+        assert_eq!(uses(&a, "texture.is_null"), 1, "{stem}");
+        assert!(opcodes(&a.module.words).contains(&OP_IMAGE_QUERY_LEVELS));
+    }
+}
+
+/// Profile `stem` without the robustness features `drop`.
+fn without(stem: &str, drop: &[VkFeature]) -> DeviceProfile {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../metal2vulkan-validation/profiles")
+        .join(format!("{stem}.json"));
+    let text = std::fs::read_to_string(path).expect("profile");
+    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    for f in drop {
+        desc.features.remove(f);
+    }
+    Device::from_queries(desc)
+        .expect("device")
+        .profile()
+        .clone()
+}
+
+/// A write is guarded by an image-size check exactly when `robustImageAccess` (either level)
+/// does not discard it, and a read is checked in the shader (clamped, and Metal's out-of-bounds
+/// texel selected) exactly under containment without `robustImageAccess2`, the one level whose
+/// out-of-bounds read is Metal's; the guarded and checked forms pass L3 too.
+#[test]
+fn containment_follows_image_robustness() {
+    let Some(bc) = fixture("texture_ops") else {
+        return;
+    };
+    let mut profiles = committed_profiles().expect("profiles");
+    profiles.push((
+        "moltenvk-m3 without robustImageAccess2".to_owned(),
+        without("moltenvk-m3", &[VkFeature::RobustImageAccess2]),
+    ));
+    profiles.push((
+        "moltenvk-m3 without image robustness".to_owned(),
+        without(
+            "moltenvk-m3",
+            &[VkFeature::RobustImageAccess, VkFeature::RobustImageAccess2],
+        ),
+    ));
+    let (mut robust2, mut robust1, mut not) = (0, 0, 0);
+    for (stem, p) in profiles {
+        let f = p.fields();
+        let robust_images = f.images.robust_image_access;
+        match (f.images.robust_image_access2, robust_images) {
+            (true, _) => robust2 += 1,
+            (false, true) => robust1 += 1,
+            (false, false) => not += 1,
+        }
+        let a = ok(compile(&bc, "depth_ms", &p), &p, &stem);
+        let clamped = !f.images.robust_image_access2;
+        assert_eq!(uses(&a, "texture.read_clamped") == 2, clamped, "{stem}");
+        assert_eq!(uses(&a, "texture.read") == 2, !clamped, "{stem}");
+        if p.fields().images.storage_write_without_format {
+            let a = ok(compile(&bc, "short_texels", &p), &p, &stem);
+            assert_eq!(
+                uses(&a, "texture.write_guarded") == 1,
+                !robust_images,
+                "{stem}"
+            );
+            assert_eq!(
+                opcodes(&a.module.words).contains(&OP_IMAGE_QUERY_SIZE),
+                !robust_images,
+                "{stem}"
+            );
+        }
+    }
+    assert!(
+        robust2 > 0 && robust1 > 0 && not > 0,
+        "robust2 {robust2}, robust1 {robust1}, not {not}"
+    );
+}
+
+/// The legality matrix of unmodelled forms: each is a typed refusal, never output.
+#[test]
+fn unmodelled_texture_forms_are_refused() {
+    let Some(bc) = fixture("texture_ops") else {
+        return;
+    };
+    let not_implemented = Unsupported::not_implemented(Feature::Lowering(LowerFamily::Texture));
+    // A write at a dynamic level indexes the slot's level views by a non-uniform value: where the
+    // profile cannot, the typed refusal names the feature (before any storage-format input, which
+    // cannot change it).
+    let non_uniform = Unsupported::needs(
+        Feature::Lowering(LowerFamily::Texture),
+        crate::error::Capability::Feature(
+            crate::device::requirements::VkFeature::ShaderStorageImageArrayNonUniformIndexing,
+        ),
+    );
+    for (stem, p) in committed_profiles().expect("profiles") {
+        match compile(&bc, "write_lod", &p) {
+            Ok(a) if p.fields().descriptors.non_uniform_storage_image => {
+                ok(Ok(a), &p, &stem);
+            }
+            Err(Error::NeedsInput(_)) if p.fields().descriptors.non_uniform_storage_image => {}
+            // The slot's level views past the stage's storage images (the runtime floor's 4).
+            Err(Error::Unsupported(u))
+                if p.fields().descriptors.non_uniform_storage_image
+                    && u.feature == Feature::DescriptorCount =>
+            {
+                assert!(
+                    matches!(
+                        &u.needs,
+                        crate::error::Needs::AnyOf(alts) if alts.iter().flatten().any(|c| matches!(
+                            c,
+                            crate::error::Capability::Limit { limit, .. }
+                                if *limit == crate::device::requirements::VkLimit::MaxPerStageDescriptorStorageImages
+                        ))
+                    ),
+                    "{stem}: {u:?}"
+                );
+            }
+            Err(Error::Unsupported(u)) if !p.fields().descriptors.non_uniform_storage_image => {
+                assert_eq!(
+                    (u.feature, u.needs),
+                    (non_uniform.feature.clone(), non_uniform.needs.clone()),
+                    "{stem}"
+                )
+            }
+            other => panic!("{stem}: write_lod {:?}", other.map(|_| ())),
+        }
+    }
+    let p = profile("moltenvk-m3").expect("profile");
+    // A read whose status word is read.
+    let status = "%st = extractvalue { <4 x float>, i8 } %r, 1\n  %w = zext i8 %st to i32\n  store i32 %w, ptr addrspace(1) %out, align 4";
+    let Some(bc) = assemble("status", &read_kernel(status)) else {
+        return;
+    };
+    match compile(&bc, "k", &p) {
+        Err(Error::Unsupported(u)) => assert_eq!(u.needs, not_implemented.needs),
+        other => panic!("status read: {:?}", other.map(|_| ())),
+    }
+    // The same read of the texel only compiles, as a fetch.
+    let texel = "%v = extractvalue { <4 x float>, i8 } %r, 0\n  %x = extractelement <4 x float> %v, i32 0\n  %w = bitcast float %x to i32\n  store i32 %w, ptr addrspace(1) %out, align 4";
+    let Some(bc) = assemble("texel", &read_kernel(texel)) else {
+        return;
+    };
+    let a = ok(compile(&bc, "k", &p), &p, "texel");
+    let ops = opcodes(&a.module.words);
+    assert!(ops.contains(&OP_IMAGE_FETCH) && !ops.contains(&OP_IMAGE_READ));
+}
+
+/// A kernel reading `texture2d<float, read>` slot 0 at `gid` into `%r`, then running `tail`
+/// (which may store to `uint *out`, buffer 0).
+fn read_kernel(tail: &str) -> String {
+    format!(
+        r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, <2 x i32> %gid) {{
+  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 1)
+  {tail}
+  ret void
+}}
+
+declare ptr addrspace(2) @air.get_read_sampler()
+declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"t"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
+!5 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}}
+"#
+    )
+}
+
+const OP_TYPE_IMAGE: u16 = 25;
+
+/// The `Image Format` operands of a module's `OpTypeImage`s.
+fn image_formats(words: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if (words[i] & 0xFFFF) as u16 == OP_TYPE_IMAGE {
+            out.extend(words.get(i + 8).copied());
+        }
+        i += n.max(1);
+    }
+    out
+}
+
+/// A kernel storing the width of `texture2d<uint, access::write>` slot 0, which it only queries.
+const UINT_QUERY_ONLY: &str = r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out) {
+  %w = call i32 @air.get_width_texture_2d(ptr addrspace(1) %t, i32 0)
+  store i32 %w, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<uint, write>", !"air.arg_name", !"t"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+
+/// VUID-StandaloneSpirv-Image-04965: a storage slot only queried is declared `Unknown` whatever the
+/// choice (the planner's own `R32Uint` choice, and choices whose numeric type or width disagree
+/// with the declared `float`), so every committed profile validates; a read or written slot whose
+/// choice disagrees with its texel class or width is `NotRepresentable`.
+#[test]
+fn storage_choices_must_match_the_texel_class() {
+    let Some(query_only) = assemble("uint_query_only", UINT_QUERY_ONLY) else {
+        return;
+    };
+    let Some(ops) = fixture("texture_ops") else {
+        return;
+    };
+    let Some(write) = fixture("storage_texture_write") else {
+        return;
+    };
+    use crate::pipeline::lower_inputs::StorageImageChoice;
+    use crate::vk::Format as F;
+    let slot = texture_slot(0);
+    let identity = |f: F| {
+        let mut inputs = LowerInputs::new();
+        inputs.storage_images.insert(
+            slot,
+            StorageImageChoice::new(f, StorageImageClass::Identity),
+        );
+        inputs
+    };
+    let representable = Unsupported::not_representable(Feature::Format);
+    let refused = |r: Result<std::sync::Arc<FunctionArtifact>, Error>, what: &str| match r {
+        Err(Error::Unsupported(u)) => assert_eq!(
+            (u.feature, u.needs),
+            (representable.feature.clone(), representable.needs.clone()),
+            "{what}"
+        ),
+        other => panic!("{what}: {:?}", other.map(|_| ())),
+    };
+    let mut planned = 0;
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let mut choices = vec![F::R32_UINT, F::R8G8B8A8_UNORM, F::R32_SFLOAT, F::R64_UINT];
+        if let Ok(c) = storage_image_choice(PixelFormat::R32Uint, &p) {
+            planned += 1;
+            choices.push(c.vk_format);
+        }
+        for f in choices {
+            let what = format!("{stem} query-only {f:?}");
+            let a = ok(with_inputs(&query_only, "k", &p, &identity(f)), &p, &what);
+            assert_eq!(
+                image_formats(&a.module.words),
+                vec![0],
+                "{what}: not Unknown"
+            );
+        }
+        // `texture2d<uint, access::read_write>` with a float, unorm, or 64-bit choice.
+        for f in [F::R8G8B8A8_UNORM, F::R32_SFLOAT, F::R64_UINT, F::R32_SINT] {
+            refused(
+                with_inputs(&ops, "read_write_fence", &p, &identity(f)),
+                &format!("{stem} uint read_write {f:?}"),
+            );
+        }
+        // `texture2d<float, access::write>` with an integer or 64-bit choice.
+        for f in [F::R32_UINT, F::R8G8B8A8_SINT, F::R64_SINT] {
+            refused(
+                with_inputs(&write, "storage_texture_write", &p, &identity(f)),
+                &format!("{stem} float write {f:?}"),
+            );
+        }
+        // The matching choice compiles.
+        ok(
+            with_inputs(&ops, "read_write_fence", &p, &identity(F::R32_UINT)),
+            &p,
+            &format!("{stem} uint read_write R32_UINT"),
+        );
+    }
+    assert!(
+        planned > 0,
+        "no committed profile plans an R32Uint storage image"
+    );
+}

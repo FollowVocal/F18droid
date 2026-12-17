@@ -2,3 +2,17 @@
 /build/
 __pycache__/
 .DS_Store
+
+# Local build environment and secrets (never commit)
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+keystore.properties
+local.properties
+*.log
+
+# Local GPU/build caches
+.cache/

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- iOS 18 wallpaper-inspired flowing colour field: deep blue, violet, pink, amber, teal. -->
+    <path android:fillColor="#121A4B" android:pathData="M0,0H108V108H0Z" />
+    <path android:fillColor="#FF3D6EFF" android:fillAlpha="0.85" android:pathData="M0,0H108V54C82,70 58,36 28,58C14,68 6,64 0,70Z" />
+    <path android:fillColor="#FF8A5BFF" android:fillAlpha="0.78" android:pathData="M108,8V78C84,96 62,66 36,82C20,92 8,86 0,92V52C18,40 34,42 52,34C74,24 88,20 108,8Z" />
+    <path android:fillColor="#FFFF67B8" android:fillAlpha="0.72" android:pathData="M108,52V108H44C48,92 66,86 78,72C88,61 96,58 108,52Z" />
+    <path android:fillColor="#FFFFB05C" android:fillAlpha="0.78" android:pathData="M0,76C18,72 30,84 48,88C62,91 76,96 84,108H0Z" />
+    <path android:fillColor="#FF35D8D0" android:fillAlpha="0.55" android:pathData="M0,0H30C22,18 10,26 0,34Z" />
+    <path android:fillColor="#FFFFFFFF" android:fillAlpha="0.16" android:pathData="M0,30C30,12 54,40 78,22C90,13 100,10 108,8V20C98,22 88,28 78,38C54,58 30,32 0,50Z" />
+</vector>

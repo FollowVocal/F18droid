@@ -11,8 +11,7 @@
 
 namespace idroid::mig {
 
-enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet, kTaskName, kCount };
-inline constexpr int kKobjCount = static_cast<int>(Kobj::kCount);
+enum class Kobj : uint8_t { kNone, kTask, kHost, kHostPriv, kThread, kClock, kSemaphore, kIoMain, kMemEntry, kIoObject, kIoIterator, kIoConnect, kFileport, kIoSurface, kVoucher, kWorkInterval, kIoInterest, kEventlink, kTaskIdentityToken, kAuditSession, kTaskInfo, kProcessorSet };
 
 // Identifies a port name as a kernel object of this process (0: not one).
 Kobj kobject(uint32_t name);
@@ -23,7 +22,6 @@ struct Request {
   // Filled by parse(): inline data after the descriptors and the NDR record, and the
   // port names carried by port descriptors (in order).
   uint64_t kobj_data = 0;  // the destination kernel object's data (task index, ...)
-  int32_t kobj_pid = -1;   // stable guest pid captured under IPC lock for kTask/kTaskName
   const uint8_t* data = nullptr;
   uint32_t data_size = 0;
   uint32_t nports = 0;
@@ -44,6 +42,7 @@ struct ReplySpec {
   const void* ool = nullptr;
   uint32_t ool_len = 0;
   bool has_ool = false;
+  std::vector<uint8_t> ool_storage;  // per-reply OOL bytes; keeps concurrent replies isolated
   std::vector<uint8_t> payload;
   void u32(uint32_t v) { append(&v, 4); }
   void u64(uint64_t v) { append(&v, 8); }

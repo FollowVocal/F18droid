@@ -7,12 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -413,13 +411,7 @@ func TestApplyCodePatches(t *testing.T) {
 		{addr: 0x20040, expect: []uint32{0x22222222, 0x33333333}, words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}},
 	}
 	defer func() { activePatches = old }()
-	reset := func(uuid string) {
-		replaced.Lock()
-		replaced.uuid, replaced.words = uuid, map[uint64]uint32{}
-		replaced.Unlock()
-	}
 
-	reset("")
 	b := patchCacheFile(0x48)
 	if n, err := applyCodePatches(b); n != 2 || err != nil {
 		t.Fatalf("made %d patches, %v, want 2", n, err)
@@ -432,8 +424,7 @@ func TestApplyCodePatches(t *testing.T) {
 	}
 
 	// A patch that does not fit in the file: the ones before it are not made either, and
-	// no word of them is recorded to restore (the next run would find them made already).
-	reset("5d2c3c24243038ad87c8de1e45cab89c")
+	// the next run would find them made already.
 	b = patchCacheFile(0x44)
 	if _, err := applyCodePatches(b); err == nil {
 		t.Fatal("a patch past the end of the file was made")
@@ -441,15 +432,8 @@ func TestApplyCodePatches(t *testing.T) {
 	if got := le.Uint32(b[0x1040:]); got != 0x11111111 {
 		t.Errorf("the first patch was made before the second failed: %#08x", got)
 	}
-	replaced.Lock()
-	n := len(replaced.words)
-	replaced.Unlock()
-	if n != 0 {
-		t.Errorf("%d words of a failed run would be restored", n)
-	}
 
 	// A patch whose expect is not there: nothing is made.
-	reset("")
 	b = patchCacheFile(0x48)
 	le.PutUint32(b[0x2044:], 0x44444444)
 	if _, err := applyCodePatches(b); err == nil {
@@ -465,7 +449,6 @@ func TestApplyCodePatches(t *testing.T) {
 		{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0xAAAAAAAA}},
 		{addr: 0x20040, sum: "044039e6fba2f8009382a5e2da0792ca603f8f397963d58975e179f836b480d2", words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}},
 	}
-	reset("")
 	b = patchCacheFile(0x48)
 	for _, run := range []string{"first", "second"} {
 		if n, err := applyCodePatches(b); n != 2 || err != nil {
@@ -484,166 +467,12 @@ func TestApplyCodePatches(t *testing.T) {
 		t.Errorf("a refused patch left %#08x", got)
 	}
 	activePatches[1] = codePatch{addr: 0x20040, expect: []uint32{0x22222222, 0x33333333}, words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}}
-
-	// What a cache with a list of its own replaced, for ikernel to put back for a GPU.
-	reset("5d2c3c24243038ad87c8de1e45cab89c")
-	b = patchCacheFile(0x48)
-	if _, err := applyCodePatches(b); err != nil {
-		t.Fatal(err)
-	}
-	replaced.Lock()
-	got := replaced.words
-	replaced.Unlock()
-	want := map[uint64]uint32{0x10040: 0x11111111, 0x20040: 0x22222222, 0x20044: 0x33333333}
-	if !maps.Equal(got, want) {
-		t.Errorf("restore words %#x, want %#x", got, want)
-	}
-}
-
-// The list is an iPad's too, and fails on code it was not made for, so a patch known for the
-// iPhone's cache alone is left out of every other, and where the cache cannot be told.
-func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
-	old, active := codePatches, activePatches
-	defer func() { codePatches, activePatches = old, active }()
-	codePatches = []codePatch{{addr: 0x1000}, {addr: 0x2000, phone: true}}
-	header := func(id string) []byte {
-		uuid, err := hex.DecodeString(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		b := make([]byte, 0x100)
-		copy(b[0x58:], uuid)
-		return b
-	}
-	for _, c := range []struct {
-		name string
-		main []byte // nil: no main file
-		want int
-	}{
-		{"iPhone", header(phoneCacheUUID), 2},
-		{"another", header(strings.Repeat("ab", 16)), 1},
-		{"truncated", header(phoneCacheUUID)[:0x60], 1},
-		{"missing", nil, 1},
-	} {
-		dir := t.TempDir()
-		if c.main != nil {
-			if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), c.main, 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		selectCodePatches(dir)
-		if len(activePatches) != c.want || activePatches[0].addr != 0x1000 {
-			t.Errorf("%s: patches %v, want %d", c.name, activePatches, c.want)
-		}
-	}
-}
-
-func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
-	old := activePatches
-	defer func() {
-		activePatches = old
-		replaced.Lock()
-		replaced.uuid, replaced.words = "", map[uint64]uint32{}
-		replaced.Unlock()
-	}()
-
-	dir := t.TempDir()
-	const macUUID = "c208f2eb29b03d9eba5645fd90e37b16"
-	uuidBytes, err := hex.DecodeString(macUUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := make([]byte, 0x2000)
-	copy(b, "dyld_v1  arm64e")
-	copy(b[0x58:], uuidBytes)
-	const tbl = 0x100
-	le.PutUint32(b[0x10:], tbl)
-	le.PutUint32(b[0x14:], 1)
-	const mapAddr = 0x181E8C000
-	const mapOff = 0x1000
-	le.PutUint64(b[tbl:], mapAddr)
-	le.PutUint64(b[tbl+8:], 0x1000)
-	le.PutUint64(b[tbl+16:], mapOff)
-	patchOff := uint64(mapOff + (macCodePatches[0].addr - mapAddr))
-	le.PutUint32(b[patchOff:], macCodePatches[0].expect[0])
-
-	cachePath := filepath.Join(dir, "dyld_shared_cache_arm64e")
-	if err := os.WriteFile(cachePath, b, 0o555); err != nil {
-		t.Fatal(err)
-	}
-
-	// Patch a sealed (0555) cache twice: word is patched, mode stays 0555, no restore files.
-	for i := 0; i < 2; i++ {
-		if err := patchCache(dir); err != nil {
-			t.Fatalf("pass %d: patchCache: %v", i+1, err)
-		}
-	}
-	gotBytes, err := os.ReadFile(cachePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := le.Uint32(gotBytes[patchOff:]); got != macCodePatches[0].words[0] {
-		t.Fatalf("patched word = %#08x, want %#08x", got, macCodePatches[0].words[0])
-	}
-	st, err := os.Stat(cachePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode().Perm() != 0o555 {
-		t.Fatalf("sealed mode = %#o, want 0555", st.Mode().Perm())
-	}
-	for _, rf := range []string{restoreFile, appsRestoreFile} {
-		if _, err := os.Stat(filepath.Join(dir, rf)); err == nil {
-			t.Fatalf("macOS cache unexpectedly wrote %s", rf)
-		}
-	}
-
-	// Defense in depth: even if a stray idroid-restore exists with macUUID, saveAppsRestore
-	// must neither panic nor write idroid-restore-apps.
-	if err := os.WriteFile(filepath.Join(dir, restoreFile), []byte("uuid "+macUUID+"\n181e8c00c 39556108\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := saveAppsRestore(dir); err != nil {
-		t.Fatalf("saveAppsRestore: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, appsRestoreFile)); err == nil {
-		t.Fatal("saveAppsRestore wrote apps restore file for non-GPU-restorable macOS cache")
-	}
-}
-
-func TestPhoneAndPadDisplayPatches(t *testing.T) {
-	old := activePatches
-	defer func() { activePatches = old }()
-	dir := t.TempDir()
-	const unknown = "00000000000000000000000000000000"
-	for _, uuid := range []string{phoneCacheUUID, padCacheUUID, unknown} {
-		header := make([]byte, 0x68)
-		id, err := hex.DecodeString(uuid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		copy(header[0x58:], id)
-		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), header, 0644); err != nil {
-			t.Fatal(err)
-		}
-		selectCodePatches(dir)
-		if found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1A88B49DC }); found != (uuid != unknown) {
-			t.Errorf("cache %s selected snapshot gamut patch: %t", uuid, found)
-		}
-		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168, layeredIconPC} {
-			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
-			if found != (uuid == phoneCacheUUID) {
-				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)
-			}
-		}
-	}
 }
 
 func TestCPUOverlay(t *testing.T) {
 	dir := t.TempDir()
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
 	path := filepath.Join(dir, cpuFile)
-	apps := filepath.Join(dir, cpuAppsFile)
 	write := func(name string, b []byte) {
 		t.Helper()
 		if err := os.WriteFile(name, b, 0600); err != nil {
@@ -658,9 +487,6 @@ func TestCPUOverlay(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("overlay for an unknown UUID")
 	}
-	if _, err := os.Stat(apps); !os.IsNotExist(err) {
-		t.Fatal("app overlay for an unknown UUID")
-	}
 
 	id, _ := hex.DecodeString(phoneCacheUUID)
 	copy(header[0x58:], id)
@@ -672,10 +498,7 @@ func TestCPUOverlay(t *testing.T) {
 	defer func() { codePatches, activePatches = old, active }()
 	codePatches = []codePatch{
 		{cpuSubcache: ".36", addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x11110000}},
-		{cpuSubcache: ".17", padCPU: true, addr: 0x30040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x22220000}},
-		{cpuSubcache: ".28", cpuApp: true, addr: 0x40040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x33330000}},
-		{cpuSubcache: ".36", always: true, padCPU: true, addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x44440000}},
-		{cpuSubcache: ".44", always: true, addr: 0x50040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x55550000}},
+		{cpuSubcache: ".17", addr: 0x30040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x22220000}},
 	}
 	activePatches = codePatches
 	unchanged := slices.Clone(b)
@@ -683,10 +506,6 @@ func TestCPUOverlay(t *testing.T) {
 		t.Fatal("CPU-only change reached the shared cache")
 	}
 	write(main+".36", b)
-	le.PutUint64(unchanged[0x40:], 0x50000)
-	write(main+".44", unchanged)
-	le.PutUint64(unchanged[0x40:], 0x40000)
-	write(main+".28", unchanged)
 	le.PutUint64(unchanged[0x40:], 0x30000)
 	b = slices.Clone(unchanged)
 	b[0x1040]++
@@ -706,14 +525,6 @@ func TestCPUOverlay(t *testing.T) {
 		if err != nil || string(got) != "uuid "+phoneCacheUUID+"\n10040 11110000\n30040 22220000\nend\n" {
 			t.Fatalf("bad CPU file %q, %v", got, err)
 		}
-		got, err = os.ReadFile(apps)
-		if err != nil || string(got) != "uuid "+phoneCacheUUID+"\n40040 33330000\nend\n" {
-			t.Fatalf("bad CPU app file %q, %v", got, err)
-		}
-		got, err = os.ReadFile(filepath.Join(dir, alwaysFile))
-		if err != nil || string(got) != "uuid "+phoneCacheUUID+"\n10040 44440000\n50040 55550000\nend\n" {
-			t.Fatalf("bad always file %q, %v", got, err)
-		}
 	}
 	write(main+".17", b)
 	if saveCPUOverlay(dir) == nil {
@@ -721,47 +532,6 @@ func TestCPUOverlay(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("stale CPU overlay remains")
-	}
-	write(main+".17", unchanged)
-	le.PutUint64(b[0x40:], 0x40000)
-	write(main+".28", b)
-	if saveCPUOverlay(dir) == nil {
-		t.Fatal("accepted changed app code")
-	}
-	if _, err := os.Stat(apps); !os.IsNotExist(err) {
-		t.Fatal("stale CPU app overlay remains")
-	}
-	// A phone-only always patch must be checked on updates, but never on the pad.
-	le.PutUint64(b[0x40:], 0x50000)
-	write(main+".44", b)
-	if saveCPUFile(main, dir, phoneCacheUUID, alwaysFile) == nil {
-		t.Fatal("accepted changed phone-only code")
-	}
-	if _, err := os.Stat(filepath.Join(dir, alwaysFile)); !os.IsNotExist(err) {
-		t.Fatal("stale always overlay remains")
-	}
-	id, _ = hex.DecodeString(padCacheUUID)
-	copy(header[0x58:], id)
-	write(main, header)
-	if err := saveCPUOverlay(dir); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != "uuid "+padCacheUUID+"\n30040 22220000\nend\n" {
-		t.Fatalf("pad must only get shared targets: %q, %v", got, err)
-	}
-	if _, err := os.Stat(apps); !os.IsNotExist(err) {
-		t.Fatal("app overlay written for pad UUID")
-	}
-	if got, err := os.ReadFile(filepath.Join(dir, alwaysFile)); err != nil || string(got) != "uuid "+padCacheUUID+"\n10040 44440000\nend\n" {
-		t.Fatalf("pad must get the always patches verified for it: %q, %v", got, err)
-	}
-	le.PutUint64(b[0x40:], 0x30000)
-	write(main+".17", b)
-	if saveCPUOverlay(dir) == nil {
-		t.Fatal("accepted changed pad code after an update")
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("stale pad CPU overlay remains")
 	}
 }
 

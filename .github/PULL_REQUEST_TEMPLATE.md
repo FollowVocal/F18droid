@@ -1,33 +1,26 @@
-<!--
-Thank you for the pull request. An automated review reads this description, and
-the maintainer decides from it, so what is written here saves a round.
-Delete the sections and comments that do not apply.
--->
+## Summary
 
-## What and why
+<!-- What does this change and why? -->
 
-<!-- The problem or the need, and what this changes. Link the issue if there is one. -->
+## Affected area
 
-## Testing
+- [ ] App / UI / resources
+- [ ] Kernel / initialization / swap / network / security boundary (requires owner review)
+- [ ] GPU host / patches / third_party snapshots
+- [ ] Guest component
+- [ ] Build scripts / dependencies / license notices
+- [ ] Documentation only
 
-<!--
-What you ran and what you observed. For a change in what users see or operate:
-the device (model, SoC/GPU, Android version), what you did, what happened.
-Say plainly what you could not test (a device or a guest you do not have).
-A change that only developers reach, a translation, or a refactor that keeps
-behaviour needs no device run.
--->
+## Verification
 
-## Screenshots
+- [ ] Host tests run (list below)
+- [ ] Static/source check only (no device claim)
+- [ ] Device test performed (device/Android/GPU details below; redact serials)
 
-<!--
-Required when the PR changes how the interface looks: a screenshot (a recording
-for motion) of each new or changed screen, taken on a device running this PR.
-Before and after when it alters something that exists. Delete otherwise.
--->
+## Safety / licensing checklist
 
-<!--
-Before opening: every commit is signed off (`git commit -s`), new source files
-carry an `SPDX-License-Identifier:` line, and nothing of Apple's is included
-(CONTRIBUTING.md).
--->
+- [ ] No keystore, password, token, local path, serial, private log or Apple firmware added
+- [ ] `app/standalone.properties` still contains placeholders only
+- [ ] No APK or automatic publish/release workflow added
+- [ ] Upstream copyright/license/trademark notices preserved
+- [ ] GPU patch/source mapping stays in sync (`SOURCE-MAPPING.md`)

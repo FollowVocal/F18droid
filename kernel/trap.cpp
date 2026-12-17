@@ -5,6 +5,7 @@
 #include <atomic>
 #include <signal.h>
 #include <unistd.h>
+#include <ctime>
 
 #include <cstdio>
 #include <cstring>
@@ -181,7 +182,10 @@ void dispatch(ucontext_t* uc) {
 }
 
 void guest_crashed(int sig) {
-  logf("ikernel: guest process ends on signal %d", sig);
+  struct timespec tc {};
+  clock_gettime(CLOCK_MONOTONIC, &tc);
+  logf("ikernel: [t=%lld.%03lld] guest process ends on signal %d", (long long)tc.tv_sec,
+       (long long)(tc.tv_nsec / 1000000), sig);
   proc::on_exit(proc::linux_signal_to_darwin(sig));
   signal(sig, SIG_DFL);
   raise(sig);  // the parent's wait sees the signal

@@ -34,14 +34,13 @@ final class GuestClipboard {
     };
     // One direction/status byte and an eight-byte request identifier.
     private static final int HEADER = 9, LIMIT = 4096;
-    private static final byte WAKE_OPEN = 'C', WAKE_RESTORE = 'c';
 
     static void menu(Activity a) {
         String[] items = {a.getString(R.string.clip_send), a.getString(R.string.clip_get),
                 a.getString(R.string.share_install)};
-        Dialogs.builder(a).setTitle(R.string.clip_title)
+        new android.app.AlertDialog.Builder(a, Ui.dialogTheme(a)).setTitle(R.string.clip_title)
                 .setItems(items, (dialog, i) -> {
-                    if (i == 2) Installer.manageHelper(a, Device.PHONE);
+                    if (i == 2) Installer.manageHelper(a, Device.current(a));
                     else copy(a, i == 0);
                 }).show();
     }
@@ -124,39 +123,28 @@ final class GuestClipboard {
 
     private static int launch(Activity a, String text, byte[] reply) throws IOException, ErrnoException {
         if (text.getBytes(StandardCharsets.UTF_8).length > LIMIT - HEADER) return -1;
-        File home = Device.PHONE.home(a);
+        File home = Device.current(a).home(a);
         File inbox = new InstallJobs(home).inbox;
         File selected = new File(inbox, ".clipboard-client");
         java.nio.file.Files.deleteIfExists(selected.toPath());
-        wake(inbox, WAKE_OPEN);
-        try {
-            File apps = new File(home, "root/private/var/mobile/Containers/Data/Application").getCanonicalFile();
-            long end = SystemClock.elapsedRealtime() + 12000;
-            while (SystemClock.elapsedRealtime() < end) {
-                SystemClock.sleep(240);
-                if (a.isDestroyed() || a.isFinishing()) return 0;
-                File dir = InstallJobs.clipboardCache(apps, selected);
-                if (dir == null || !new File(dir, "idroid-clip-in").exists()) continue;
-                try {
-                    int n = exchange(dir, text, reply);
-                    if (n != -2) return n;
-                } catch (ErrnoException e) {
-                    if (e.errno != OsConstants.ENXIO && e.errno != OsConstants.ENOENT) throw e;
-                }
+        FileDescriptor wake = pipe(inbox, ".wake", OsConstants.O_WRONLY);
+        try { Os.write(wake, new byte[]{'C'}, 0, 1); }
+        finally { Os.close(wake); }
+        File apps = new File(home, "root/private/var/mobile/Containers/Data/Application").getCanonicalFile();
+        long end = SystemClock.elapsedRealtime() + 12000;
+        while (SystemClock.elapsedRealtime() < end) {
+            SystemClock.sleep(240);
+            if (a.isDestroyed() || a.isFinishing()) return 0;
+            File dir = InstallJobs.clipboardCache(apps, selected);
+            if (dir == null || !new File(dir, "idroid-clip-in").exists()) continue;
+            try {
+                int n = exchange(dir, text, reply);
+                if (n != -2) return n;
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.ENXIO && e.errno != OsConstants.ENOENT) throw e;
             }
-            return 0;
-        } finally {
-            // Return iOS to whichever app or Home Screen was active before the clipboard
-            // helper came forward, instead of leaving iDroid Assistant's installer view open.
-            try { wake(inbox, WAKE_RESTORE); }
-            catch (IOException | ErrnoException ignored) { }
         }
-    }
-
-    private static void wake(File inbox, byte command) throws ErrnoException, IOException {
-        FileDescriptor fd = pipe(inbox, ".wake", OsConstants.O_WRONLY);
-        try { Os.write(fd, new byte[]{command}, 0, 1); }
-        finally { Os.close(fd); }
+        return 0;
     }
 
     private static FileDescriptor pipe(File dir, String name, int mode) throws ErrnoException, IOException {

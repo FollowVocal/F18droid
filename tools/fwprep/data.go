@@ -74,16 +74,6 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true, "Language": "en-US", "Locale": "en_US"}); err != nil {
 		return err
 	}
-	// A watch's setup is pairing with a phone, which there is none of here. ForceNoBuddy in
-	// com.apple.nanobuddy is the firmware's own switch for it ("PSSetupAssistantNeedsToRun
-	// is NO due to ForceNoBuddy", and the same for NanoRegistry's wish to pair and for the
-	// paired sync): Carousel goes to the watch face.
-	if isWatch(root) {
-		if err := writePlist(filepath.Join(v, "mobile/Library/Preferences/com.apple.nanobuddy.plist"), map[string]any{
-			"ForceNoBuddy": true, "SetupDone": true}); err != nil {
-			return err
-		}
-	}
 	// No lock screen: the phone is a window on an Android device, which has its own. With
 	// SpringBoard's SBDontLockEver the boot ends at the Home Screen, the screen stays on (no
 	// auto-lock) and the side button does not lock. Set as a managed preference of the user
@@ -93,13 +83,9 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	// The glass clock can disappear when Notification Centre settles, even with
-	// software rendering. Use SpringBoard's plain time style on both surfaces.
-	prefs := map[string]any{"SBDisallowGlassTime": true}
-	if !lockscreen {
-		prefs["SBDontLockEver"] = true
-	}
-	if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), prefs); err != nil {
+	if lockscreen {
+		os.Remove(filepath.Join(managed, "com.apple.springboard.plist"))
+	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
@@ -124,7 +110,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
+	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"))
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -468,11 +454,7 @@ func makeDisk(root, ikernel string) error {
 // enabled makes launchd hold their MachServices while respawning them every 10 s, stalling
 // clients such as appstored (45 s SystemAppMigrator timeout) and generating crash loops
 // during boot. Labels the system has disabled itself are kept.
-func disableDaemons(dir string, watch bool) error { return disableDaemonsBut(dir, watch, nil) }
-
-// disableDaemonsBut leaves enabled the jobs a package's IOKit service brings back
-// (iokitsvc.go, restoredJobs).
-func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
+func disableDaemons(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -487,15 +469,11 @@ func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	// What an earlier prune disabled, back on; then this device's, which a watch keeps of them.
+	// What an earlier prune disabled, back on; then this device's.
 	for _, label := range launchdReenabledLabels {
 		delete(disabled, label)
 	}
-	for _, label := range disabledLabels(watch) {
-		if restored[label] {
-			delete(disabled, label)
-			continue
-		}
+	for _, label := range launchdDisabledLabels {
 		disabled[label] = true
 	}
 	b, err := plist.MarshalIndent(disabled, plist.XMLFormat, "\t")
@@ -564,10 +542,6 @@ func dataCmd(args []string) error {
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
-	}
-	if b, err := os.ReadFile(filepath.Join(*root, "System/Library/CoreServices/SystemVersion.plist")); err == nil &&
-		bytes.Contains(b, []byte("macOS")) {
-		return prepareMacOSData(*root)
 	}
 	if *ikernel == "" {
 		usage()

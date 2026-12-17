@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="-146 -146 292 292">
+  <title>F18droid installer icon</title>
+  <circle cx="0" cy="0" r="132" fill="#0B1220"/>
+  <circle cx="0" cy="0" r="112" fill="#3DDC84"/>
+  <path d="M -78 -46 H -36 V -30 H -62 V -6 H -42 V 10 H -62 V 52 H -78 Z" fill="#F5F5F7"/>
+  <path d="M -18 -24 L 0 -46 H 6 V 52 H -10 V -22 L -20 -10 Z" fill="#F5F5F7"/>
+  <circle cx="42" cy="-25" r="17" fill="none" stroke="#F5F5F7" stroke-width="12"/>
+  <circle cx="42" cy="27" r="20" fill="none" stroke="#F5F5F7" stroke-width="12"/>
+</svg>

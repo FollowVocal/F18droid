@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
@@ -40,7 +41,7 @@ final class ExitReport {
         watched = null;
         if (child == null || child.isAlive()) return;
         int code = child.exitValue();
-        if (!Kernel.expectedExit(code)) save(c, code, (SystemClock.elapsedRealtime() - started) / 1000,
+        if (code != 0) save(c, code, (SystemClock.elapsedRealtime() - started) / 1000,
                 ExitSummary.category(Kernel.why(c)));
     }
 
@@ -50,7 +51,7 @@ final class ExitReport {
 
     static synchronized void save(Context c, int code, long seconds, int category) {
         prefs(c).edit().clear().putString(KEY, java.util.UUID.randomUUID().toString())
-                .putString("version", UpdateCheck.currentVersion(c)).putInt("api", Build.VERSION.SDK_INT)
+                .putString("version", AppInfo.currentVersion(c)).putInt("api", Build.VERSION.SDK_INT)
                 .putString("system", Device.current(c).system)
                 .putString("time", java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MINUTES).toString())
                 .putInt("code", code).putLong("seconds", seconds).putInt("category", category).apply();
@@ -62,7 +63,7 @@ final class ExitReport {
                 : c.getString(R.string.exit_status, p.getLong("seconds", 0), code,
                         c.getResources().getStringArray(R.array.exit_categories)[p.getInt("category", 0)]);
         return "iDroid " + p.getString("version", "") + " / Android API " + p.getInt("api", 0)
-                + " / " + p.getString("system", p.getBoolean("watch", false) ? "watchOS" : "iOS")
+                + " / " + p.getString("system", "iOS")
                 + "\n" + p.getString("time", "") + "\n" + detail;
     }
 
@@ -73,7 +74,7 @@ final class ExitReport {
             id = p.getString(KEY, null);
             text = id == null ? null : format(a, p);
         }
-        Dialogs.Builder dialog = Dialogs.builder(a).setTitle(R.string.exit_title)
+        AlertDialog.Builder dialog = new AlertDialog.Builder(a).setTitle(R.string.exit_title)
                 .setNegativeButton(android.R.string.cancel, null);
         if (text == null) dialog.setMessage(R.string.exit_empty);
         else dialog.setMessage(text)
@@ -83,8 +84,6 @@ final class ExitReport {
                         if (id.equals(prefs(a).getString(KEY, null))) prefs(a).edit().clear().apply();
                     }
                 });
-        Dialogs.Modal shown = dialog.show();
-        // "Clear" deletes the stored report; the share action stays accent-coloured.
-        Dialogs.tint(shown, android.content.DialogInterface.BUTTON_NEUTRAL, R.color.error);
+        dialog.show();
     }
 }

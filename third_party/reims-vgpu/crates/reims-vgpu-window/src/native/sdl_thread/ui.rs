@@ -1,0 +1,686 @@
+//! The UI thread on Linux and Windows, `reims-vgpu.ui`: SDL's thread, the work posted to it, and
+//! the host's screens as SDL lists them.
+//!
+//! It starts at the first window's opening or the first look at the host's screens, and runs for
+//! the process: SDL's video is initialized there (so SDL takes it for its main thread) and every
+//! SDL call but a render thread's Vulkan surface is made there. Work is posted to it ([`post`]):
+//! queued, then run in the order posted, between its events, with an event of its own pushed to
+//! wake it. It waits in SDL for the next event, so it costs nothing while nothing happens. A
+//! window's input reaches the host's callbacks here, one at a time.
+//!
+//! **SDL's settings**, before its video starts: no signal handlers of its own (the host's stay
+//! the host's), the screen saver allowed (the windows keep the host from sleeping no more than
+//! any other window), `reims-vgpu` the windows' application ID (the task bar's entry on Wayland;
+//! SDL 3.4.18's Windows driver does not read it), cursors drawn at the size they are given (no
+//! `SDL_MOUSE_DPI_SCALE_CURSORS`, which SDL 3.4.18's Windows driver alone reads: the window gives
+//! a cursor's image in SDL's sizes, pixels there, which the hint would scale again by the
+//! monitor's content scale; [`crate::sdl::cursor`]), no quit event when the last window closes,
+//! as the windows' end is the display's, the locked pointer's motion as the compositor or window
+//! system accelerates it, so a drag gone past the image's edge (`crate::beyond`) moves on as fast
+//! as it moved over the image, and Alt+Tab the guest's in a full screen window as in any other
+//! (`SDL_ALLOW_ALT_TAB_WHILE_GRABBED` 0): SDL 3.4.18 otherwise minimizes a full screen window
+//! that holds the keyboard grab at Alt+Tab, the keys still sent (read from its code,
+//! `SDL_SendKeyboardKeyInternal`). Measured without the hint, borderless with the grab: on KWin
+//! 6.8.3 Alt+Tab reached the guest in full and another window was then active, in each of 4
+//! trials on Wayland and through XWayland (potluck jobs m3-max-85442, 85443 and 85483); on Windows
+//! 11 the window minimized and the window before it was active, in 6 of 6 (m3-max-85459 and
+//! 85554), where a titled window kept the keyboard in 6 of 6.
+//!
+//! **X11's events** go through a hook of SDL's on Linux (`x11_event`): another client's grab of
+//! the keyboard, which SDL passes over, lifts what the focused window's input holds once the batch
+//! of events it came in has been handed over (`super::sdl`'s module doc).
+//!
+//! **The window system** the windows open through on Linux is chosen as SDL's video starts, by the
+//! GPU of the sink of the window whose opening starts the UI thread (`crate::winsys`,
+//! `super::super::window_system`): one it presents to, Wayland first, named to SDL as its video
+//! driver. Where it presents to none of the session's, SDL's video is not started, so no window
+//! opens to stay empty, and the host is told so on stderr (`crate::told`).
+//!
+//! Where SDL's video does not start (no Wayland compositor and no X server to reach on Linux, or
+//! none the GPU presents to), the reason is logged once, no window opens, the work posted is
+//! dropped, and the host's screens are none.
+//!
+//! **The process's exit.** SDL's video's start and each job posted are steps of the exit gate
+//! ([`reims_vgpu_vulkan::exit_gate`]), each job's begun where it was posted, since each may call a
+//! GPU's driver: the start asks the sink's GPU which window systems it presents to, a window's
+//! opening has SDL load the Vulkan library (`SDL_WINDOW_VULKAN`), whose loader starts every
+//! driver installed, and its close lets them go. A host's quiesce ahead of its exit (QEMU's
+//! `rvg_quiesce_for_exit`) waits for the one in progress, and answers false where it outlasts
+//! the quiesce's bound; once the gate closed, the UI thread parks for good at its next job, which
+//! never runs. Measured before they were steps: a QEMU realized paused (`-S`) and quit 3 s later
+//! ended in `SIGSEGV` on a host with an AMD GPU and NVIDIA's driver installed, the UI thread
+//! inside NVIDIA's Vulkan driver's start that the opening's `SDL_CreateWindow` had begun while
+//! QEMU's `exit` ran the exit handlers (potluck job m3-max-86030, its core read in m3-max-86094).
+//! Its events are no steps: their handling calls no GPU's driver.
+//!
+//! **The host's screens** ([`screens`]): a snapshot the UI thread takes once SDL's video starts
+//! and again when SDL reports a screen added, removed, moved or changed. The main screen (SDL's
+//! primary display) comes first, then the others top to bottom, left to right. A look before the
+//! first snapshot starts the UI thread and waits for it, up to [`FIRST_SNAPSHOT`]; on the UI
+//! thread itself it never waits.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::ffi::CStr;
+use std::panic::Location;
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use reims_vgpu_vulkan::core::rt::spawn_named;
+use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
+use reims_vgpu_vulkan::exit_gate;
+use reims_vgpu_vulkan::os::OsThreads;
+use sdl3_sys::everything::*;
+
+use crate::present::FrameSink;
+use crate::screens::HostScreen;
+use crate::sdl::sdl_error;
+use crate::told;
+use crate::winsys::Choice;
+
+/// The UI thread's stack.
+const STACK: usize = 1024 * 1024;
+
+/// How long a look at the host's screens waits for the UI thread's first snapshot.
+const FIRST_SNAPSHOT: Duration = Duration::from_secs(1);
+
+/// How long the UI thread waits in SDL at most before it looks at its work again, in ms.
+const WAIT_MS: i32 = 1000;
+
+/// Work for the UI thread, with where it was posted.
+struct Job {
+    /// Where [`post`] was called: the job's step of the exit gate begins there (the module doc).
+    site: &'static Location<'static>,
+    /// The work.
+    run: Box<dyn FnOnce() + Send>,
+}
+
+/// Where SDL's video is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// No UI thread yet.
+    Idle,
+    /// The UI thread is starting SDL's video.
+    Starting,
+    /// SDL's video runs: work posted wakes the UI thread.
+    Running,
+    /// SDL's video did not start: work posted is dropped.
+    Failed,
+}
+
+/// The work posted and not run yet, with where SDL's video is.
+struct Queue {
+    phase: Phase,
+    jobs: VecDeque<Job>,
+}
+
+/// The queue.
+static QUEUE: Mutex<Queue> = Mutex::new(Queue {
+    phase: Phase::Idle,
+    jobs: VecDeque::new(),
+});
+
+/// The event type the UI thread is woken with, once SDL has given one.
+static WAKE: AtomicU32 = AtomicU32::new(0);
+
+/// The last snapshot of the host's screens, once taken.
+static SCREENS: Mutex<Option<Vec<HostScreen>>> = Mutex::new(None);
+/// Signalled when a snapshot is taken.
+static SCREENS_TAKEN: Condvar = Condvar::new();
+
+thread_local! {
+    /// Whether this thread is the UI thread.
+    static ON_UI: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the caller runs on the UI thread.
+pub(crate) fn on_ui_thread() -> bool {
+    ON_UI.with(Cell::get)
+}
+
+/// Starts the UI thread, once.
+pub(crate) fn start() {
+    start_presenting(None);
+}
+
+/// Starts the UI thread, once, choosing the window system the windows open through by the GPU of
+/// `sink`, the sink of the window whose opening starts it (the module doc); SDL picks where the
+/// start has none, as a look at the host's screens has. The thread holds the sink only while it
+/// chooses.
+pub(crate) fn start_presenting(sink: Option<Arc<dyn FrameSink>>) {
+    {
+        let mut queue = QUEUE.lock();
+        if queue.phase != Phase::Idle {
+            return;
+        }
+        queue.phase = Phase::Starting;
+    }
+    spawn_named(
+        &OsThreads::new(),
+        "reims-vgpu.ui",
+        STACK,
+        Box::new(()),
+        move || run(sink),
+    );
+}
+
+/// Posts `job` to the UI thread, starting it where it has not started: it runs after the work
+/// posted before it, as a step of the exit gate begun at the caller's site (the module doc).
+/// Dropped where SDL's video did not start.
+#[track_caller]
+pub(crate) fn post(job: impl FnOnce() + Send + 'static) {
+    let job = Job {
+        site: Location::caller(),
+        run: Box::new(job),
+    };
+    start();
+    let mut queue = QUEUE.lock();
+    match queue.phase {
+        Phase::Failed => {}
+        Phase::Idle | Phase::Starting => queue.jobs.push_back(job),
+        Phase::Running => {
+            queue.jobs.push_back(job);
+            drop(queue);
+            wake();
+        }
+    }
+}
+
+/// Wakes the UI thread from its wait in SDL.
+fn wake() {
+    let kind = WAKE.load(Ordering::Acquire);
+    if kind == 0 {
+        return;
+    }
+    // SAFETY: an all-zero event is a valid one to fill; SDL copies it into its queue, from any
+    // thread.
+    unsafe {
+        let mut event: SDL_Event = std::mem::zeroed();
+        event.r#type = kind;
+        SDL_PushEvent(&mut event);
+    }
+}
+
+/// The host's screens (the module doc): the snapshot, waited for up to [`FIRST_SNAPSHOT`] where
+/// none is taken yet, off the UI thread. Empty where none comes.
+pub(crate) fn screens() -> Vec<HostScreen> {
+    start();
+    let mut screens = SCREENS.lock();
+    if screens.is_none() && !on_ui_thread() {
+        SCREENS_TAKEN.wait_for(&mut screens, FIRST_SNAPSHOT);
+    }
+    screens.clone().unwrap_or_default()
+}
+
+/// SDL's settings (the module doc).
+const HINTS: [(&CStr, &CStr); 7] = [
+    (c"SDL_NO_SIGNAL_HANDLERS", c"1"),
+    (c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1"),
+    (c"SDL_APP_ID", c"reims-vgpu"),
+    (c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0"),
+    (c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1"),
+    (c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE", c"1"),
+    (c"SDL_ALLOW_ALT_TAB_WHILE_GRABBED", c"0"),
+];
+
+/// Sets SDL's settings (the module doc).
+fn set_hints() {
+    for (name, value) in HINTS {
+        // SAFETY: both are NUL-terminated strings SDL copies.
+        unsafe { SDL_SetHint(name.as_ptr(), value.as_ptr()) };
+    }
+}
+
+/// What the host is told where the GPU presents to none of the session's window systems.
+const PRESENTS_TO_NEITHER: &str = "this GPU cannot show a window on this desktop: it presents to \
+                                   neither its Wayland compositor nor its X server";
+
+/// Starts SDL's video, through the window system `sink`'s GPU presents to (the module doc):
+/// whether it started.
+fn start_video(sink: Option<&dyn FrameSink>) -> bool {
+    set_hints();
+    let choice = super::super::window_system(sink);
+    if choice == Choice::Neither {
+        log::warn!(
+            target: "reims_vgpu_window",
+            "SDL's video does not start: {PRESENTS_TO_NEITHER}, so no window opens"
+        );
+        told::none(PRESENTS_TO_NEITHER);
+        return false;
+    }
+    if let Some(driver) = choice.driver() {
+        // SAFETY: NUL-terminated strings SDL copies, before its video starts.
+        unsafe { SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), driver.as_ptr()) };
+    }
+    // SAFETY: SDL's video starts on this thread, which becomes its main thread; only the hints,
+    // which SDL takes on any thread before it starts, came first.
+    if !unsafe { SDL_Init(SDL_INIT_VIDEO) } {
+        log::warn!(
+            target: "reims_vgpu_window",
+            "SDL's video does not start ({}): no window opens",
+            sdl_error()
+        );
+        return false;
+    }
+    // A modal loop of Windows' over a window lifts what its input holds as it starts.
+    #[cfg(target_os = "windows")]
+    super::super::windows::hook_messages();
+    // Another X client's grab of the keyboard lifts what the focused window's input holds.
+    // SAFETY: SDL's video runs on this thread; the hook is a function for the process's life.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        SDL_SetX11EventHook(Some(x11_event), std::ptr::null_mut());
+    }
+    // SAFETY: SDL's video runs.
+    let kind = unsafe { SDL_RegisterEvents(1) };
+    WAKE.store(kind, Ordering::Release);
+    // SAFETY: SDL's video runs; the driver's name is a string SDL keeps.
+    let driver = unsafe {
+        let name = SDL_GetCurrentVideoDriver();
+        if name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(name).to_string_lossy().into_owned()
+        }
+    };
+    log::info!(
+        target: "reims_vgpu_window",
+        "windows open through SDL's {driver} driver{}",
+        driver_note(
+            &driver,
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            choice
+        )
+    );
+    true
+}
+
+/// What the log adds to SDL's `driver`: where a Wayland compositor runs (`wayland_session`) and SDL
+/// took X11, that the windows are XWayland's, and why: the GPU presents to X11 and not to Wayland
+/// (`choice`), or SDL took it on its own (`super::sdl`'s module doc).
+fn driver_note(driver: &str, wayland_session: bool, choice: Choice) -> &'static str {
+    match (driver, wayland_session, choice) {
+        ("x11", true, Choice::X11) => {
+            ", through XWayland: the GPU presents to the X server and not to the Wayland \
+             compositor"
+        }
+        ("x11", true, _) => {
+            ", through XWayland: SDL takes it where the Wayland compositor has no fifo-v1 \
+             (SDL_VIDEO_DRIVER=wayland asks for Wayland)"
+        }
+        _ => "",
+    }
+}
+
+/// The UI thread's body, starting SDL's video through the window system `sink`'s GPU presents to
+/// (the module doc), the sink let go of once it is chosen.
+fn run(sink: Option<Arc<dyn FrameSink>>) {
+    ON_UI.with(|on| on.set(true));
+    let started = {
+        let Some(_step) = exit_gate::step() else {
+            exit_gate::stay()
+        };
+        start_video(sink.as_deref())
+    };
+    drop(sink);
+    if !started {
+        QUEUE.lock().phase = Phase::Failed;
+        drop(std::mem::take(&mut QUEUE.lock().jobs));
+        *SCREENS.lock() = Some(Vec::new());
+        SCREENS_TAKEN.notify_all();
+        return;
+    }
+    snapshot_screens();
+    QUEUE.lock().phase = Phase::Running;
+    loop {
+        run_jobs();
+        // SAFETY: an all-zero event is a valid one for SDL to fill.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        // SAFETY: SDL's video runs on this thread.
+        if unsafe { SDL_WaitEventTimeout(&mut event, WAIT_MS) } {
+            dispatch(&event);
+            // SAFETY: as above.
+            while unsafe { SDL_PollEvent(&mut event) } {
+                dispatch(&event);
+            }
+            #[cfg(target_os = "linux")]
+            if KEYBOARD_TAKEN.swap(false, Ordering::Relaxed) {
+                crate::sdl::shell::keyboard_taken();
+            }
+            crate::sdl::shell::batch_over();
+        }
+    }
+}
+
+/// X11's `FocusOut` event type and its `NotifyGrab` mode (`X11/X.h`).
+#[cfg(target_os = "linux")]
+const FOCUS_OUT: std::ffi::c_int = 10;
+#[cfg(target_os = "linux")]
+const NOTIFY_GRAB: std::ffi::c_int = 1;
+
+/// The fields of Xlib's `XFocusChangeEvent` the hook reads, as Xlib lays them out on a 64-bit
+/// host: the event's type, then, past its serial, `send_event`, display and window, its mode.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct FocusChange {
+    /// `type`.
+    kind: std::ffi::c_int,
+    /// `serial`.
+    _serial: std::ffi::c_ulong,
+    /// `send_event`.
+    _send_event: std::ffi::c_int,
+    /// `display`.
+    _display: *mut std::ffi::c_void,
+    /// `window`.
+    window: std::ffi::c_ulong,
+    /// `mode`: `NotifyNormal`, `NotifyGrab`, `NotifyUngrab` or `NotifyWhileGrabbed`.
+    mode: std::ffi::c_int,
+    /// `detail`.
+    detail: std::ffi::c_int,
+}
+
+/// Set where another X client grabbed the keyboard since the last batch of events was handed
+/// over ([`x11_event`]).
+#[cfg(target_os = "linux")]
+static KEYBOARD_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// SDL's hook of every X11 event, on this thread, before SDL handles it (the module doc): a
+/// window's `FocusOut` in `NotifyGrab` mode, which SDL passes over as a global hot key's, marks
+/// the keyboard taken. Every event goes on to SDL.
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn x11_event(_userdata: *mut std::ffi::c_void, event: *mut XEvent) -> bool {
+    // SAFETY: SDL hands an Xlib `XEvent`, a union whose every member starts with the event's type
+    // and which is larger than a focus event, so a focus event's fields are in it.
+    let focus = unsafe { &*event.cast::<FocusChange>() };
+    if focus.kind == FOCUS_OUT && focus.mode == NOTIFY_GRAB {
+        log::debug!(
+            target: "reims_vgpu_window",
+            "X window {:#x}: the keyboard grabbed by another client (detail {})",
+            focus.window,
+            focus.detail
+        );
+        KEYBOARD_TAKEN.store(true, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Runs the work posted, in order, until there is none, each job a step of the exit gate begun
+/// where it was posted; once the process's exit closed the gate, parks for good at the next job,
+/// which never runs (the module doc).
+fn run_jobs() {
+    loop {
+        let Some(job) = QUEUE.lock().jobs.pop_front() else {
+            return;
+        };
+        let Some(_step) = exit_gate::step_at(job.site) else {
+            exit_gate::stay()
+        };
+        (job.run)();
+    }
+}
+
+/// Hands `event` to whatever it is about.
+fn dispatch(event: &SDL_Event) {
+    // SAFETY: every event starts with its type.
+    let kind = unsafe { event.r#type };
+    if kind == WAKE.load(Ordering::Relaxed) {
+        return;
+    }
+    let display = SDL_EVENT_DISPLAY_FIRST.0..=SDL_EVENT_DISPLAY_LAST.0;
+    if display.contains(&kind) {
+        snapshot_screens();
+        crate::sdl::shell::screens_changed();
+        return;
+    }
+    crate::sdl::shell::event(event);
+}
+
+/// Takes a snapshot of the host's screens (the module doc).
+fn snapshot_screens() {
+    let screens = list_screens();
+    log::debug!(target: "reims_vgpu_window", "host screens: {screens:?}");
+    *SCREENS.lock() = Some(screens);
+    SCREENS_TAKEN.notify_all();
+}
+
+/// The host's screens as SDL lists them, the main one first (the module doc).
+fn list_screens() -> Vec<HostScreen> {
+    let mut count = 0;
+    // SAFETY: SDL's video runs on this thread; the list is SDL's to free.
+    let list = unsafe { SDL_GetDisplays(&mut count) };
+    if list.is_null() {
+        return Vec::new();
+    }
+    let count = usize::try_from(count).unwrap_or(0);
+    // SAFETY: SDL returned `count` display IDs at `list`.
+    let ids: Vec<SDL_DisplayID> = unsafe { std::slice::from_raw_parts(list, count) }.to_vec();
+    // SAFETY: the list is SDL's allocation, copied out above.
+    unsafe { SDL_free(list.cast()) };
+    // SAFETY: SDL's video runs on this thread.
+    let primary = unsafe { SDL_GetPrimaryDisplay() };
+    let mut screens: Vec<(bool, (i32, i32), HostScreen)> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let screen = host_screen(id)?;
+            let mut bounds = SDL_Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            };
+            // SAFETY: as above.
+            unsafe { SDL_GetDisplayBounds(id, &mut bounds) };
+            Some((id != primary, (bounds.y, bounds.x), screen))
+        })
+        .collect();
+    screens.sort_by_key(|&(other, at, _)| (other, at));
+    screens.into_iter().map(|(_, _, s)| s).collect()
+}
+
+/// Screen `id`'s size in pixels, scale, refresh rate (its current mode's,
+/// `crate::screens::screen_refresh`) and the rates of its modes of that size
+/// (`crate::screens::screen_rates`), or `None` where SDL gives no current mode. On Wayland SDL
+/// lists its modes at the current rate alone (SDL 3.4.18's `handle_wl_output_mode` keeps only the
+/// current mode's rate, and its full-screen modes are sizes at the desktop's rate; read from its
+/// code), so a screen there lists no rate but its own.
+pub(crate) fn host_screen(id: SDL_DisplayID) -> Option<HostScreen> {
+    // SAFETY: SDL's video runs on this thread; the mode is SDL's, valid until the display
+    // changes, and read at once.
+    let mode = unsafe { SDL_GetCurrentDisplayMode(id).as_ref() }?;
+    // SAFETY: as above.
+    let content = unsafe { SDL_GetDisplayContentScale(id) };
+    let density = f64::from(mode.pixel_density);
+    let scale = crate::sdl::units::pixels_per_point(density, content);
+    let pixels = (mode_pixels(mode.w, density), mode_pixels(mode.h, density));
+    let mut fullscreen = Vec::new();
+    let mut count = 0;
+    // SAFETY: as above; the list is SDL's to free.
+    let modes = unsafe { SDL_GetFullscreenDisplayModes(id, &mut count) };
+    if !modes.is_null() {
+        let count = usize::try_from(count).unwrap_or(0);
+        // SAFETY: SDL returned `count` mode pointers at `modes`.
+        for &m in unsafe { std::slice::from_raw_parts(modes, count) } {
+            // SAFETY: each is a mode SDL keeps until the list is freed.
+            if let Some(m) = unsafe { m.as_ref() } {
+                let density = f64::from(m.pixel_density);
+                let size = (mode_pixels(m.w, density), mode_pixels(m.h, density));
+                fullscreen.push((size, f64::from(m.refresh_rate)));
+            }
+        }
+        // SAFETY: the list is SDL's allocation.
+        unsafe { SDL_free(modes.cast()) };
+    }
+    Some(HostScreen {
+        id: id.0,
+        pixels,
+        scale,
+        refresh_hz: crate::screens::screen_refresh(
+            pixels,
+            f64::from(mode.refresh_rate),
+            fullscreen.iter().copied(),
+        ),
+        rates_hz: crate::screens::screen_rates(pixels, fullscreen),
+    })
+}
+
+/// The pixels of a side of an SDL display mode, `points` long at `density` pixels per point
+/// (SDL's points are pixels where the density is 1 or less).
+fn mode_pixels(points: i32, density: f64) -> u32 {
+    (f64::from(points) * density.max(1.0)).round() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hook reads an X focus event's fields where Xlib lays them out on a 64-bit host
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hook_reads_a_focus_event_where_xlib_lays_it_out() {
+        assert_eq!(std::mem::offset_of!(FocusChange, window), 32);
+        assert_eq!(std::mem::offset_of!(FocusChange, mode), 40);
+        assert_eq!(std::mem::offset_of!(FocusChange, detail), 44);
+    }
+
+    /// Only a `FocusOut` in `NotifyGrab` mode, another client's grab, marks the keyboard taken;
+    /// every event goes on to SDL
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_client_s_grab_marks_the_keyboard_taken() {
+        const FOCUS_IN: std::ffi::c_int = 9;
+        const NOTIFY_NORMAL: std::ffi::c_int = 0;
+        for (kind, mode, taken) in [
+            (FOCUS_OUT, NOTIFY_NORMAL, false),
+            (FOCUS_IN, NOTIFY_GRAB, false),
+            (FOCUS_OUT, NOTIFY_GRAB, true),
+        ] {
+            // An Xlib `XEvent` is 24 longs.
+            let mut event = [0u64; 24];
+            let focus = event.as_mut_ptr().cast::<FocusChange>();
+            // SAFETY: the buffer is larger than a focus event and aligned as one.
+            unsafe {
+                (*focus).kind = kind;
+                (*focus).mode = mode;
+            }
+            // SAFETY: an event laid out as Xlib's, alive for the call.
+            assert!(unsafe { x11_event(std::ptr::null_mut(), event.as_mut_ptr().cast()) });
+            assert_eq!(
+                KEYBOARD_TAKEN.swap(false, Ordering::Relaxed),
+                taken,
+                "type {kind}, mode {mode}"
+            );
+        }
+    }
+
+    /// X11 in a Wayland session is named XWayland, with why: the GPU presents to X11 and not to
+    /// Wayland, or SDL took it; otherwise the driver
+    /// stands alone
+    #[test]
+    fn x11_in_a_wayland_session_says_xwayland() {
+        assert!(driver_note("x11", true, Choice::Sdls).contains("no fifo-v1"));
+        assert!(driver_note("x11", true, Choice::X11).contains("not to the Wayland compositor"));
+        assert_eq!(driver_note("x11", false, Choice::Sdls), "");
+        assert_eq!(driver_note("x11", false, Choice::X11), "");
+        assert_eq!(driver_note("wayland", true, Choice::Sdls), "");
+    }
+
+    /// SDL is not told to scale cursors by the screen's content scale: the window gives a
+    /// cursor's image in SDL's sizes (`crate::sdl::cursor`), pixels on X11 and Windows, where
+    /// SDL 3.4.18's Windows driver would draw it again at the monitor's scale under the hint
+    #[test]
+    fn sdl_draws_a_cursor_at_the_size_it_is_given() {
+        assert!(
+            !HINTS
+                .iter()
+                .any(|&(name, _)| name == c"SDL_MOUSE_DPI_SCALE_CURSORS")
+        );
+    }
+
+    unsafe extern "C" {
+        /// The C library's `exit`, which runs the exit handlers, as QEMU's exit does.
+        fn exit(status: i32) -> !;
+    }
+
+    /// Writes `line` to standard error at once.
+    fn say(line: &str) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// Queues `job` as [`post`] does, with no UI thread started.
+    #[track_caller]
+    fn queue(job: impl FnOnce() + Send + 'static) {
+        QUEUE.lock().jobs.push_back(Job {
+            site: Location::caller(),
+            run: Box::new(job),
+        });
+    }
+
+    /// A job of the UI thread's is a step of the exit gate: the gate's close ahead of the exit,
+    /// which a host's quiesce makes (QEMU's at a quit), waits for a window's opening in
+    /// progress, and the job queued behind it never runs, the UI thread parked. In a child, as
+    /// the close is the process's
+    #[test]
+    fn a_quit_waits_for_an_opening_in_progress_and_runs_no_job_after_it() {
+        use std::sync::atomic::AtomicBool;
+
+        use reims_vgpu_vulkan::core::platform::os::Clock as _;
+        use reims_vgpu_vulkan::os::OsClock;
+
+        const TEST: &str = "native::sdl_thread::ui::tests::\
+                            a_quit_waits_for_an_opening_in_progress_and_runs_no_job_after_it";
+        if std::env::var("RVG_UI_EXIT_CHILD").as_deref() == Ok(TEST) {
+            let (began, at_begin) = std::sync::mpsc::channel();
+            queue(move || {
+                began.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                say("the opening ended");
+            });
+            let ran = Arc::new(AtomicBool::new(false));
+            let after = Arc::clone(&ran);
+            queue(move || {
+                after.store(true, Ordering::SeqCst);
+                say("a job ran after the close");
+            });
+            std::thread::Builder::new()
+                .name("ui".into())
+                .spawn(run_jobs)
+                .unwrap();
+            at_begin.recv().unwrap();
+            let clock = OsClock::new();
+            let short =
+                exit_gate::close_ahead(clock.now_mono().saturating_add(Duration::from_millis(50)));
+            say(&format!("a 50 ms deadline answered {short}"));
+            let long =
+                exit_gate::close_ahead(clock.now_mono().saturating_add(Duration::from_secs(5)));
+            say(&format!("a 5 s deadline answered {long}"));
+            // Time for the job behind the opening to run, where it would.
+            for _ in 0..500 {
+                if ran.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // SAFETY: the C library's exit, which never returns.
+            unsafe { exit(0) }
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env("RVG_UI_EXIT_CHILD", TEST)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let at = |line: &str| {
+            stderr
+                .find(line)
+                .unwrap_or_else(|| panic!("no {line:?}: {stderr}"))
+        };
+        assert!(at("a 50 ms deadline answered false") < at("the opening ended"));
+        assert!(at("the opening ended") < at("a 5 s deadline answered true"));
+        assert!(!stderr.contains("a job ran after the close"), "{stderr}");
+    }
+}

@@ -2,7 +2,7 @@
 
 # Sourced by the scripts that set a device up. Where iOS lives on the device:
 #   IDROID_TARGET=shell (default)  /data/local/tmp/idroid, run by adb's shell user
-#   IDROID_TARGET=app              the app's data directory, run by the app (dev.idroid.panel)
+#   IDROID_TARGET=app              the app's data directory, run by the app (IDROID_PKG / app/standalone.properties)
 #   IDROID_TARGET=local            no device: this machine, which has to be arm64 Linux (ikernel
 #                                  needs nothing of Android's but the kernel). The directory is
 #                                  IDROID_LOCAL_DIR (work/local by default), run by this user;
@@ -22,7 +22,8 @@
 # run from there as the app's user (run-as may execute the app's files, the app itself may
 # not), beside the package's.
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
-PKG=dev.idroid.panel
+_sd="$(dirname "$0")"; [ -f "$_sd/standalone.sh" ] || _sd="scripts"; . "$_sd/standalone.sh"
+PKG="$IDROID_PKG"
 STAGE=/data/local/tmp/idroid
 case "${IDROID_TARGET:-shell}" in
   shell|app|local) ;;
@@ -42,10 +43,27 @@ if [ "${IDROID_TARGET:-shell}" = local ]; then
   DEV=$D
   dpush() { cp "$1" "$2"; }
 elif [ "${IDROID_TARGET:-shell}" = app ]; then
-  D=/data/user/0/$PKG/files
   # The app is debuggable: run-as gives its identity (files in its data directory can
   # only be made by it). ikernel is the native library the package manager unpacked.
   AS="run-as $PKG"
+  # R61: the standalone branch supports only profile iPhone14,7-ios18 -> files/ios18/.
+  # An absent files/device uses that default; an existing file must be a readable regular
+  # file naming exactly iPhone14,7-ios18. Legacy iPhone14,7/iPad profiles are refused.
+  D="$(adb shell $AS sh -c 'FILES=/data/user/0/'"$PKG"'/files
+MODEL=iPhone14,7-ios18
+if [ -L "$FILES/device" ] || [ -e "$FILES/device" ]; then
+  if [ ! -f "$FILES/device" ] || [ ! -r "$FILES/device" ]; then echo "device.sh: cannot read iDroid device profile $FILES/device (not a readable regular file)" >&2; exit 1; fi
+  if ! MODEL=$(cat "$FILES/device" 2>/dev/null); then echo "device.sh: cannot read iDroid device profile $FILES/device" >&2; exit 1; fi
+  while :; do case "$MODEL" in [[:space:]]*) MODEL=${MODEL#?};; *) break;; esac; done
+  while :; do case "$MODEL" in *[[:space:]]) MODEL=${MODEL%?};; *) break;; esac; done
+  [ -n "$MODEL" ] || { echo "device.sh: empty iDroid device profile in $FILES/device" >&2; exit 1; }
+fi
+case "$MODEL" in
+  iPhone14,7-ios18) HOME=$FILES/ios18;;
+  *) echo "device.sh: unsupported iDroid device profile \"$MODEL\" (only iPhone14,7-ios18 is supported)" >&2; exit 1;;
+esac
+[ -d "$HOME/root" ] || { echo "device.sh: iDroid root is not initialized for profile \"$MODEL\" (expected $HOME/root)" >&2; exit 1; }
+printf "%s\n" "$HOME"' 2>&1)" || { echo "$D" >&2; exit 1; }
   DEV=$D/dev
   IK="$(adb shell pm path $PKG | tr -d '\r' | sed -n 's|^package:\(.*\)/base.apk$|\1|p')/lib/arm64/libikernel.so"
   dpush() {

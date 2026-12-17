@@ -29,6 +29,7 @@ void apply(const char* k, const char* v) {
   else if (!strcmp(k, "hostname")) set(g_id.hostname, sizeof g_id.hostname, v);
   else if (!strcmp(k, "os_build")) set(g_id.os_build, sizeof g_id.os_build, v);
   else if (!strcmp(k, "os_version")) set(g_id.os_version, sizeof g_id.os_version, v);
+  else if (!strcmp(k, "os_release")) set(g_id.os_release, sizeof g_id.os_release, v);
   else if (!strcmp(k, "kern_version")) set(g_id.kern_version, sizeof g_id.kern_version, v);
   else if (!strcmp(k, "panel_width")) g_id.panel_width = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_height")) g_id.panel_height = static_cast<uint32_t>(atoi(v));
@@ -69,13 +70,10 @@ unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
-  // PhoneDisplay rounds to even points from the stock aspect through 21:9. Its WIDTHS are
-  // these (PhoneDisplayTest and tests/host/identitytest.cpp check both sides).
-  unsigned w, h, scale;
-  if (sscanf(spec, "%4ux%4u@%1u", &w, &h, &scale) != 3) return false;
-  for (unsigned points : {320u, 346u, 360u, 390u, 406u, 460u, 520u}) {
-    if ((scale == 2 || scale == 3) && w == points * scale && h % (2 * scale) == 0 &&
-        h >= 2 * ((points * 422 + 195) / 390) * scale && h <= 2 * ((points * 7 + 3) / 6) * scale) {
+  // Accept only the phone layouts offered by the app. No changes to the stored identity.
+  for (unsigned points : {320u, 346u, 390u, 460u, 520u}) {
+    for (unsigned scale : {2u, 3u}) {
+      unsigned w = points * scale, h = 2 * ((points * 422 + 195) / 390) * scale;
       char mode[32];
       snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
       if (strcmp(spec, mode)) continue;
@@ -90,9 +88,6 @@ bool configure_display(const char* spec) {
 }
 
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
-bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
-bool mac() { return strncmp(get().machine, "Mac", 3) == 0; }
-
-bool ios() { return phone() || strncmp(get().machine, "iPad", 4) == 0; }
+bool ios() { return phone(); }
 
 }  // namespace idroid::identity

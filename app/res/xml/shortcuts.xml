@@ -4,12 +4,12 @@
     <shortcut
         android:shortcutId="settings"
         android:enabled="true"
-        android:icon="@drawable/ic_shortcut_settings"
+        android:icon="@mipmap/ic_launcher_anime"
         android:shortcutShortLabel="@string/settings_title"
         android:shortcutLongLabel="@string/settings_title">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="dev.idroid.panel"
+            android:targetPackage="${APPLICATION_ID}"
             android:targetClass="dev.idroid.panel.SettingsActivity" />
     </shortcut>
 </shortcuts>

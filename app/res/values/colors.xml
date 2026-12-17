@@ -20,24 +20,18 @@
     <color name="glass_bottom">#F51C1E27</color>
     <color name="glass_line">#77FFFFFF</color>
 
-    <!-- Dialog text and filled input fields. -->
-    <color name="dialog_message">#FFD1D1D6</color>
-    <color name="dialog_input_fill">#FF2C2C2E</color>
-
-    <!-- Inline settings segmented control. -->
-    <color name="segment_track">#FF2C2C2E</color>
-    <color name="segment_selected">#FF48484A</color>
-
-    <!-- Guest quick-action tiles and their floating handle. -->
-    <color name="quick_ripple">#33FFFFFF</color>
-    <color name="quick_tile_top">#558F99A8</color>
-    <color name="quick_tile_bottom">#50293442</color>
-    <color name="quick_tile_stroke">#33FFFFFF</color>
-    <color name="quick_power_top">#666F4248</color>
-    <color name="quick_power_bottom">#60382026</color>
-    <color name="quick_power_icon">#FFFF827C</color>
-    <color name="quick_power_ring">#75FFA9A4</color>
-    <color name="quick_power_progress">#FFFF766E</color>
-    <color name="quick_handle_top">#BC586273</color>
-    <color name="quick_handle_bottom">#CC19212D</color>
+    <!-- Light green theme (switchable in Settings). -->
+    <color name="light_bg">#FFEAF7EF</color>
+    <color name="light_card">#FFFFFFFF</color>
+    <color name="light_line">#FFD2E8DB</color>
+    <color name="light_text_primary">#FF16382A</color>
+    <color name="light_text_secondary">#FF5E8070</color>
+    <color name="light_accent">#FF2E9D6B</color>
+    <color name="light_ok">#FF2E9D6B</color>
+    <color name="light_info">#FF2E7FC0</color>
+    <color name="light_warn">#FFC07A12</color>
+    <color name="light_error">#FFC7483F</color>
+    <color name="light_glass_top">#F7FFFFFF</color>
+    <color name="light_glass_bottom">#F2E4F3EA</color>
+    <color name="light_glass_line">#552E9D6B</color>
 </resources>

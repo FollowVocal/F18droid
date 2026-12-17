@@ -6,7 +6,6 @@ import android.content.Context;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
-import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -24,7 +23,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -36,12 +34,11 @@ import java.util.zip.ZipException;
 /**
  * The firmware, from Apple's servers: of the IPSW (a zip archive, the phone's 11.4 GB) only
  * the members iDroid uses, read with byte ranges: the System volume's image, the OS cryptex's
- * (the shared cache; a watch has none) and the device tree. Which they are is the Device's. Each goes to files/firmware/NAME.part
- * in chunks of CHUNK bytes, up to the number the user chose at a time (FirmwareConnections;
- * Apple's servers give one connection only so much speed); files/firmware/NAME.part.chunks
- * says how much of each chunk is on the storage, so a download goes on from where it stopped.
- * When all are there, its CRC (the zip's) is checked and it is renamed NAME. Run by
- * DownloadService; the guide shows `status`.
+ * (the shared cache) and the device tree. Which they are is the Device's. Each goes to files/firmware/NAME.part
+ * in chunks of CHUNK bytes, CONNECTIONS of them at a time (Apple's servers give one connection
+ * only so much speed); files/firmware/NAME.part.chunks says how much of each chunk is on the
+ * storage, so a download goes on from where it stopped. When all are there, its CRC (the zip's) is checked
+ * and it is renamed NAME. Run by DownloadService; the guide shows `status`.
  */
 final class FirmwareDownload {
     private static final String TAG = "iDroid";
@@ -65,12 +62,13 @@ final class FirmwareDownload {
 
     static final Status status = new Status();
 
+    /** How many ranges of a member are read at once. */
+    private static final int CONNECTIONS = 6;
     /** A member is fetched in chunks of this size; a stopped download loses at most the chunks under way. */
     private static final long CHUNK = 32L << 20;
 
     private final Context context;
     private final Device device;  // whose firmware this downloads
-    private final int rangeConnections;
     private volatile boolean stopped;
     private final Set<HttpURLConnection> connections = Collections.synchronizedSet(new HashSet<>());
     private String etag;
@@ -78,7 +76,6 @@ final class FirmwareDownload {
     FirmwareDownload(Context c) {
         context = c.getApplicationContext();
         device = Device.current(context);
-        rangeConnections = FirmwareConnectionChooser.get(context);
     }
 
     static File dir(Context c) {
@@ -114,9 +111,9 @@ final class FirmwareDownload {
         File part = part(c, member), list = chunks(c, member);
         long[] got = new long[(int) ((size + CHUNK - 1) / CHUNK)];
         if (!part.exists()) return got;
-        long have = part.length();
-        if (have > size) return got;  // not this member's
         if (!list.exists()) {
+            long have = part.length();
+            if (have > size) return got;  // not this member's
             for (int i = 0; i < got.length; i++) got[i] = Math.max(0, Math.min(chunkSize(size, i), have - i * CHUNK));
             return got;
         }
@@ -135,10 +132,7 @@ final class FirmwareDownload {
                 int i = Integer.parseInt(plus < 0 ? line : line.substring(0, plus));
                 if (i < 0 || i >= got.length) continue;
                 long n = plus < 0 ? chunkSize(size, i) : Long.parseLong(line.substring(plus + 1));
-                if (n >= 0 && n <= chunkSize(size, i)) {
-                    // A progress record cannot vouch for bytes past the end of a truncated part.
-                    got[i] = Math.max(got[i], Math.min(n, have - i * CHUNK));
-                }
+                if (n >= 0 && n <= chunkSize(size, i)) got[i] = Math.max(got[i], n);
             } catch (NumberFormatException e) {
                 // not a line of this format: ignored
             }
@@ -290,7 +284,7 @@ final class FirmwareDownload {
 
     // ---- the archive ----
 
-    static final class Member {
+    private static final class Member {
         String name;
         int method;       // 0 stored, 8 deflated
         long crc, size, compressedSize, header;  // header: the local header's offset
@@ -300,8 +294,7 @@ final class FirmwareDownload {
     /** The members to fetch, where they are in the archive, from its end (the central directory). */
     private List<Member> plan() throws IOException {
         etag = null;
-        long tailFrom = FirmwareRange.tailStart(device.ipswSize, 65536);
-        byte[] tail = get(tailFrom, (int) (device.ipswSize - tailFrom));  // also takes the archive's strong ETag, if any
+        byte[] tail = get(-1, 65536);  // also takes the archive's ETag, which later ranges are bound to
         ByteBuffer b = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
         int eocd = -1;
         for (int i = tail.length - 22; i >= 0; i--)
@@ -322,7 +315,7 @@ final class FirmwareDownload {
             cdSize = r.getLong(40);
             cdOffset = r.getLong(48);
         }
-        if (cdSize <= 0 || cdSize > (16 << 20)) throw new Failed("central directory of " + cdSize + " bytes", false);
+        if (cdSize > (16 << 20)) throw new Failed("central directory of " + cdSize + " bytes", false);
         ByteBuffer cd = ByteBuffer.wrap(get(cdOffset, (int) cdSize)).order(ByteOrder.LITTLE_ENDIAN);
         List<Member> plan = new ArrayList<>();
         for (int p = 0; p + 46 <= cd.limit() && cd.getInt(p) == 0x02014b50; ) {
@@ -367,9 +360,7 @@ final class FirmwareDownload {
 
     // ---- the members ----
 
-    void fetch(Member m) throws IOException {
-        if (m.method == 8 && m.size > (256L << 20))
-            throw new Failed("deflated member of " + m.size + " bytes", false);
+    private void fetch(Member m) throws IOException {
         File part = part(context, m.name), whole = file(context, m.name), list = chunks(context, m.name);
         long size = m.compressedSize;
         long[] got = chunksGot(context, m.name, size);
@@ -385,9 +376,7 @@ final class FirmwareDownload {
             List<Integer> todo = new ArrayList<>();
             for (int i = 0; i < got.length; i++) if (got[i] < chunkSize(size, i)) todo.add(i);
             status.phase = Phase.DOWNLOADING;
-            if (!list.exists() || part.length() < size) {
-                // Also replace a stale list before extending a short file: otherwise
-                // a second interruption would count the new zero-filled tail as data.
+            if (!list.exists()) {
                 // A .part an earlier build wrote from its start, or none: the list says what of
                 // it is there before the .part is made whole size (which ends what an earlier
                 // build's .part says by its length). Written aside and renamed, so a list is
@@ -413,17 +402,12 @@ final class FirmwareDownload {
         if (m.method == 8) {
             File inflated = new File(part.getPath() + ".inflated");
             try {
-                if (inflateToFile(part, inflated, m.size) != m.crc)
+                if (inflateToFile(part, inflated, m.size) != m.crc) {
+                    inflated.delete();
+                    part.delete();
+                    list.delete();
                     throw new Failed(m.name + ": wrong checksum", false);
-            } catch (Failed corrupt) {
-                // The list marks the compressed bytes complete. Retrying with it would
-                // just inflate the same bad stream. Keep the other members and keep
-                // this one too on pause or an I/O failure writing the output.
-                inflated.delete();
-                part.delete();
-                list.delete();
-                status.done = have(context);
-                throw corrupt;
+                }
             } catch (IOException e) {
                 inflated.delete();
                 throw e;
@@ -448,7 +432,7 @@ final class FirmwareDownload {
     }
 
     /**
-     * The chunks `todo` of the member, `rangeConnections` at a time, each from where `got` says it
+     * The chunks `todo` of the member, CONNECTIONS at a time, each from where `got` says it
      * stopped, written where they go in `out`. What is on the storage is put on `log`: a chunk
      * once whole, or as far as it got when the download stops or fails. Returns when all are
      * there, or throws what ended the first that failed (the others are ended with it).
@@ -457,12 +441,11 @@ final class FirmwareDownload {
             throws IOException {
         AtomicInteger next = new AtomicInteger();
         AtomicReference<IOException> failure = new AtomicReference<>();
-        int n = Math.min(rangeConnections, todo.size());
+        int n = Math.min(CONNECTIONS, todo.size());
         Thread[] workers = new Thread[n];
         for (int w = 0; w < n; w++) {
             workers[w] = new Thread(() -> {
-                // One heap buffer per worker, shared by its HTTP reads and positional writes.
-                ByteBuffer buf = ByteBuffer.allocate(128 << 10);
+                byte[] buf = new byte[1 << 20];
                 try {
                     for (int k; (k = next.getAndIncrement()) < todo.size(); ) {
                         if (stopped) throw new Stopped();
@@ -528,7 +511,7 @@ final class FirmwareDownload {
      * Chunk `i` of the member from where `got` says it stopped, written at the same offsets in
      * `out`, and put on `log` and in `got`: whole, or as far as it got if it ends sooner.
      */
-    private void fetchChunk(Member m, int i, long[] got, FileChannel out, FileOutputStream log, ByteBuffer buf,
+    private void fetchChunk(Member m, int i, long[] got, FileChannel out, FileOutputStream log, byte[] buf,
                             AtomicReference<IOException> failure) throws IOException {
         long start = got[i];
         long from = i * CHUNK, to = Math.min(m.compressedSize, from + CHUNK), at = from + start;
@@ -540,13 +523,11 @@ final class FirmwareDownload {
         try {
             HttpURLConnection c = open(m.data + at, m.data + to - 1);
             try (InputStream in = c.getInputStream()) {
-                byte[] bytes = buf.array();
-                for (int n; at < to && (n = in.read(bytes, 0, (int) Math.min(bytes.length, to - at))) > 0; ) {
+                for (int n; at < to && (n = in.read(buf, 0, (int) Math.min(buf.length, to - at))) > 0; ) {
                     if (stopped) throw new Stopped();
                     if (failure.get() != null) return;  // another chunk failed: this one goes on later
-                    buf.clear();
-                    buf.limit(n);
-                    while (buf.hasRemaining()) at += out.write(buf, at);
+                    ByteBuffer b = ByteBuffer.wrap(buf, 0, n);
+                    while (b.hasRemaining()) at += out.write(b, at);
                     addDone(n);
                 }
             } finally {
@@ -592,6 +573,7 @@ final class FirmwareDownload {
     }
 
     private long inflateToFile(File src, File dst, long size) throws IOException {
+        if (size > (256L << 20)) throw new Failed("deflated member of " + size + " bytes", false);
         CRC32 crc = new CRC32();
         Inflater inf = new Inflater(true);
         long total = 0;
@@ -605,7 +587,7 @@ final class FirmwareDownload {
                 crc.update(buf, 0, n);
                 out.write(buf, 0, n);
             }
-        } catch (ZipException | EOFException e) {
+        } catch (ZipException e) {
             throw new Failed("bad deflated member", false);
         } finally {
             inf.end();
@@ -629,11 +611,9 @@ final class FirmwareDownload {
 
     // ---- HTTP ----
 
-    /** Bytes `from`..`from + count - 1` of the archive. */
+    /** Bytes `from`.. of the archive (from < 0: its last `count`). */
     private byte[] get(long from, int count) throws IOException {
-        if (from < 0 || count <= 0 || from > device.ipswSize - count)
-            throw new Failed("bad archive range", false);
-        HttpURLConnection c = open(from, from + count - 1);
+        HttpURLConnection c = from < 0 ? open(-count, -1) : open(from, from + count - 1);
         try (InputStream in = c.getInputStream()) {
             return FirmwareRange.metadata(in, count);
         } finally {
@@ -642,12 +622,9 @@ final class FirmwareDownload {
         }
     }
 
-    /** A bounded range of the archive, `from` to `to` inclusive. */
+    /** A range of the archive, `from` to `to` inclusive; from < 0: the last -from bytes. */
     private HttpURLConnection open(long from, long to) throws IOException {
         if (stopped) throw new Stopped();
-        if (from < 0 || to < from || to >= device.ipswSize)
-            throw new Failed("bad archive range", false);
-        String rangeHeader = FirmwareRange.requestHeader(from, to);
         HttpURLConnection c = (HttpURLConnection) new URL(device.ipswUrl).openConnection();
         connections.add(c);
         if (stopped) {  // stop() ran before the connection was in the set
@@ -657,30 +634,20 @@ final class FirmwareDownload {
         c.setConnectTimeout(20000);
         c.setReadTimeout(30000);
         c.setRequestProperty("Accept-Encoding", "identity");
-        c.setRequestProperty("Range", rangeHeader);
+        c.setRequestProperty("Range", from < 0 ? "bytes=" + from : "bytes=" + from + "-" + to);
         if (etag != null) c.setRequestProperty("If-Range", etag);
-        int code = -1;
         try {
-            code = c.getResponseCode();
+            int code = c.getResponseCode();
             if (code == 200) throw new Failed("the firmware on Apple's server has changed", false);
             if (code == 404 || code == 410) throw new Failed("the firmware is no longer on Apple's server (" + code + ")", false);
-            if (code == 416 && !FirmwareRange.unsatisfiedSameArchive(
-                    FirmwareRange.singleContentRange(c.getHeaderFields()), device.ipswSize))
-                throw new Failed("the firmware on Apple's server is not the expected one", false);
-            if (code == 501)
-                throw new Failed("HTTP 501: the server does not support this request. Try another network or a local IPSW.", false);
             if (code != 206) throw new IOException("HTTP " + code);
-            Map<String, List<String>> headers = c.getHeaderFields();
-            if (!FirmwareRange.sameArchive(FirmwareRange.singleContentRange(headers),
-                    device.ipswSize, from, to))
+            if (!FirmwareRange.sameArchive(c.getHeaderField("Content-Range"), device.ipswSize, from, to))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
-            if (etag == null) etag = FirmwareRange.strongETag(headers);
+            if (etag == null) etag = c.getHeaderField("ETag");
             return c;
         } catch (IOException e) {
             connections.remove(c);
             c.disconnect();
-            if (code == 501 && from < 0 && device.ipswSize >= -from)
-                return open(device.ipswSize + from, device.ipswSize - 1);
             throw e;
         }
     }

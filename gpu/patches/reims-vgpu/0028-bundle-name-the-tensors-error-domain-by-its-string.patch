@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid iOS 18 port <dev@localhost>
+Date: Mon, 14 Dec 2026 23:26:00 +0800
+Subject: [PATCH] bundle: name the tensors error domain by its string, not
+ MTLTensorDomain
+
+MTLTensorDomain is iOS 26's. A bundle that links it fails to dlopen on an
+iOS 18 guest ("Symbol not found: _MTLTensorDomain"), so the window server
+finds no Metal and falls back to the CPU renderer (whose surfaces the
+display refuses). Name the domain by its string as MTLDeviceErrorDomain
+already is; the tensors stubs are unsupported on both systems.
+---
+--- a/guest/bundle/src/RgfxMetalDevice+Unsupported.mm
++++ b/guest/bundle/src/RgfxMetalDevice+Unsupported.mm
+@@ -12,6 +12,14 @@
+ constexpr const char *kFunctionPointers = "function pointers";
+ constexpr const char *kMetal4 = "the Metal 4 API";
+ constexpr const char *kArgumentLayouts = "argument buffers of a layout object";
++
++// MTLTensorDomain is iOS 26's; its symbol is newer than the systems the bundle loads on
++// (an iOS 18 guest resolves none and the whole bundle failed to dlopen). As MTLDeviceErrorDomain
++// above, name the domain by its string: the tensors stubs are unsupported anyway.
++NSErrorDomain tensorDomain()
++{
++	return @"MTLTensorDomain";
++}
+ 
+ // Metal's refusal of a Metal 4 member on a device that answers NO to supportsFamily: of
+ // MTLGPUFamilyMetal4, as this one does: MTLDeviceErrorDomain's MTLDeviceErrorNotSupported (measured:
+@@ -93,7 +101,7 @@
+ - (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                                    error:(NSError **)error
+ {
+-	RGFX_UNSUPPORTED_ERROR_IN(error, "tensors", MTLTensorDomain, MTLTensorErrorInternalError);
++	RGFX_UNSUPPORTED_ERROR_IN(error, "tensors", tensorDomain(), MTLTensorErrorInternalError);
+ 	return nil;
+ }
+ 
+@@ -101,7 +109,7 @@
+                              attachments:(MTLTensorBufferAttachments *)attachments
+                                    error:(NSError **)error
+ {
+-	RGFX_UNSUPPORTED_ERROR_IN(error, "tensors", MTLTensorDomain, MTLTensorErrorInternalError);
++	RGFX_UNSUPPORTED_ERROR_IN(error, "tensors", tensorDomain(), MTLTensorErrorInternalError);
+ 	return nil;
+ }
+ 

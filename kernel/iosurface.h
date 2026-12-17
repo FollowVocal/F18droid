@@ -22,8 +22,6 @@ struct Plane {
   uint8_t element_width, element_height;
   uint64_t base = 0;  // IOSurfacePlaneBase: byte offset of plane backing start (<= offset when extended pixels exist)
   bool has_base = false;
-  bool has_offset = false;
-  uint32_t ext_left = 0, ext_right = 0, ext_top = 0, ext_bottom = 0;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).
@@ -43,20 +41,27 @@ bool layout(Props& p);
 // surface's shared state page. Puts those of `changed` (IOSurface.framework's mask) from `from`,
 // which has the first `have` bytes of them, into the ones at `at`; with no `from` takes them away,
 // which leaves zeros.
-constexpr uint64_t kBulkAttachments = 0x84;
+//
+// The systems this kernel runs disagree on where the attachments sit in the state page and on
+// the request that sets them: iOS 18.6.2 keeps them at state+0x30 (0x74 bytes; 18 fields,
+// mask 0x3ffff) and sends 0x90-byte selector 27 requests; iOS 27.2.1 keeps them at state+0x34
+// (0x84 bytes; 22 fields, mask 0x3fffff) and sends 0xa0-byte ones (see iosurface.cpp:
+// kBulk18/kBulk27). The shape is read from the root's SystemVersion.plist at init, and every
+// surface keeps the layout it was created under.
+constexpr uint64_t kBulkAttachments = 0x84;     // the newer (iOS 27) layout's size
+constexpr uint64_t kBulkAttachmentsOld = 0x74;  // the older (iOS 18) layout's size
 void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint64_t changed);
 
 // Creates the shared table (first process, before any fork).
 void init();
+// Picks the bulk attachments' layout from the guest's version string ("18.6.2" -> the older
+// layout, 0x90-byte requests and state+0x30; anything else -> the newer one). init() already
+// reads it from the root's SystemVersion.plist; this is for a test or an explicit override.
+void set_guest_os_version(const char* os_version);
 // Forgets this process's mappings (exec: the address space is gone).
 void reset();
-// Keep this process's local mapping table stable across the host fork.
-void before_fork();
-void after_fork(bool child);
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork();
-// Releases orphaned mappings captured across fork once VM and memobj locks are reset.
-void finish_fork_cleanup();
 void port_gone(uint32_t id);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
@@ -81,9 +86,5 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);
-// Before this process writes the pixels of surface `id` without a lock of the client's (the
-// scaler's copy into it): the GPU reads them at its next use, and the seed changes as at a
-// writer's unlock.
-void cpu_writes(uint32_t id);
 
 }  // namespace idroid::iosurface

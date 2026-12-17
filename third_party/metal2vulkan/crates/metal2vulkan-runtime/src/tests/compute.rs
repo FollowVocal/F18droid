@@ -1,0 +1,1705 @@
+//! Compute encoders, under a device cfg on every device of the cfg's kind: dispatches over bound
+//! buffers and `set_bytes`, parameters past the push window
+//! through the ring, indirect dispatch, indirect arguments read only at a multiple of 4 of their
+//! block, barriers only at hazards in a serial encoder and only on
+//! request in a concurrent one, end barriers that reach the host only after Shared writes and
+//! signals, a dispatch of a kernel without effects that records nothing, 2,000 dispatches whose
+//! counts reach the device's counters only at their encoder's end, on a GPU the lock budget of
+//! dispatches (`crate::tests::locks`), a dispatch's instructions unchanged under a stage-in region
+//! its kernel does not read, a dispatch of four textures and eight buffers within its instruction
+//! budget and, past a dispatch of one buffer, within its buffer form's bar, and Metal's refusals.
+
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) mod on_device {
+    use crate::hazard::Access;
+    use crate::pipeline::{Constant, Field, FieldValue, Interface, Memory, OwnMemory, Place};
+    use crate::tests::command::on_device::{each_device, finished, shared_event, Arena, PATIENCE};
+    use crate::tests::kernels;
+    use crate::{
+        Buffer, CommandBuffer, ComputeCommandEncoder, ComputePipelineState, Device, DispatchType,
+        Error, Gap, HeapRange, Limit, LoadAction, MemoryClass, PixelFormat, Refusal, RefusalBasis,
+        RenderPassDescriptor, StoreAction, TextureDescriptor, TextureType, TextureUsage,
+    };
+    use metal2vulkan::pipeline::{Axis, SpecKey};
+
+    /// Words in each test buffer: 256 bytes.
+    pub(crate) const WORDS: usize = 64;
+
+    fn region() -> Field {
+        Field {
+            place: Place::Push(0),
+            value: FieldValue::DispatchRegion,
+        }
+    }
+
+    fn address(slot: u32, place: Place) -> Field {
+        Field {
+            place,
+            value: FieldValue::BufferAddress { slot, mask: 0 },
+        }
+    }
+
+    fn interface(buffers: Vec<(u32, Access)>, fields: Vec<Field>, push_len: u32) -> Interface {
+        Interface {
+            buffers,
+            views: Vec::new(),
+            textures: Vec::new(),
+            usages: Vec::new(),
+            storage_reads: Vec::new(),
+            open_cl_mode: false,
+            formatless: Vec::new(),
+            numbered: Vec::new(),
+            constexprs: Vec::new(),
+            reads_unbound: false,
+            handle_float_images: false,
+            planes: false,
+            writes_unbound: false,
+            unbound_storage: false,
+            has_effects: true,
+            push_len,
+            block_len: 0,
+            block_address: 0,
+            fields,
+            stage_in_region: false,
+            private_arena: None,
+            imageblock: None,
+            constants: vec![
+                (0, Constant::Threadgroup(SpecKey::LocalSize(Axis::X))),
+                (1, Constant::Threadgroup(SpecKey::LocalSize(Axis::Y))),
+                (2, Constant::Threadgroup(SpecKey::LocalSize(Axis::Z))),
+            ],
+            words: None,
+            threadgroups: Vec::new(),
+            max_total_threads: 1024,
+            metal_max_total_threads: 1024,
+            memory: Memory {
+                own: OwnMemory::Static(0),
+                vote: 0,
+            },
+            multiples: Vec::new(),
+            required_subgroup_size: None,
+            stage_flags: ash::vk::PipelineShaderStageCreateFlags::empty(),
+        }
+    }
+
+    /// `o = a + b` over slots 0, 1 and 2.
+    pub(crate) fn add(device: &Device) -> ComputePipelineState {
+        add_capped(device, 1024)
+    }
+
+    /// [`add`] with `max` as its `maxTotalThreadsPerThreadgroup` on this device, Metal's for the
+    /// kernel staying 1024.
+    fn add_capped(device: &Device, max: u32) -> ComputePipelineState {
+        let fields = vec![
+            region(),
+            address(0, Place::Push(32)),
+            address(1, Place::Push(40)),
+            address(2, Place::Push(48)),
+        ];
+        let buffers = vec![(0, Access::Read), (1, Access::Read), (2, Access::Write)];
+        let mut interface = interface(buffers, fields, 56);
+        interface.max_total_threads = max;
+        ComputePipelineState::for_test(device, &kernels::ADD, interface).expect("the add kernel")
+    }
+
+    /// `x = x * 2 + 1` over slot 0.
+    pub(crate) fn step(device: &Device) -> ComputePipelineState {
+        let fields = vec![region(), address(0, Place::Push(32))];
+        let buffers = vec![(0, Access::ReadWrite)];
+        ComputePipelineState::for_test(device, &kernels::STEP, interface(buffers, fields, 40))
+            .expect("the step kernel")
+    }
+
+    /// [`step`]'s words under an interface that writes no memory (`Interface::has_effects` false,
+    /// from the translator's `PipelineInterface::writes_memory`): its dispatches record nothing.
+    pub(crate) fn quiet_step(device: &Device) -> ComputePipelineState {
+        let fields = vec![region(), address(0, Place::Push(32))];
+        let mut quiet = interface(vec![(0, Access::ReadWrite)], fields, 40);
+        quiet.has_effects = false;
+        ComputePipelineState::for_test(device, &kernels::STEP, quiet).expect("the step kernel")
+    }
+
+    /// [`step`] taking one threadgroup memory length from the encoder, at index 0, which its words
+    /// do not read: each length the encoder sets, rounded up to 16 bytes, is a variant of its own.
+    pub(crate) fn step_with_length(device: &Device) -> ComputePipelineState {
+        let fields = vec![region(), address(0, Place::Push(32))];
+        let mut with_length = interface(vec![(0, Access::ReadWrite)], fields, 40);
+        with_length.threadgroups = vec![0];
+        ComputePipelineState::for_test(device, &kernels::STEP, with_length)
+            .expect("the step kernel")
+    }
+
+    fn write_words(buffer: &Buffer, word: impl Fn(u32) -> u32) {
+        let contents = buffer.contents().expect("a Shared buffer").cast::<u32>();
+        for index in 0..WORDS {
+            // SAFETY: the buffer is alive, 256 bytes long, and no GPU work uses it.
+            unsafe {
+                contents
+                    .as_ptr()
+                    .add(index)
+                    .write_volatile(word(index as u32))
+            };
+        }
+    }
+
+    pub(crate) fn words(buffer: &Buffer) -> Vec<u32> {
+        let contents = buffer.contents().expect("a Shared buffer").cast::<u32>();
+        // SAFETY: the buffer is alive and 256 bytes long, and its work completed.
+        (0..WORDS)
+            .map(|index| unsafe { contents.as_ptr().add(index).read_volatile() })
+            .collect()
+    }
+
+    fn run(name: &str, command_buffer: &CommandBuffer) {
+        command_buffer.commit().expect("a commit");
+        finished(name, command_buffer);
+        assert_eq!(command_buffer.error(), None, "{name}");
+    }
+
+    /// The dispatches' barriers by source grown from `before` to `after`, in their order: after
+    /// a write, a write after a read, an encoder's end, a render pass's end, an indirect
+    /// dispatch, an access outside every resource, a Private-arena piece, a heap's one id and
+    /// another (`Metrics::dispatch_after_write_barriers` and the rest). Their sum is the
+    /// dispatches' barriers grown (`Metrics::dispatch_hazard_barriers`).
+    fn sources(after: &crate::Metrics, before: &crate::Metrics) -> [u64; 9] {
+        let of = |m: &crate::Metrics| {
+            [
+                m.dispatch_after_write_barriers,
+                m.dispatch_write_after_read_barriers,
+                m.dispatch_encoder_end_barriers,
+                m.dispatch_pass_end_barriers,
+                m.dispatch_indirect_barriers,
+                m.dispatch_unbound_barriers,
+                m.dispatch_arena_piece_barriers,
+                m.dispatch_heap_barriers,
+                m.dispatch_other_barriers,
+            ]
+        };
+        let (grown, was) = (of(after), of(before));
+        let grown: [u64; 9] = std::array::from_fn(|at| grown[at] - was[at]);
+        assert_eq!(
+            grown.iter().sum::<u64>(),
+            after.dispatch_hazard_barriers - before.dispatch_hazard_barriers,
+            "the sources {grown:?} sum to the dispatches' barriers"
+        );
+        grown
+    }
+
+    /// `n` barriers in source `at` of [`sources`], and none in the others.
+    fn only(at: usize, n: u64) -> [u64; 9] {
+        std::array::from_fn(|source| if source == at { n } else { 0 })
+    }
+
+    /// Binds `state` and `buffers` at slots from 0, and dispatches 4 threadgroups of 16.
+    fn dispatch(
+        encoder: &mut ComputeCommandEncoder,
+        state: &ComputePipelineState,
+        buffers: &[&Buffer],
+    ) {
+        encoder.set_compute_pipeline_state(state).expect("a state");
+        for (slot, buffer) in buffers.iter().enumerate() {
+            (encoder.set_buffer(Some(buffer), 0, slot as u32)).expect("a buffer");
+        }
+        (encoder.dispatch_threadgroups([4, 1, 1], [16, 1, 1])).expect("a dispatch");
+    }
+
+    /// A dispatch reads bound buffers and `set_bytes` data by address and writes a bound buffer.
+    #[test]
+    fn every_device_dispatches_over_bound_buffers_and_set_bytes() {
+        each_device("compute_bound", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (a, o) = (arena.buffer(), arena.buffer());
+            write_words(&a, |index| index);
+            let state = add(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            encoder.set_buffer(Some(&a), 0, 0).expect("a buffer");
+            let bytes: Vec<u8> = (0..WORDS as u32)
+                .flat_map(|index| (100 + index).to_le_bytes())
+                .collect();
+            encoder.set_bytes(&bytes, 1).expect("bytes");
+            encoder.set_buffer(Some(&o), 0, 2).expect("a buffer");
+            encoder
+                .dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1])
+                .expect("a dispatch");
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let expected: Vec<u32> = (0..WORDS as u32).map(|index| 2 * index + 100).collect();
+            assert_eq!(words(&o), expected, "{name}");
+        });
+    }
+
+    /// The user-space instructions a dispatch of a kernel that does not read the stage-in region
+    /// (`add`) retires on the encoding thread, with no region set, with `set_stage_in_region`
+    /// called before each, and the setter's own, called as often with no dispatch between: the
+    /// second less the third is the first, within 2% and 16 instructions, so such a kernel pays
+    /// nothing for a region it does not read. Printed per dispatch where the kernel offers the
+    /// counter (Linux).
+    #[test]
+    fn every_device_counts_no_instructions_for_a_stage_in_region_a_kernel_does_not_read() {
+        use crate::Region;
+        use metal2vulkan_devtools::instructions::InstructionCounter;
+        const DISPATCHES: u32 = 512;
+        each_device("compute_stage_in_instructions", |name, _, device| {
+            let Ok(mut counter) = InstructionCounter::new() else {
+                println!("{name}: no instruction counter here");
+                return;
+            };
+            let mut arena = Arena::new(&device);
+            let (a, b, o) = (arena.buffer(), arena.buffer(), arena.buffer());
+            let state = add(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let region = Region {
+                origin: [1, 2, 3],
+                size: [4, 5, 6],
+            };
+            let mut per_dispatch = Vec::new();
+            // No region, a region set before each dispatch, and the setter with no dispatch.
+            for (set, dispatched) in [(false, true), (true, true), (true, false)] {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Serial)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                for (slot, buffer) in [&a, &b, &o].into_iter().enumerate() {
+                    (encoder.set_buffer(Some(buffer), 0, slot as u32)).expect("a buffer");
+                }
+                let dispatch = |encoder: &mut ComputeCommandEncoder| {
+                    (encoder.dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1]))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"))
+                };
+                // One dispatch first, so the counted ones find their facts made.
+                dispatch(&mut encoder);
+                let ((), counted) = (counter.measure(|| {
+                    for _ in 0..DISPATCHES {
+                        if set {
+                            encoder.set_stage_in_region(region);
+                        }
+                        if dispatched {
+                            dispatch(&mut encoder);
+                        }
+                    }
+                }))
+                .expect("a count");
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                per_dispatch.push(counted / u64::from(DISPATCHES));
+            }
+            let [plain, with_region, setter] = per_dispatch[..] else {
+                unreachable!("three arms");
+            };
+            println!(
+                "{name}: user-space instructions a dispatch: {plain} with no stage-in region, \
+                 {with_region} with one set before each, of which the setter alone {setter}"
+            );
+            let paid = with_region.saturating_sub(setter);
+            assert!(
+                paid.abs_diff(plain) <= (plain / 50).max(16),
+                "{name}: a dispatch {plain} instructions, {paid} under a region it does not read"
+            );
+        });
+    }
+
+    /// A kernel of `textures` textures (`texture2d<float, access::read>`, texture slots from 0)
+    /// and `buffers` buffers (buffer slots from 0, at least one): thread `gid` stores at word `gid`
+    /// of the last buffer the bits of texel (0, 0)'s red in each texture and word `gid` of the
+    /// other buffers, summed.
+    fn slots_kernel(textures: usize, buffers: usize) -> String {
+        let mut params = Vec::new();
+        let mut meta = Vec::new();
+        let mut body = String::from("  %w = zext i32 %gid to i64\n  %a0 = add i32 0, 0\n");
+        let mut declarations = String::new();
+        if textures > 0 {
+            body.push_str("  %s = tail call ptr addrspace(2) @air.get_read_sampler()\n");
+            declarations.push_str(
+                "declare ptr addrspace(2) @air.get_read_sampler()\n\
+                 declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)\n",
+            );
+        }
+        for k in 0..textures {
+            params.push(format!("ptr addrspace(1) %t{k}"));
+            meta.push(format!(
+                "!{} = !{{i32 {k}, !\"air.texture\", !\"air.location_index\", i32 {k}, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"texture2d<float, read>\", !\"air.arg_name\", !\"t{k}\"}}",
+                10 + k
+            ));
+            body.push_str(&format!(
+                "  %r{k} = tail call {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1) %t{k}, ptr addrspace(2) %s, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 1)\n  %x{k} = extractvalue {{ <4 x float>, i8 }} %r{k}, 0\n  %e{k} = extractelement <4 x float> %x{k}, i64 0\n  %f{k} = bitcast float %e{k} to i32\n  %a{} = add i32 %a{k}, %f{k}\n",
+                k + 1
+            ));
+        }
+        for k in 0..buffers {
+            let argument = textures + k;
+            params.push(format!(
+                "ptr addrspace(1) noundef \"air-buffer-no-alias\" %b{k}"
+            ));
+            let last = k + 1 == buffers;
+            let access = if last { "air.read_write" } else { "air.read" };
+            meta.push(format!(
+                "!{} = !{{i32 {argument}, !\"air.buffer\", !\"air.location_index\", i32 {k}, i32 1, !\"{access}\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"b{k}\"}}",
+                10 + argument
+            ));
+            if !last {
+                body.push_str(&format!(
+                    "  %p{k} = getelementptr inbounds i32, ptr addrspace(1) %b{k}, i64 %w\n  %v{k} = load i32, ptr addrspace(1) %p{k}, align 4\n  %a{} = add i32 %a{argument}, %v{k}\n",
+                    argument + 1
+                ));
+            }
+        }
+        let (gid, sum, out) = (textures + buffers, textures + buffers - 1, buffers - 1);
+        params.push("i32 noundef %gid".to_owned());
+        meta.push(format!(
+            "!{} = !{{i32 {gid}, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"gid\"}}",
+            10 + gid
+        ));
+        body.push_str(&format!(
+            "  %o = getelementptr inbounds i32, ptr addrspace(1) %b{out}, i64 %w\n  store i32 %a{sum}, ptr addrspace(1) %o, align 4\n  ret void\n"
+        ));
+        let args: Vec<String> = (10..=10 + gid).map(|k| format!("!{k}")).collect();
+        format!(
+            "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n\
+             target triple = \"air64_v28-apple-macosx26.0.0\"\n\n\
+             define void @slots({}) {{\n{body}}}\n\n{declarations}\n\
+             !air.kernel = !{{!0}}\n!air.version = !{{!1}}\n!air.language_version = !{{!2}}\n\
+             !0 = !{{ptr @slots, !3, !4}}\n!1 = !{{i32 2, i32 8, i32 0}}\n!2 = !{{!\"Metal\", i32 4, i32 0, i32 0}}\n!3 = !{{}}\n!4 = !{{{}}}\n{}\n",
+            params.join(", "),
+            args.join(", "),
+            meta.join("\n")
+        )
+    }
+
+    /// The most user-space instructions a dispatch of [`slots_kernel`]'s four textures and eight
+    /// buffers may retire on the encoding thread, its slots set once before the dispatches, on a
+    /// device opened without the validation layer, its count the runtime's and the driver's:
+    /// lavapipe's 73 450 (Mesa 26.2.6) plus a tenth (`copy_over`'s bound of a draw past kept
+    /// textures). In the test build lavapipe measures 73 445 on Mesa 26.2.6 and 73 625 on Mesa
+    /// 26.2.4, and the cards fewer: an RTX 5080 Laptop GPU 59 244, an RTX 2080 58 374, an Iris Xe
+    /// 57 456 and an RX 7900 XTX 56 457. It is the bar on the work every dispatch pays whatever
+    /// its slots, which the difference the next two hold cancels.
+    const DISPATCH_INSTRUCTIONS: u64 = 80_795;
+
+    /// The most user-space instructions a dispatch of four textures and eight buffers may retire
+    /// past a dispatch of one buffer, each with its slots set once, on a device that binds a
+    /// kernel's buffers (`DeviceProfile::binds_kernel_buffers`): the most measured in the test
+    /// build, the RTX 2080's 28 299 (58 374 less 30 075, NVIDIA 620.70.06), plus a tenth. The rest
+    /// of the form measured less: an RTX 5080 Laptop GPU 28 289 (59 244 less 30 955, NVIDIA
+    /// 615.71.09), an RX 7900 XTX 28 008 (56 457 less 28 449, RADV on Mesa 26.2.6) and an Iris Xe
+    /// 28 001 (57 456 less 29 455, ANV on Mesa 26.2.6).
+    const BOUND_SLOTS_INSTRUCTIONS: u64 = 31_128;
+
+    /// The same on a device that reaches a kernel's buffers at their addresses: the most measured
+    /// in the test build, lavapipe's 44 171 on Mesa 26.2.6 (73 445 less 29 274), plus a tenth.
+    /// Lavapipe on Mesa 26.2.4 measures 44 107 (73 625 less 29 518), each the same at 256-bit and
+    /// 128-bit vectors.
+    const ADDRESS_SLOTS_INSTRUCTIONS: u64 = 48_588;
+
+    /// The user-space instructions a dispatch retires on the encoding thread, 512 dispatches in
+    /// one encoder after its slots are set once, of a kernel of four textures and eight buffers and
+    /// of a kernel of one buffer, on the same device in the same run: the first at most
+    /// [`DISPATCH_INSTRUCTIONS`], and the first past the second at most the bar of the device's
+    /// form, [`BOUND_SLOTS_INSTRUCTIONS`] where it binds a kernel's buffers and
+    /// [`ADDRESS_SLOTS_INSTRUCTIONS`] where it reaches them at their addresses. A dispatch after
+    /// no change records the dispatch alone; the checks of the bound buffers' alignments and of
+    /// each texture's usage against its slot's access run once after a change, so work grown at
+    /// every dispatch for each slot shows in the difference, which the driver's cost of a dispatch
+    /// of any slots leaves out. The one-buffer kernel takes none of the four textures, so the
+    /// difference holds the textures' work too, which a reference of the same four would cancel.
+    /// Printed per dispatch, and held, where the kernel offers the counter (Linux).
+    ///
+    /// The three bars are counts of the test build, at opt-level 0 on the dated nightly
+    /// `rust-toolchain.toml` pins, so they guard growth in the work's structure, not the product's
+    /// cost: a release build of the same test on lavapipe (Mesa 26.2.4) retires 3 126 for the
+    /// twelve slots and 1 703 for the one buffer, 1 423 past it (about 129 a slot). A toolchain
+    /// bump measures the bars again, on lavapipe and on a card of the bound form, in the commit
+    /// that moves the pin.
+    #[test]
+    fn every_device_dispatches_twelve_slots_within_the_instruction_budget() {
+        use crate::{
+            ComputePipelineDescriptor, FunctionDescriptor, IndexClass, Instance, Library,
+            StageSource, Texture,
+        };
+        use metal2vulkan_devtools::instructions::InstructionCounter;
+        use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+        const DISPATCHES: u32 = 512;
+        // Four textures and eight buffers, then one buffer.
+        let mut libraries = Vec::new();
+        for (textures, buffers) in [(4, 8), (0, 1)] {
+            match llvm_assemble_text(&slots_kernel(textures, buffers)) {
+                Ok(bitcode) => libraries.push((
+                    textures,
+                    buffers,
+                    Library::from_air(&bitcode).expect("the library"),
+                )),
+                Err(AssembleError::Missing(why)) => {
+                    eprintln!("SKIPPED: {why}");
+                    return;
+                }
+                Err(error) => panic!("{textures} textures and {buffers} buffers: {error:?}"),
+            }
+        }
+        let test = "compute_twelve_slots_instructions";
+        let instance = (Instance::new(&[]))
+            .unwrap_or_else(|error| panic!("{test}: an instance at the floor: {error}"));
+        for (name, physical) in crate::tests::devices_of_the_cfgs_kind(&instance) {
+            let tool = crate::tests::validation::validation_tool(&instance, &name, physical.raw());
+            assert!(tool.is_none(), "{test}: {name} lists {tool:?} active");
+        }
+        crate::tests::command::on_device::on_each_device(test, &instance, |name, _, device| {
+            let Ok(mut counter) = InstructionCounter::new() else {
+                println!("{name}: no instruction counter here");
+                return;
+            };
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 4))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let block = (device.take_block(MemoryClass::Shared, 8 * 256))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let buffers: Vec<Buffer> = (0..8)
+                .map(|k| (device.new_buffer(block.id, k * 256, 256, Some(0))).expect("a buffer"))
+                .collect();
+            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 1, 1);
+            d.usage = TextureUsage::SHADER_READ;
+            let textures: Vec<Texture> = (1..=4)
+                .map(|index| (device.new_texture(&d, Some(index))).expect("a texture"))
+                .collect();
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut per_dispatch = Vec::new();
+            for (texture_count, buffer_count, library) in &libraries {
+                let function = library.function("slots").expect("the kernel");
+                let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                    FunctionDescriptor::new(function),
+                ));
+                let state = device
+                    .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Concurrent)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                for (slot, texture) in (0..).zip(&textures[..*texture_count]) {
+                    (encoder.set_texture(Some(texture), slot)).expect("a texture");
+                }
+                for (slot, buffer) in (0..).zip(&buffers[..*buffer_count]) {
+                    (encoder.set_buffer(Some(buffer), 0, slot)).expect("a buffer");
+                }
+                let dispatch = |encoder: &mut ComputeCommandEncoder| {
+                    (encoder.dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1]))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"))
+                };
+                // One dispatch first, so the counted ones find their facts made.
+                dispatch(&mut encoder);
+                let ((), counted) = (counter.measure(|| {
+                    for _ in 0..DISPATCHES {
+                        dispatch(&mut encoder);
+                    }
+                }))
+                .expect("a count");
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                per_dispatch.push(counted / u64::from(DISPATCHES));
+            }
+            let [twelve, one] = per_dispatch[..] else {
+                unreachable!("two arms");
+            };
+            let (form, bar) = if device.translator().profile().binds_kernel_buffers() {
+                ("bound", BOUND_SLOTS_INSTRUCTIONS)
+            } else {
+                ("address", ADDRESS_SLOTS_INSTRUCTIONS)
+            };
+            let more = twelve.saturating_sub(one);
+            println!(
+                "{name}: user-space instructions a dispatch, its slots set once: {twelve} of four \
+                 textures and eight buffers (the budget {DISPATCH_INSTRUCTIONS}), {one} of one \
+                 buffer, {more} more for the eleven slots in the {form} form (the bar {bar})"
+            );
+            assert!(
+                more <= bar,
+                "{name}: a dispatch of twelve slots {more} instructions past one of one buffer, \
+                 over the {form} form's {bar}"
+            );
+            assert!(
+                twelve <= DISPATCH_INSTRUCTIONS,
+                "{name}: a dispatch {twelve} instructions, over {DISPATCH_INSTRUCTIONS}"
+            );
+            drop((queue, textures, buffers));
+            (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        });
+    }
+
+    /// A dispatch whose kernel takes a bound buffer's address to be a multiple of an alignment
+    /// (`FieldValue::BufferAddress`'s mask, `RuntimeFact::AddressAlignment` in a translated
+    /// kernel) that the address, the buffer's `gpuAddress` plus the offset, is not is refused, as
+    /// Metal's API validation refuses the bind offset (`Refusal::BufferOffsetAlignment`), and
+    /// records nothing. At each alignment, 2, 4, 8 and 16, every bind 1, 3, 4, 8, 12 or 15 bytes
+    /// past a multiple of 16 that is not a multiple of the alignment is refused (17 binds) and
+    /// leaves every word as it was; the same buffer bound 16 bytes past one then runs, stepping
+    /// the 16 words from its address. This kernel has no function to lower a variant from, as a
+    /// kernel the consumer compiled has none, so its binds at a multiple of 4 under 8 and 16 are
+    /// refused too (`PipelineInner::variant`).
+    #[test]
+    fn every_device_refuses_a_bound_address_off_its_alignment() {
+        each_device("compute_misaligned_address", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut refusals = 0;
+            for align in [2u64, 4, 8, 16] {
+                let fields = vec![
+                    region(),
+                    Field {
+                        place: Place::Push(32),
+                        value: FieldValue::BufferAddress {
+                            slot: 0,
+                            mask: align - 1,
+                        },
+                    },
+                ];
+                let buffers = vec![(0, Access::ReadWrite)];
+                let state = ComputePipelineState::for_test(
+                    &device,
+                    &kernels::STEP,
+                    interface(buffers, fields, 40),
+                )
+                .expect("the step kernel");
+                let x = arena.buffer();
+                assert_eq!(x.gpu_address() % 16, 0, "{name}: the buffer's address");
+                write_words(&x, |index| index);
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Serial)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                for at in [1u64, 3, 4, 8, 12, 15] {
+                    if at % align == 0 {
+                        continue;
+                    }
+                    encoder.set_buffer(Some(&x), 32 + at, 0).expect("a buffer");
+                    assert!(
+                        matches!(
+                            encoder.dispatch_threadgroups([1, 1, 1], [16, 1, 1]),
+                            Err(Error::Refused(Refusal::BufferOffsetAlignment {
+                                index: 0,
+                                offset,
+                                alignment,
+                            })) if offset == 32 + at && alignment == align
+                        ),
+                        "{name}: alignment {align}, bound at 32 + {at}"
+                    );
+                    refusals += 1;
+                }
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                let unchanged: Vec<u32> = (0..WORDS as u32).collect();
+                assert_eq!(words(&x), unchanged, "{name}: alignment {align}, refused");
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Serial)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                encoder.set_buffer(Some(&x), 48, 0).expect("a buffer");
+                encoder
+                    .dispatch_threadgroups([1, 1, 1], [16, 1, 1])
+                    .expect("an aligned dispatch");
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                let expected: Vec<u32> = (0..WORDS as u32)
+                    .map(|index| match (12..28).contains(&index) {
+                        true => index * 2 + 1,
+                        false => index,
+                    })
+                    .collect();
+                assert_eq!(
+                    words(&x),
+                    expected,
+                    "{name}: alignment {align}, bound at 48"
+                );
+            }
+            assert_eq!(refusals, 17, "{name}: the binds");
+            println!("{name}: {refusals} binds off their alignment refused, each aligned bind run");
+        });
+    }
+
+    /// A serial encoder places a barrier at each hazard and none between independent dispatches;
+    /// a concurrent encoder places one only on request. Each is a dispatch's hazard barrier
+    /// (`Metrics::dispatch_hazard_barriers`), and the segment's end its own
+    /// (`Metrics::segment_end_barriers`). The values show the order held.
+    #[test]
+    fn every_device_places_barriers_at_hazards_only() {
+        each_device("compute_barriers", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let state = step(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let count = 8;
+
+            // Dependent: every dispatch reads and writes one buffer.
+            let x = arena.buffer();
+            write_words(&x, |index| index);
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            encoder.set_buffer(Some(&x), 0, 0).expect("a buffer");
+            for _ in 0..count {
+                encoder
+                    .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                    .expect("a dispatch");
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = device.counters().metrics();
+            // A barrier before each dispatch but the first, and the segment's end.
+            assert_eq!(after.barriers - before.barriers, count, "{name}: dependent");
+            let causes = |after: &crate::Metrics, before: &crate::Metrics| {
+                [
+                    after.dispatch_hazard_barriers - before.dispatch_hazard_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                ]
+            };
+            assert_eq!(causes(&after, &before), [count - 1, 1], "{name}: dependent");
+            // Each after the write of the dispatch before it.
+            let split = sources(&after, &before);
+            assert_eq!(split, only(0, count - 1), "{name}: dependent, by source");
+            let chained = |start: u32| (0..count).fold(start, |x, _| x * 2 + 1);
+            let expected: Vec<u32> = (0..WORDS as u32).map(chained).collect();
+            assert_eq!(words(&x), expected, "{name}: dependent");
+
+            // Independent: each dispatch has a buffer of its own.
+            let buffers: Vec<Buffer> = (0..count).map(|_| arena.buffer()).collect();
+            for buffer in &buffers {
+                write_words(buffer, |index| index);
+            }
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            for buffer in &buffers {
+                encoder.set_buffer(Some(buffer), 0, 0).expect("a buffer");
+                encoder
+                    .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                    .expect("a dispatch");
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = device.counters().metrics();
+            assert_eq!(after.barriers - before.barriers, 1, "{name}: independent");
+            assert_eq!(causes(&after, &before), [0, 1], "{name}: independent");
+            assert_eq!(
+                sources(&after, &before),
+                [0; 9],
+                "{name}: independent, by source"
+            );
+            let expected: Vec<u32> = (0..WORDS as u32).map(|x| x * 2 + 1).collect();
+            for buffer in &buffers {
+                assert_eq!(words(buffer), expected, "{name}: independent");
+            }
+
+            // Concurrent: barriers where asked for, and none at the hazards.
+            write_words(&x, |index| index);
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Concurrent)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            encoder.set_buffer(Some(&x), 0, 0).expect("a buffer");
+            for index in 0..count {
+                if index > 0 {
+                    encoder.memory_barrier();
+                }
+                encoder
+                    .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                    .expect("a dispatch");
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = device.counters().metrics();
+            assert_eq!(
+                after.barriers - before.barriers,
+                count,
+                "{name}: concurrent"
+            );
+            // Each memory barrier is owed, and paid by the dispatch after it, which reads the
+            // write before it: counted as that dependency.
+            assert_eq!(
+                causes(&after, &before),
+                [count - 1, 1],
+                "{name}: concurrent"
+            );
+            let split = sources(&after, &before);
+            assert_eq!(split, only(0, count - 1), "{name}: concurrent, by source");
+            let expected: Vec<u32> = (0..WORDS as u32).map(chained).collect();
+            assert_eq!(words(&x), expected, "{name}: concurrent");
+        });
+    }
+
+    /// A heap's resources are one resource in the hazard sets, as Metal tracks a heap's: in a
+    /// serial encoder, a dispatch that uses a heap's buffer after one that wrote another of the
+    /// heap gets a barrier, the two over the same bytes or apart, and the second sees the first's
+    /// writes; two heaps' buffers get none. The barrier counts in the heap's source, and one
+    /// after a write of the same buffer of the heap in the dependency on a write. A buffer past
+    /// its heap's end is refused, and the device's map of heaps stays bounded as heaps come and
+    /// go.
+    #[test]
+    fn every_device_orders_a_heap_s_resources_as_one() {
+        each_device("compute_heap_ids", |name, _, device| {
+            let state = step(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let block = (device.take_block(MemoryClass::Shared, 8192)).expect("a Shared block");
+            let heap = |offset, len| HeapRange {
+                block: block.id,
+                offset,
+                len,
+            };
+            let placed = |at: HeapRange, offset| {
+                (device.new_heap_buffer(at, offset, WORDS as u64 * 4))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+            };
+            // Two dispatches of `step`, each over one buffer: the barriers they take, the
+            // segment's end among them, and the dispatches' by source.
+            let barriers = |buffers: [&Buffer; 2]| -> (u64, [u64; 9]) {
+                let before = device.counters().metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Serial)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                for buffer in buffers {
+                    encoder.set_buffer(Some(buffer), 0, 0).expect("a buffer");
+                    encoder
+                        .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                        .expect("a dispatch");
+                }
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                let after = device.counters().metrics();
+                (after.barriers - before.barriers, sources(&after, &before))
+            };
+            let (a, b) = (placed(heap(0, 1024), 0), placed(heap(0, 1024), 0));
+            let apart = placed(heap(0, 1024), 512);
+            let other = placed(heap(4096, 1024), 0);
+
+            // Over the same bytes: the second step reads the first's words.
+            let heap_source = (2, only(7, 1));
+            write_words(&a, |index| index);
+            assert_eq!(
+                barriers([&a, &b]),
+                heap_source,
+                "{name}: one heap, the same bytes"
+            );
+            let twice: Vec<u32> = (0..WORDS as u32).map(|x| (x * 2 + 1) * 2 + 1).collect();
+            assert_eq!(words(&b), twice, "{name}: one heap, the same bytes");
+
+            // Apart in one heap: still one resource.
+            assert_eq!(
+                barriers([&a, &apart]),
+                heap_source,
+                "{name}: one heap, apart"
+            );
+            // One buffer of a heap twice: the dependency on its write.
+            assert_eq!(
+                barriers([&a, &a]),
+                (2, only(0, 1)),
+                "{name}: one heap's buffer"
+            );
+            // Two heaps of one block: two resources.
+            assert_eq!(barriers([&apart, &other]), (1, [0; 9]), "{name}: two heaps");
+
+            match device.new_heap_buffer(heap(0, 1024), 1000, 256) {
+                Err(Error::Refused(refusal)) => assert_eq!(
+                    refusal,
+                    Refusal::HeapBufferPlace {
+                        offset: 1000,
+                        length: 256,
+                        heap_len: 1024
+                    },
+                    "{name}: a buffer past its heap's end"
+                ),
+                other => panic!("{name}: a buffer past its heap's end: {:?}", other.err()),
+            }
+
+            // Heaps that come and go: the map drops the gone ones.
+            for at in 0..200 {
+                drop(placed(heap(at * 32, 32 + WORDS as u64 * 4), 0));
+            }
+            let entries = device.core().heap_ids.entries();
+            assert!(
+                entries <= 64 + 4,
+                "{name}: {entries} heaps mapped after 200 came and went"
+            );
+        });
+    }
+
+    /// Each of the dispatches' barriers counts in one source, the sources summing to
+    /// `Metrics::dispatch_hazard_barriers`: a write of a buffer the dispatch before only read; an
+    /// encoder's end before a dispatch of another buffer, and before one of the buffer the
+    /// encoder before wrote, which counts as that dependency; a render pass's end that moved
+    /// nothing home; an indirect dispatch after a write of another buffer; a read outside every
+    /// resource after a write; and a memory barrier in a concurrent encoder before a dispatch of
+    /// another buffer. A barrier with several causes counts once.
+    #[test]
+    fn every_device_counts_each_dispatch_barrier_in_one_source() {
+        each_device("compute_barrier_sources", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (add, step) = (add(&device), step(&device));
+            let fields = vec![region(), address(0, Place::Push(32))];
+            let mut wild = interface(vec![(0, Access::ReadWrite)], fields, 40);
+            wild.reads_unbound = true;
+            let wild = (ComputePipelineState::for_test(&device, &kernels::STEP, wild))
+                .expect("the step kernel, reading outside its resources");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let counters = device.counters();
+            // The sources the commands `record` encodes into one command buffer add, and every
+            // barrier they and the segment's end add.
+            let grown = |record: &dyn Fn(&CommandBuffer)| -> ([u64; 9], u64) {
+                let before = counters.metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                record(&command_buffer);
+                run(name, &command_buffer);
+                let after = counters.metrics();
+                (sources(&after, &before), after.barriers - before.barriers)
+            };
+            let serial = |command_buffer: &CommandBuffer| {
+                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder")
+            };
+            let [a, b, c, d, o, x, y, args] = std::array::from_fn(|_| arena.buffer());
+            for buffer in [&a, &b, &c, &d, &o, &x, &y] {
+                write_words(buffer, |index| index);
+            }
+            write_words(&args, |index| u32::from(index < 3));
+
+            // A write of a buffer the dispatch before only read, and the segment's end.
+            let split = grown(&|command_buffer| {
+                let mut encoder = serial(command_buffer);
+                dispatch(&mut encoder, &add, &[&a, &b, &o]);
+                dispatch(&mut encoder, &add, &[&c, &d, &a]);
+                encoder.end_encoding();
+            });
+            assert_eq!(split, (only(1, 1), 2), "{name}: a write after a read");
+
+            // Three encoders that write: the second's dispatch pays the first's end, the third's
+            // the second's and reads the second's write.
+            let split = grown(&|command_buffer| {
+                for buffer in [&x, &y, &y] {
+                    let mut encoder = serial(command_buffer);
+                    dispatch(&mut encoder, &step, &[buffer]);
+                    encoder.end_encoding();
+                }
+            });
+            let mut ends = only(2, 1);
+            ends[0] = 1;
+            assert_eq!(split, (ends, 3), "{name}: encoders' ends");
+
+            // A render pass whose attachment renders at home owes its barrier to the dispatch
+            // after it: its start's barrier, the dispatch's and the segment's end.
+            let mut described =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 4, 4);
+            described.usage = TextureUsage::RENDER_TARGET;
+            let target = device.new_texture_for_views(&described).expect("a texture");
+            let mut pass = RenderPassDescriptor::default();
+            let color = &mut pass.color_attachments[0];
+            color.texture = Some(target.clone());
+            color.load_action = LoadAction::Clear;
+            color.store_action = StoreAction::Store;
+            let homes = counters.metrics().pass_home_barriers;
+            let split = grown(&|command_buffer| {
+                (command_buffer.render_command_encoder(&pass))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+                    .end_encoding();
+                let mut encoder = serial(command_buffer);
+                dispatch(&mut encoder, &step, &[&y]);
+                encoder.end_encoding();
+            });
+            let moved = counters.metrics().pass_home_barriers - homes;
+            assert_eq!(moved, 0, "{name}: the pass moves nothing home");
+            assert_eq!(split.0, only(3, 1), "{name}: a render pass's end");
+
+            // An indirect dispatch over another buffer after a write.
+            let split = grown(&|command_buffer| {
+                let mut encoder = serial(command_buffer);
+                dispatch(&mut encoder, &step, &[&x]);
+                encoder.set_buffer(Some(&y), 0, 0).expect("a buffer");
+                (encoder.dispatch_threadgroups_with_indirect_buffer(&args, 0, [16, 1, 1]))
+                    .expect("an indirect dispatch");
+                encoder.end_encoding();
+            });
+            assert_eq!(split, (only(4, 1), 2), "{name}: an indirect dispatch");
+
+            // A read outside every resource after a write of another buffer.
+            let split = grown(&|command_buffer| {
+                let mut encoder = serial(command_buffer);
+                dispatch(&mut encoder, &step, &[&x]);
+                dispatch(&mut encoder, &wild, &[&y]);
+                encoder.end_encoding();
+            });
+            assert_eq!(
+                split,
+                (only(5, 1), 2),
+                "{name}: a read outside every resource"
+            );
+
+            // A memory barrier in a concurrent encoder, before a dispatch of another buffer.
+            let split = grown(&|command_buffer| {
+                let mut encoder = (command_buffer
+                    .compute_command_encoder(DispatchType::Concurrent))
+                .expect("an encoder");
+                dispatch(&mut encoder, &step, &[&x]);
+                encoder.memory_barrier();
+                dispatch(&mut encoder, &step, &[&y]);
+                encoder.end_encoding();
+            });
+            assert_eq!(split, (only(8, 1), 2), "{name}: a memory barrier");
+            drop((target, add, step, wild));
+        });
+    }
+
+    /// A dispatch that writes through an address outside its resources owes a barrier to the
+    /// dispatch after it in a serial encoder, recorded between the two: here the next dispatch
+    /// reads and writes the buffer the first wrote, so that barrier counts as its dependency on
+    /// the write (`Metrics::dispatch_after_write_barriers`), the segment's end the only other.
+    /// Recorded before the writing dispatch instead, it would count among the unbound ones and
+    /// leave the second dispatch after the write with no barrier. Lavapipe runs dispatches one
+    /// after another, so the values cannot show the order; the count by source does.
+    #[test]
+    fn every_device_records_an_unbound_write_s_barrier_after_it() {
+        each_device("compute_unbound_write", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let step = step(&device);
+            let fields = vec![region(), address(0, Place::Push(32))];
+            let mut wild = interface(vec![(0, Access::ReadWrite)], fields, 40);
+            wild.writes_unbound = true;
+            let wild = (ComputePipelineState::for_test(&device, &kernels::STEP, wild))
+                .expect("the step kernel, writing outside its resources");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let x = arena.buffer();
+            write_words(&x, |index| index);
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            dispatch(&mut encoder, &wild, &[&x]);
+            dispatch(&mut encoder, &step, &[&x]);
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = device.counters().metrics();
+            let split = sources(&after, &before);
+            assert_eq!(
+                split,
+                only(0, 1),
+                "{name}: the barrier between the unbound write and the dispatch after it"
+            );
+            let barriers = after.barriers - before.barriers;
+            assert_eq!(barriers, 2, "{name}: that barrier and the segment's end");
+            let twice: Vec<u32> = (0..WORDS as u32).map(|x| (x * 2 + 1) * 2 + 1).collect();
+            assert_eq!(words(&x), twice, "{name}: both steps");
+        });
+    }
+
+    /// A dispatch that writes a resource after a dispatch that read through an address outside
+    /// its resources takes a barrier in a serial encoder: the read may have been of the resource
+    /// the write reaches, and Metal runs a serial encoder's dispatches in their order, so the read
+    /// sees the bytes from before the write. Here the second dispatch writes a buffer the first
+    /// did not bind, so that barrier counts among the unbound ones, the segment's end the only
+    /// other. Lavapipe runs dispatches one after another, so the values cannot show the order;
+    /// the count by source does.
+    #[test]
+    fn every_device_orders_a_write_after_an_unbound_read() {
+        each_device("compute_unbound_read", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let step = step(&device);
+            let fields = vec![region(), address(0, Place::Push(32))];
+            let mut wild = interface(vec![(0, Access::ReadWrite)], fields, 40);
+            wild.reads_unbound = true;
+            let wild = (ComputePipelineState::for_test(&device, &kernels::STEP, wild))
+                .expect("the step kernel, reading outside its resources");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let [x, y] = std::array::from_fn(|_| arena.buffer());
+            for buffer in [&x, &y] {
+                write_words(buffer, |index| index);
+            }
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            dispatch(&mut encoder, &wild, &[&y]);
+            dispatch(&mut encoder, &step, &[&x]);
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = device.counters().metrics();
+            let split = sources(&after, &before);
+            assert_eq!(
+                split,
+                only(5, 1),
+                "{name}: the barrier between the unbound read and the write after it"
+            );
+            let barriers = after.barriers - before.barriers;
+            assert_eq!(barriers, 2, "{name}: that barrier and the segment's end");
+            let once: Vec<u32> = (0..WORDS as u32).map(|x| x * 2 + 1).collect();
+            assert_eq!(words(&x), once, "{name}: the step of x");
+            assert_eq!(words(&y), once, "{name}: the step of y");
+        });
+    }
+
+    /// A dispatch that writes no resource after a dispatch that read through an address outside
+    /// its resources takes no barrier in a serial encoder: the read cannot have been of anything
+    /// it writes. Its interface reads its one buffer (the step kernel's words stand in, as for the
+    /// unbound reader: the interface alone decides the barrier), so only the segment's end is a
+    /// barrier, and no dispatch barrier counts in any source.
+    #[test]
+    fn every_device_takes_no_barrier_for_a_read_only_dispatch_after_an_unbound_read() {
+        each_device("compute_unbound_read_then_read", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let fields = || vec![region(), address(0, Place::Push(32))];
+            let mut wild = interface(vec![(0, Access::ReadWrite)], fields(), 40);
+            wild.reads_unbound = true;
+            let wild = (ComputePipelineState::for_test(&device, &kernels::STEP, wild))
+                .expect("the step kernel, reading outside its resources");
+            let reader = interface(vec![(0, Access::Read)], fields(), 40);
+            let reader = (ComputePipelineState::for_test(&device, &kernels::STEP, reader))
+                .expect("the step kernel, reading its buffer");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let [x, y] = std::array::from_fn(|_| arena.buffer());
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            dispatch(&mut encoder, &wild, &[&y]);
+            dispatch(&mut encoder, &reader, &[&x]);
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = device.counters().metrics();
+            assert_eq!(
+                sources(&after, &before),
+                [0; 9],
+                "{name}: the dispatch barriers between the unbound read and the read after it"
+            );
+            let barriers = after.barriers - before.barriers;
+            assert_eq!(barriers, 1, "{name}: the segment's end alone");
+        });
+    }
+
+    /// What an encoder's commands count reaches the device's counters once, at the encoder's
+    /// end: 2,000 dispatches that each read the one before's writes move none of them while the
+    /// encoder is open, and its end adds the pass, the 1,999 barriers between them, the push and
+    /// the 1,999 pushes held.
+    #[test]
+    fn every_device_counts_an_encoders_dispatches_at_its_end() {
+        each_device("compute_counts", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let state = step(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let count = 2_000;
+            let x = arena.buffer();
+            write_words(&x, |index| index);
+            let counters = device.counters();
+            let counted =
+                |m: &crate::Metrics| (m.passes, m.barriers, m.pushes, m.pushes_held, m.ring_writes);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            encoder.set_buffer(Some(&x), 0, 0).expect("a buffer");
+            for _ in 0..count {
+                encoder
+                    .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                    .expect("a dispatch");
+            }
+            let open = counters.metrics();
+            assert_eq!(
+                counted(&open),
+                counted(&before),
+                "{name}: passes, barriers, pushes, pushes held and ring writes while it is open"
+            );
+            encoder.end_encoding();
+            let ended = counters.metrics();
+            assert_eq!(
+                (
+                    ended.passes - before.passes,
+                    ended.barriers - before.barriers,
+                    ended.pushes - before.pushes,
+                    ended.pushes_held - before.pushes_held,
+                ),
+                (1, count - 1, 1, count - 1),
+                "{name}: passes, barriers, pushes and pushes held at its end"
+            );
+            run(name, &command_buffer);
+            let chained = |start: u32| (0..count).fold(start, |x, _| x.wrapping_mul(2) + 1);
+            let expected: Vec<u32> = (0..WORDS as u32).map(chained).collect();
+            assert_eq!(words(&x), expected, "{name}");
+            println!("{name}: 2,000 dispatches counted once, at the encoder's end");
+        });
+    }
+
+    /// The lock budget of dispatches (`crate::tests::locks`): a recording of 4,000 dispatches,
+    /// each reading the one before's writes, executes no more locked instructions than one of
+    /// 2,000.
+    #[test]
+    #[cfg(m2v_gpu)]
+    fn every_gpu_adds_no_locked_instruction_per_dispatch() {
+        use crate::tests::locks::Locks;
+        let Some(locks) = Locks::open("compute_locks", "dispatch") else {
+            return;
+        };
+        locks.each_device("compute_locks", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let state = step(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let x = arena.buffer();
+            locks.per_added(name, ("dispatch", "dispatch"), 2_000, |count| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Serial)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                encoder.set_buffer(Some(&x), 0, 0).expect("a buffer");
+                for _ in 0..count {
+                    encoder
+                        .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                        .expect("a dispatch");
+                }
+                encoder.end_encoding();
+                run(name, &command_buffer);
+            });
+        });
+    }
+
+    /// Eleven buffer addresses fill the push window after the region and the block's address;
+    /// five more go in a block in the parameter ring.
+    #[test]
+    fn every_device_reads_parameters_past_the_push_window_from_the_ring() {
+        each_device("compute_ring", |name, _, device| {
+            let mut fields = vec![region()];
+            for slot in 0..11 {
+                fields.push(address(slot, Place::Push(40 + 8 * slot)));
+            }
+            for slot in 11..16 {
+                fields.push(address(slot, Place::Block(8 * (slot - 11))));
+            }
+            let mut buffers: Vec<(u32, Access)> =
+                (0..15).map(|slot| (slot, Access::Read)).collect();
+            buffers.push((15, Access::Write));
+            let mut wide = interface(buffers, fields, 128);
+            wide.block_len = 48;
+            wide.block_address = 32;
+            let state = ComputePipelineState::for_test(&device, &kernels::WIDE, wide)
+                .expect("the wide kernel");
+            let mut arena = Arena::new(&device);
+            let inputs: Vec<Buffer> = (0..15).map(|_| arena.buffer()).collect();
+            for (k, buffer) in inputs.iter().enumerate() {
+                write_words(buffer, |index| index * (k as u32 + 1));
+            }
+            let out = arena.buffer();
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            for (slot, buffer) in inputs.iter().chain([&out]).enumerate() {
+                encoder
+                    .set_buffer(Some(buffer), 0, slot as u32)
+                    .expect("a buffer");
+            }
+            encoder
+                .dispatch_threads([WORDS as u32, 1, 1], [32, 1, 1])
+                .expect("a dispatch");
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            // The sum of index * k for k in 1..=15.
+            let expected: Vec<u32> = (0..WORDS as u32).map(|index| index * 120).collect();
+            assert_eq!(words(&out), expected, "{name}");
+        });
+    }
+
+    /// A segment's end barrier reaches the host only where the segment wrote Shared memory or
+    /// signals an event, and the host reads the bytes once the command buffer completes or it sees
+    /// the event. A segment that wrote only Private memory leaves the host out, and a later command
+    /// buffer still reads its writes.
+    #[test]
+    fn every_device_reaches_the_host_only_after_shared_writes_and_signals() {
+        each_device("compute_host_reach", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let counters = device.counters();
+            let (add, step) = (add(&device), step(&device));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let block = device
+                .take_block(MemoryClass::Private, 1)
+                .expect("a Private block");
+            let private = device
+                .new_buffer(block.id, 0, 256, Some(0))
+                .expect("a Private buffer");
+            let bytes: Vec<u8> = (0..WORDS as u32)
+                .flat_map(|index| (100 + index).to_le_bytes())
+                .collect();
+            let encode_step = |command_buffer: &CommandBuffer, buffer: &Buffer| {
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Serial)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&step).expect("a state");
+                encoder.set_buffer(Some(buffer), 0, 0).expect("a buffer");
+                encoder
+                    .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                    .expect("a dispatch");
+                encoder.end_encoding();
+            };
+            // `o = private + 100 + index`, into Shared memory.
+            let encode_add = |command_buffer: &CommandBuffer, o: &Buffer| {
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Serial)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&add).expect("a state");
+                encoder.set_buffer(Some(&private), 0, 0).expect("a buffer");
+                encoder.set_bytes(&bytes, 1).expect("bytes");
+                encoder.set_buffer(Some(o), 0, 2).expect("a buffer");
+                encoder
+                    .dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1])
+                    .expect("a dispatch");
+                encoder.end_encoding();
+            };
+
+            // Private only: the end barrier leaves the host out.
+            let before = counters.host_reaches();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            encode_step(&command_buffer, &private);
+            run(name, &command_buffer);
+            assert_eq!(counters.host_reaches(), before, "{name}: Private only");
+
+            // A later command buffer adds the Private words into Shared memory: the host reads
+            // them once it completes.
+            let o = arena.buffer();
+            let before = counters.host_reaches();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            encode_add(&command_buffer, &o);
+            run(name, &command_buffer);
+            assert_eq!(counters.host_reaches(), before + 1, "{name}: Shared write");
+            let expected: Vec<u32> = (0..WORDS as u32).map(|index| 101 + index).collect();
+            assert_eq!(words(&o), expected, "{name}: after Private only");
+
+            // A Private write before a signal reaches the host; the add after it reads 3.
+            let signaled = shared_event(&device);
+            let o = arena.buffer();
+            let before = counters.host_reaches();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            encode_step(&command_buffer, &private);
+            command_buffer
+                .encode_signal_event(signaled.as_event(), 1)
+                .expect("a signal");
+            encode_add(&command_buffer, &o);
+            run(name, &command_buffer);
+            assert!(
+                signaled
+                    .wait_until_signaled_value(1, PATIENCE)
+                    .expect("a wait outside a scheduled handler"),
+                "{name}"
+            );
+            assert_eq!(counters.host_reaches(), before + 2, "{name}: signal");
+            let expected: Vec<u32> = (0..WORDS as u32).map(|index| 103 + index).collect();
+            assert_eq!(words(&o), expected, "{name}: after a signal");
+
+            // A Shared write before a signal: the host reads it once it sees the event, while the
+            // command buffer waits on the host behind it.
+            let x = arena.buffer();
+            write_words(&x, |index| index);
+            let (signaled, release) = (shared_event(&device), shared_event(&device));
+            let before = counters.host_reaches();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            encode_step(&command_buffer, &x);
+            command_buffer
+                .encode_signal_event(signaled.as_event(), 1)
+                .expect("a signal");
+            command_buffer
+                .encode_wait_for_event(release.as_event(), 1)
+                .expect("a wait");
+            command_buffer.commit().expect("a commit");
+            assert!(
+                signaled
+                    .wait_until_signaled_value(1, PATIENCE)
+                    .expect("a wait outside a scheduled handler"),
+                "{name}"
+            );
+            let expected: Vec<u32> = (0..WORDS as u32).map(|index| 2 * index + 1).collect();
+            assert_eq!(words(&x), expected, "{name}: at the signal");
+            release.set_signaled_value(1);
+            finished(name, &command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+            assert_eq!(
+                counters.host_reaches(),
+                before + 1,
+                "{name}: Shared write and signal"
+            );
+        });
+    }
+
+    /// An indirect dispatch reads its threadgroup counts from a buffer, and its kernel takes the
+    /// grid from them.
+    #[test]
+    fn every_device_dispatches_indirectly() {
+        each_device("compute_indirect", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (a, b, o, arguments) = (
+                arena.buffer(),
+                arena.buffer(),
+                arena.buffer(),
+                arena.buffer(),
+            );
+            write_words(&a, |index| index);
+            write_words(&b, |index| 1000 * index);
+            write_words(&arguments, |index| match index {
+                4 => 4,
+                5 | 6 => 1,
+                _ => 0,
+            });
+            let state = add(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            for (slot, buffer) in [&a, &b, &o].into_iter().enumerate() {
+                encoder
+                    .set_buffer(Some(buffer), 0, slot as u32)
+                    .expect("a buffer");
+            }
+            encoder
+                .dispatch_threadgroups_with_indirect_buffer(&arguments, 16, [16, 1, 1])
+                .expect("an indirect dispatch");
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let expected: Vec<u32> = (0..WORDS as u32).map(|index| 1001 * index).collect();
+            assert_eq!(words(&o), expected, "{name}");
+        });
+    }
+
+    /// Vulkan reads indirect arguments only at a multiple of 4 of the `VkBuffer`, which spans
+    /// the block's allocation: in a buffer the consumer placed 2 bytes into its block, arguments
+    /// at offsets Metal takes are refused (`Refusal::ArgumentPlace`, at their byte of the
+    /// allocation), and arguments in a buffer placed at byte 4100, a multiple of 4 no Metal buffer
+    /// starts at, are read where they lie.
+    #[test]
+    fn every_device_reads_indirect_arguments_only_at_a_multiple_of_4_of_their_block() {
+        each_device("compute_indirect_place", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (a, b, o) = (arena.buffer(), arena.buffer(), arena.buffer());
+            write_words(&a, |index| index);
+            write_words(&b, |index| 1000 * index);
+            let block = (device.take_block(MemoryClass::Shared, 8192)).expect("a Shared block");
+            let placed = |at| (device.new_buffer(block.id, at, 256, Some(0))).expect("a buffer");
+            let (off, on) = (placed(2), placed(4100));
+            write_words(&on, |index| match index {
+                4 => 4,
+                5 | 6 => 1,
+                _ => 0,
+            });
+            let state = add(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            for (slot, buffer) in [&a, &b, &o].into_iter().enumerate() {
+                encoder
+                    .set_buffer(Some(buffer), 0, slot as u32)
+                    .expect("a buffer");
+            }
+            for offset in [0, 16] {
+                match encoder.dispatch_threadgroups_with_indirect_buffer(&off, offset, [16, 1, 1]) {
+                    Err(Error::Refused(Refusal::ArgumentPlace { place, alignment })) => {
+                        assert_eq!(
+                            (place, alignment),
+                            (block.offset + 2 + offset, 4),
+                            "{name}: at {offset}"
+                        );
+                    }
+                    other => panic!("{name}: arguments at {offset}: {other:?}"),
+                }
+            }
+            encoder
+                .dispatch_threadgroups_with_indirect_buffer(&on, 16, [16, 1, 1])
+                .expect("an indirect dispatch");
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let expected: Vec<u32> = (0..WORDS as u32).map(|index| 1001 * index).collect();
+            assert_eq!(words(&o), expected, "{name}");
+        });
+    }
+
+    /// An indirect dispatch's offset that is not a multiple of 4 is Metal's documented refusal,
+    /// `Refusal::IndirectOffset`, which is checked first: at 2, and at 246, whose 12 bytes would
+    /// also run past the 256-byte buffer's end. Arguments at a multiple of 4 that run past the end
+    /// are the runtime's own refusal, `Refusal::IndirectArgumentsPastEnd`: at 248, and at an
+    /// offset whose end overflows. The arguments in the buffer's last 12 bytes, at 244, dispatch.
+    #[test]
+    fn every_device_refuses_an_indirect_dispatch_off_4_or_past_the_buffer_s_end() {
+        each_device("compute_indirect_offset", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (a, b, o, arguments) = (
+                arena.buffer(),
+                arena.buffer(),
+                arena.buffer(),
+                arena.buffer(),
+            );
+            write_words(&a, |index| index);
+            write_words(&b, |index| 1000 * index);
+            write_words(&arguments, |index| match index {
+                61 => 4,
+                62 | 63 => 1,
+                _ => 0,
+            });
+            let state = add(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            for (slot, buffer) in [&a, &b, &o].into_iter().enumerate() {
+                encoder
+                    .set_buffer(Some(buffer), 0, slot as u32)
+                    .expect("a buffer");
+            }
+            let mut refused = |offset: u64| {
+                let result = encoder.dispatch_threadgroups_with_indirect_buffer(
+                    &arguments,
+                    offset,
+                    [16, 1, 1],
+                );
+                match result {
+                    Err(Error::Refused(refusal)) => (refusal, refusal.basis()),
+                    other => panic!("{name}: arguments at {offset}: {other:?}"),
+                }
+            };
+            let length = 256;
+            for offset in [2, 246] {
+                let off_4 = Refusal::IndirectOffset { offset, length };
+                let want = (off_4, RefusalBasis::MetalDocumented);
+                assert_eq!(refused(offset), want, "{name}: at {offset}");
+            }
+            for offset in [248, u64::MAX - 3] {
+                let needed = 12;
+                let past = Refusal::IndirectArgumentsPastEnd {
+                    offset,
+                    length,
+                    needed,
+                };
+                assert_eq!(
+                    refused(offset),
+                    (past, RefusalBasis::Ours),
+                    "{name}: at {offset}"
+                );
+            }
+            encoder
+                .dispatch_threadgroups_with_indirect_buffer(&arguments, 244, [16, 1, 1])
+                .expect("an indirect dispatch of the buffer's last 12 bytes");
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let expected: Vec<u32> = (0..WORDS as u32).map(|index| 1001 * index).collect();
+            assert_eq!(words(&o), expected, "{name}");
+            println!(
+                "{name}: indirect dispatches off 4 and past the end refused; the last 12 bytes ran"
+            );
+        });
+    }
+
+    /// A dispatch of a kernel that writes no memory (`Interface::has_effects` false, from the
+    /// translator's `PipelineInterface::writes_memory`) records nothing: given the step kernel's
+    /// words under such an interface, a direct and an indirect dispatch leave its buffer as it was,
+    /// a third with no buffer bound owes no bind, and each is counted.
+    #[test]
+    fn every_device_records_nothing_for_a_dispatch_of_a_kernel_without_effects() {
+        each_device("compute_without_effects", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (x, arguments) = (arena.buffer(), arena.buffer());
+            write_words(&x, |index| index);
+            write_words(&arguments, |index| match index {
+                0..=2 => 1,
+                _ => 0,
+            });
+            let state = quiet_step(&device);
+            let before = device.counters().metrics().dispatches_without_effects;
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            encoder
+                .dispatch_threadgroups([1, 1, 1], [16, 1, 1])
+                .expect("an unbound dispatch");
+            encoder.set_buffer(Some(&x), 0, 0).expect("a buffer");
+            encoder
+                .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                .expect("a dispatch");
+            encoder
+                .dispatch_threadgroups_with_indirect_buffer(&arguments, 0, [16, 1, 1])
+                .expect("an indirect dispatch");
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let expected: Vec<u32> = (0..WORDS as u32).collect();
+            assert_eq!(words(&x), expected, "{name}: the words");
+            assert_eq!(
+                device.counters().metrics().dispatches_without_effects - before,
+                3,
+                "{name}: the dispatches counted"
+            );
+        });
+    }
+
+    /// An indirect dispatch after a write that no barrier since has ordered before indirect
+    /// argument reads gets a barrier that does: a dispatch writes the arguments, a direct
+    /// dispatch that reads them follows (its barrier reaches shader accesses alone), and the
+    /// indirect dispatch, which conflicts with neither, reads them.
+    #[test]
+    fn every_device_orders_an_indirect_dispatch_after_the_write_of_its_arguments() {
+        each_device("compute_indirect_after_write", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (a, b, arguments, c, o) = (
+                arena.buffer(),
+                arena.buffer(),
+                arena.buffer(),
+                arena.buffer(),
+                arena.buffer(),
+            );
+            write_words(&a, |index| if index == 4 { 3 } else { index * 10 });
+            write_words(&b, |index| match index {
+                4..=6 => 1,
+                _ => 0,
+            });
+            for buffer in [&arguments, &c, &o] {
+                write_words(buffer, |_| 0);
+            }
+            let state = add(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            let bind = |encoder: &mut ComputeCommandEncoder, buffers: [&Buffer; 3]| {
+                for (slot, buffer) in buffers.into_iter().enumerate() {
+                    encoder
+                        .set_buffer(Some(buffer), 0, slot as u32)
+                        .expect("a buffer");
+                }
+            };
+            // The arguments, a + b: (4, 1, 1) threadgroups at words 4 to 6.
+            bind(&mut encoder, [&a, &b, &arguments]);
+            encoder
+                .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                .expect("a dispatch");
+            // A direct dispatch that reads them, after a barrier for shader accesses alone.
+            bind(&mut encoder, [&arguments, &b, &c]);
+            encoder
+                .dispatch_threadgroups([4, 1, 1], [16, 1, 1])
+                .expect("a dispatch");
+            // The indirect dispatch: a barrier that reaches its argument read.
+            bind(&mut encoder, [&a, &b, &o]);
+            encoder
+                .dispatch_threadgroups_with_indirect_buffer(&arguments, 16, [16, 1, 1])
+                .expect("an indirect dispatch");
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = device.counters().metrics();
+            // The direct dispatch's, the indirect dispatch's, and the segment's end.
+            assert_eq!(after.barriers - before.barriers, 3, "{name}");
+            let sum = |index: u32| {
+                if index == 4 {
+                    4
+                } else {
+                    index * 10 + u32::from((4..=6).contains(&index))
+                }
+            };
+            let expected: Vec<u32> = (0..WORDS as u32).map(sum).collect();
+            assert_eq!(words(&o), expected, "{name}");
+        });
+    }
+
+    /// What Metal refuses in an encoder, and the limits the device sets.
+    #[test]
+    fn every_device_refuses_what_metal_refuses_in_an_encoder() {
+        each_device("compute_refusals", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let buffer = arena.buffer();
+            let state = add(&device);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            let refused = |result: Result<(), Error>| match result {
+                Err(Error::Refused(refusal)) => refusal,
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(
+                refused(encoder.dispatch_threadgroups([1, 1, 1], [1, 1, 1])),
+                Refusal::NoPipeline
+            );
+            assert_eq!(
+                refused(encoder.set_buffer(Some(&buffer), 0, 31)),
+                Refusal::BufferIndex { index: 31 }
+            );
+            assert_eq!(
+                refused(encoder.set_buffer_offset(4, 3)),
+                Refusal::NoBufferAtIndex { index: 3 }
+            );
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            assert_eq!(
+                refused(encoder.dispatch_threadgroups([1, 1, 1], [0, 1, 1])),
+                Refusal::ThreadgroupSize {
+                    size: [0, 1, 1],
+                    max: 1024
+                }
+            );
+            assert_eq!(
+                refused(encoder.dispatch_threadgroups([1, 1, 1], [64, 32, 1])),
+                Refusal::ThreadgroupSize {
+                    size: [64, 32, 1],
+                    max: 1024
+                }
+            );
+            // Within Metal's limit for the kernel and past the state's on this device, the
+            // threadgroup is the device's limit, not Metal's refusal.
+            let capped = add_capped(&device, 256);
+            encoder
+                .set_compute_pipeline_state(&capped)
+                .expect("a capped state");
+            assert!(matches!(
+                encoder.dispatch_threadgroups([1, 1, 1], [32, 16, 1]),
+                Err(Error::Limit(Limit::ThreadgroupThreads {
+                    size: [32, 16, 1],
+                    max: 256
+                }))
+            ));
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            // A kernel without a partial-threadgroups variant runs no partial threadgroup.
+            assert!(matches!(
+                encoder.dispatch_threads([60, 1, 1], [16, 1, 1]),
+                Err(Error::Unsupported(Gap::PartialThreadgroups { .. }))
+            ));
+            // While the encoder is open, the command buffer takes no other call.
+            assert!(matches!(
+                command_buffer.compute_command_encoder(DispatchType::Serial),
+                Err(Error::Refused(Refusal::EncoderOpen))
+            ));
+            assert_eq!(refused(command_buffer.commit()), Refusal::EncoderOpen);
+            // A grid with no threadgroups records nothing.
+            encoder
+                .dispatch_threadgroups([0, 4, 1], [16, 1, 1])
+                .expect("an empty dispatch");
+            drop(encoder);
+            run(name, &command_buffer);
+        });
+    }
+}

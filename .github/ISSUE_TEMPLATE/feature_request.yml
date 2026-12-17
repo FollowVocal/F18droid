@@ -1,0 +1,40 @@
+name: Feature or compatibility request
+description: Suggest a source/build compatibility improvement (no APK distribution requests)
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is an early-alpha source repository. Requests for unsupported devices or features are not promises of support. Do not request or attach Apple firmware, APKs or private keys.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or limitation
+      description: What are you trying to do, and what blocks you?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: Components/files likely affected; note kernel/GPU/security/network boundary impacts.
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - Build/documentation/source packaging
+        - Compatibility feature (normal app/compat code)
+        - GPU stack experiment
+        - Other
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I understand unverified devices/features are not officially supported.
+          required: true
+        - label: I have not attached proprietary Apple files, APKs or secrets.
+          required: true

@@ -1,101 +1,69 @@
-# Contributing
+# Contributing to F18droid
 
-## Android settings and translations
+F18droid is an early alpha fork based on `tiann/iDroid`. Contributions are welcome, but
+please respect the license, upstream attribution and the security/privacy rules below.
 
-For a new setting, a change to user-facing text or a translation-only pull request,
-see [Settings and translations](docs/settings-and-translations.md). Run
-`python3 scripts/check-translations.py` from the repository root to check the resources.
-To see what's missing in a language, add e.g. `--missing values-es`.
+## Ground rules
 
-## License
+1. **License:** F18droid is GPL-3.0-or-later; `metal2vulkan` and `reims-vgpu` are
+   GPL-2.0-or-later OR LGPL-3.0-or-later at the recipient's choice. Keep upstream
+   copyright, license and attribution notices intact. Do not add restrictions that
+   conflict with GPL/LGPL rights.
+2. **No secrets:** never commit keystores, signing passwords, tokens, API keys, local
+   absolute paths, device serials, private logs, or Apple proprietary firmware/system
+   images. `app/standalone.properties` must keep placeholder values (`CHANGE_ME`).
+3. **No automatic upstream overwrite:** `origin` is the F18droid fork and `upstream` is
+   `tiann/iDroid`. Do not merge or force-push upstream over accepted F18droid changes.
+4. **No APK releases here:** this repository is source-only for the public alpha. Do not
+   add APK files, release workflows that publish APKs, or automatic deployment workflows.
+5. **Scope changes carefully:** GPU, kernel, swap synchronization, initialization and
+   authentication/security/network boundaries require explicit owner review. Do not
+   silently delete compatibility features or change signing/security behaviour in a
+   documentation or packaging pull request.
+6. **Respect trademarks:** do not present F18droid as official iDroid or use upstream
+   iDroid reserved pictures as F18droid branding. See `TRADEMARKS.md`.
 
-iDroid is under the GNU GPL, version 3 or later ([LICENSE](LICENSE)). What you contribute
-is under the license of the file it goes into, the GPL unless the file says otherwise:
-you keep your copyright, and the project and everyone else receive your work under that
-license. Each source file says its license on its first line (or the line after `#!`):
+## Branch policy
 
-```
-// SPDX-License-Identifier: GPL-3.0-or-later
-```
+- `main`: aligned with an owner-accepted stable source baseline (currently R114 / 378
+  public source import). No direct unreviewed force-pushes.
+- `dev` or feature branches (`feature/<short-name>`): normal development.
+- `experiment/<short-name>`: experimental patches, including GPU experiments that are not
+  part of the stable baseline.
+- Do not enable GitHub Actions that require private credentials or automatically publish
+  binaries/releases. Keep any future CI read-only and manually authorised.
 
-A new file carries that line. The exceptions are the files that are part of other
-projects' work, under those projects' licenses:
+## Development workflow
 
-| Path | License |
-| --- | --- |
-| `gpu/patches/`, `gpu/bundle/compat/` | changes to reims-vgpu and metal2vulkan, and what their build uses: `GPL-2.0-or-later OR LGPL-3.0-or-later`, as theirs |
-| `tools/fwprep/aea/` | MIT, its authors' ([its LICENSE](tools/fwprep/aea/LICENSE)) |
+1. Fork or branch from `dev` (or `main` for a small documentation fix).
+2. Keep changes focused; include a clear description, affected components and test
+   evidence (device, Android version, GPU/driver, steps, logs if safe to share).
+3. If you change GPU sources, update the corresponding patch series under `gpu/patches/`
+   and keep `third_party/` snapshots and `SOURCE-MAPPING.md` consistent.
+4. If you change dependency versions, update the lockfiles and license inventories
+   (`licenses/RUST-CRATES.md`, `licenses/GO-NOTICES.txt`) as appropriate.
+5. Run host tests or static checks relevant to your change; report what could not be run.
+6. Sign off that you have the right to contribute the change under the project licenses
+   and that no confidential material is included.
 
-## Sign-off (Developer Certificate of Origin)
+## Reporting bugs
 
-Every commit carries a `Signed-off-by:` line with a name and an address you can be reached
-at. The name may be your real name or a pseudonym you use consistently, such as your
-GitHub username; the address may be your GitHub noreply address
-(`<id>+<username>@users.noreply.github.com`, shown under Settings → Emails). No anonymous
-sign-offs. The line says that you certify the Developer Certificate of Origin below for
-that commit: that you may contribute it under the project's license. `git commit -s`
-adds the line:
+Use the GitHub issue templates under `.github/ISSUE_TEMPLATE/`. Include:
 
-```
-Signed-off-by: Your Name <you@example.com>
-```
+- F18droid version / baseline (for this source, `v0.1.0-alpha.1`, R114/378);
+- device model, SoC/GPU, Android version and Vulkan driver version if known;
+- exact reproduction steps and observed/expected behaviour;
+- whether GPU rendering was enabled or CPU fallback occurred;
+- redacted logs only — remove personal paths, serial numbers, account identifiers and
+  private data before posting.
 
-A pull request whose commits are not all signed off cannot be merged. To sign off the
-commits of a branch afterwards: `git rebase --signoff main`.
+Security-sensitive issues should be reported privately through GitHub's repository
+security advisory feature where available; do not attach signing keys or personal data.
 
-```
-Developer Certificate of Origin
-Version 1.1
+## Upstream
 
-Copyright (C) 2004, 2006 The Linux Foundation and its contributors.
-
-Everyone is permitted to copy and distribute verbatim copies of this
-license document, but changing it is not allowed.
-
-
-Developer's Certificate of Origin 1.1
-
-By making a contribution to this project, I certify that:
-
-(a) The contribution was created in whole or in part by me and I
-    have the right to submit it under the open source license
-    indicated in the file; or
-
-(b) The contribution is based upon previous work that, to the best
-    of my knowledge, is covered under an appropriate open source
-    license and I have the right under that license to submit that
-    work with modifications, whether created in whole or in part
-    by me, under the same open source license (unless I am
-    permitted to submit under a different license), as indicated
-    in the file; or
-
-(c) The contribution was provided directly to me by some other
-    person who certified (a), (b) or (c) and I have not modified
-    it.
-
-(d) I understand and agree that this project and the contribution
-    are public and that a record of the contribution (including all
-    personal information I submit with it, including my sign-off) is
-    maintained indefinitely and may be redistributed consistent with
-    this project or the open source license(s) involved.
-```
-
-## Nothing of Apple's
-
-iDroid contains no Apple software, and it stays that way. Do not commit:
-
-- any part of a firmware: binaries, libraries, the shared cache, frameworks' resources,
-  plists, images, the device tree, or anything extracted, decrypted or disassembled from
-  them, whole or in part;
-- code copied from Apple's open sources (XNU, dyld, libdispatch, CF, …). They are under
-  the APSL, which does not mix with the GPL. Read them to learn how the system behaves,
-  then write the behaviour in your own code. Names, numbers and record layouts that a
-  program needs to speak to the system (system call numbers, MIG routine numbers, a
-  structure's fields) are interfaces, not code; `kernel/gen/` holds such tables, made by
-  `tools/gen_*_names.py`, and a file that declares such things says where they come from;
-- Apple's or anyone's keys, certificates, or anything that gets around a protection
-  (an App Store app's encryption, activation);
-- code under a license the GPL, version 3, does not allow to be combined with it.
-
-Code from another project under a license that allows it (MIT, BSD, Apache-2.0, LGPL,
-GPL) keeps its copyright notice and license, and the commit says where it came from.
+F18droid development follows the upstream `tiann/iDroid` architecture and retains its
+license and notices. Upstream documentation copies under `docs/upstream/` are kept for
+attribution and historical reference; if they conflict with this file or
+`docs/THIRD-PARTY-RIGHTS.md`, the F18droid public-release rules and the applicable
+licenses prevail.

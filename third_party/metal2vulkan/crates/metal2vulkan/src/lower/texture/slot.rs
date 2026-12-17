@@ -1,0 +1,1369 @@
+//! Texture slots: the one image declaration of each slot, its storage format, and the profile
+//! checks of the slot and its uses.
+
+use crate::air::abi::Access as AbiAccess;
+use crate::air::intrinsics::{ImageDim, ImageShape};
+use crate::device::requirements::{FormatUsage, VkFeature};
+use crate::error::{Capability, Error, Feature, IdentityCause, LowerFamily, Unsupported};
+use crate::lower::select::SelectCx;
+use crate::memory::contain;
+use crate::metal::TextureType;
+use crate::pipeline::artifact::PrecisionNote;
+use crate::pipeline::facts::RuntimeFact;
+use crate::pipeline::interface::{TextureAccess, TextureSlot};
+use crate::pipeline::lower_inputs::StorageImageClass;
+use crate::pipeline::sym::{
+    ImageAccess, ImageDim as SymDim, ImageHandleClass, PushField, SampledType, SlotRef, Stage,
+    StorageFormatClass,
+};
+use crate::spirv::builder::ModuleBuilder;
+use crate::spirv::error::BResult;
+use crate::spirv::ids::TypeId;
+use crate::spirv::ir::{Dim, ImageType, ImageUsage, Type as SType};
+use crate::vk;
+
+use super::refuse;
+
+/// The numeric class of a texture's texels (Metal's `T` in `texture2d<T>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TexelClass {
+    Float,
+    Sint,
+    Uint,
+    /// `ulong`: an `RG32Uint` texture, declared as an `RG32` unsigned image whose two words the
+    /// shader joins and splits.
+    Uint64,
+}
+
+impl TexelClass {
+    /// The interface's numeric type of a slot of this class.
+    pub fn sampled_type(self) -> SampledType {
+        match self {
+            TexelClass::Float => SampledType::Float,
+            TexelClass::Sint => SampledType::Sint,
+            TexelClass::Uint => SampledType::Uint,
+            TexelClass::Uint64 => SampledType::Uint64,
+        }
+    }
+}
+
+/// What the function does with a slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Uses {
+    pub read: bool,
+    pub write: bool,
+    pub query: bool,
+    /// Sampled, gathered, or LOD-queried through a combined image sampler.
+    pub sample: bool,
+    /// Sampled with depth comparison.
+    pub compare: bool,
+    /// Updated by a texture atomic: it reads and writes texels of an `R32` format.
+    pub atomic: bool,
+    /// Read, written, or size-queried at a level other than the constant 0: a storage slot is
+    /// declared as its level views.
+    pub level_views: bool,
+    /// One of those levels is not a constant: the views are indexed by a `NonUniform` value.
+    pub dynamic_level: bool,
+    /// The largest constant level among them (0 for none). A constant at or past the views'
+    /// count indexes them as a dynamic level does, clamped and `NonUniform`.
+    pub top_level: u64,
+    /// Its level count is queried (`get_num_mip_levels` of a storage texture).
+    pub levels: bool,
+    /// A cube's texels are fetched by face (an emulated linear cube sample): the slot is declared
+    /// as the binder's 2D-array view of its faces.
+    pub faces: bool,
+    /// An integer texel's write reads the widths of the bound texture's channels
+    /// (`IntRange::SlotWord`): the slot's storage choice declares no format.
+    pub int_channels: bool,
+}
+
+/// The `OpTypeImage` a slot is declared as, and the conversion a storage image's class needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageDecl {
+    pub dim: Dim,
+    pub arrayed: bool,
+    pub multisampled: bool,
+    pub depth: bool,
+    pub usage: ImageUsage,
+    pub format: crate::spv::ImageFormat,
+    pub texel: TexelClass,
+    /// A cube texture declared as the 2D array the binder views it as (layer = face + 6 · cube).
+    pub cube_as_array: bool,
+    /// The storage image's class; `Identity` for sampled images.
+    pub class: StorageImageClass,
+    /// A storage slot declared as an array of this many single-level views, element `i` the
+    /// bound texture's level `i`.
+    pub level_views: Option<u32>,
+    /// The slot's variant binds a texture of this extended-range format
+    /// (`LoweringInputs::extended_range`): the image is declared of the format's raw `uint`
+    /// texels (`texel` [`TexelClass::Uint`]), which its reads decode and its writes encode.
+    pub extended: Option<crate::metal::format::ExtendedRange>,
+    /// The slot's variant binds a texture of an RGBX format (`StorageImageChoice::x_channel`):
+    /// after the class's conversion, its reads take alpha 1 and its writes store green in the
+    /// fourth channel.
+    pub x_channel: bool,
+}
+
+impl ImageDecl {
+    /// The class of the texels the function holds: `float` for an extended-range slot, whose
+    /// image holds raw `uint` texels, else the image's own.
+    pub fn held_class(&self) -> TexelClass {
+        match self.extended {
+            Some(_) => TexelClass::Float,
+            None => self.texel,
+        }
+    }
+
+    /// Intern the image type.
+    pub fn declare(&self, mb: &mut ModuleBuilder) -> BResult<TypeId> {
+        let sampled_type = match self.texel {
+            TexelClass::Float => mb.ty(SType::Float { width: 32 })?,
+            TexelClass::Sint => mb.ty(SType::Int {
+                width: 32,
+                signed: true,
+            })?,
+            // A `ulong` slot is an `RG32` unsigned image.
+            TexelClass::Uint | TexelClass::Uint64 => mb.ty(SType::Int {
+                width: 32,
+                signed: false,
+            })?,
+        };
+        mb.ty(SType::Image(ImageType {
+            sampled_type,
+            dim: self.dim,
+            depth: self.depth,
+            arrayed: self.arrayed,
+            multisampled: self.multisampled,
+            usage: self.usage,
+            format: self.format,
+        }))
+    }
+}
+
+/// One texture slot of the function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotPlan {
+    pub slot: SlotRef,
+    /// The parameter's declared access.
+    pub access: AbiAccess,
+    /// The shape its operations spell (all agree).
+    pub shape: Option<ImageShape>,
+    /// The texel class its reads and writes spell; `None` when only queries use it.
+    pub texel: Option<TexelClass>,
+    pub uses: Uses,
+    /// A read whose out-of-bounds texel the shader selects observes its alpha, which the slot's
+    /// resource ID's word gives (`TextureWord::OUT_OF_BOUNDS_ALPHA_ONE`): a read the shader checks,
+    /// or a level-view read under any check, past the bound level count.
+    pub oob_alpha: bool,
+    /// The device is left both an out-of-bounds store and an out-of-bounds load of the slot, so
+    /// its variable is decorated `Volatile`; set by [`finish`].
+    pub volatile: bool,
+    /// An access of the slot places a texel offset by Metal's rule on an axis that may repeat or
+    /// mirror (`sampler::position::offset_dropped`), which reads a view's parent's base-level size:
+    /// state of the bound texture beyond its resource ID, which the identity domains refuse
+    /// ([`identity_lowered`](Self::identity_lowered)).
+    pub offset_base: bool,
+    /// The declaration, set by [`finish`] for a slot that is read, written, or queried, or
+    /// whose faces are fetched.
+    pub decl: Option<ImageDecl>,
+    /// The slot is bound to a 4:2:2 texture (`LoweringInputs::chroma_pairs`), whose `float` 2D
+    /// sampled reads, samples and gathers decode its bytes (`super::chroma`).
+    pub chroma: bool,
+    /// The slot is bound to a texture held in two planes (`LoweringInputs::two_plane_slots`): where
+    /// its word names a format held as its planes, its `float` 2D sampled reads and samples read
+    /// Metal's texels from both planes (`super::planes`).
+    pub two_plane: bool,
+}
+
+impl SlotPlan {
+    /// A slot the function has not used yet.
+    pub fn new(slot: SlotRef, access: AbiAccess) -> SlotPlan {
+        SlotPlan {
+            slot,
+            access,
+            shape: None,
+            texel: None,
+            uses: Uses::default(),
+            oob_alpha: false,
+            volatile: false,
+            offset_base: false,
+            decl: None,
+            chroma: false,
+            two_plane: false,
+        }
+    }
+
+    /// Whether the slot is a storage image or storage texel buffer.
+    pub fn storage(&self) -> bool {
+        matches!(self.access, AbiAccess::Write | AbiAccess::ReadWrite)
+    }
+
+    /// Record an operation of shape `shape` with texel class `texel`: every operation on a slot
+    /// must agree, since the slot has one declaration.
+    pub fn observe(&mut self, shape: ImageShape, texel: Option<TexelClass>) -> Result<(), Error> {
+        match self.shape {
+            Some(s) if s != shape => return Err(refuse()),
+            _ => self.shape = Some(shape),
+        }
+        match (self.texel, texel) {
+            (Some(a), Some(b)) if a != b => return Err(refuse()),
+            (None, Some(b)) => self.texel = Some(b),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The slot's interface entry, once an operation used it.
+    pub fn interface(&self) -> Option<TextureSlot> {
+        let shape = self.shape?;
+        let u = &self.uses;
+        if !(u.read || u.write || u.query || u.sample || u.atomic) {
+            return None;
+        }
+        let texture_type = match (shape.dim, shape.array, shape.ms) {
+            (ImageDim::D1, false, _) => TextureType::Type1D,
+            (ImageDim::D1, true, _) => TextureType::Type1DArray,
+            (ImageDim::D2, false, false) => TextureType::Type2D,
+            (ImageDim::D2, true, false) => TextureType::Type2DArray,
+            (ImageDim::D2, false, true) => TextureType::Type2DMultisample,
+            (ImageDim::D2, true, true) => TextureType::Type2DMultisampleArray,
+            (ImageDim::D3, _, _) => TextureType::Type3D,
+            (ImageDim::Cube, false, _) => TextureType::Cube,
+            (ImageDim::Cube, true, _) => TextureType::CubeArray,
+            (ImageDim::Buffer, _, _) => TextureType::TextureBuffer,
+        };
+        let sampled_type = self.texel.unwrap_or(TexelClass::Float).sampled_type();
+        Some(TextureSlot {
+            texture_type,
+            sampled_type,
+            depth_compare: self.uses.compare,
+            access: TextureAccess::new(u.sample, u.read || u.atomic, u.write || u.atomic),
+            storage: self.storage(),
+            declared_format: (self.decl.as_ref()).is_some_and(|d| {
+                d.usage == ImageUsage::Storage && d.format != crate::spv::ImageFormat::Unknown
+            }),
+        })
+    }
+}
+
+/// One heap group of the function: the handles loaded from argument-buffer members that merges
+/// join, declared as one runtime array of the set-1 heap, like a slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeapPlan {
+    /// The members' declared access: a sampled or a storage class.
+    pub access: ImageAccess,
+    /// The shape its operations spell (all agree).
+    pub shape: Option<ImageShape>,
+    /// The texel class its reads and writes spell; `None` when only queries use it (declared
+    /// `Float`).
+    pub texel: Option<TexelClass>,
+    pub uses: Uses,
+    /// The heap class and its declaration, set by [`finish`] for a group that is read, written,
+    /// queried, or sampled.
+    pub class: Option<ImageHandleClass>,
+    pub decl: Option<ImageDecl>,
+    /// Some group of its heap class is left out-of-bounds stores and some out-of-bounds loads
+    /// by the device, so the class's array is decorated `Volatile`; set by [`finish`].
+    pub volatile: bool,
+}
+
+impl HeapPlan {
+    /// A group the function has not used yet, of members with `access`.
+    pub fn new(access: ImageAccess) -> HeapPlan {
+        HeapPlan {
+            access,
+            shape: None,
+            texel: None,
+            uses: Uses::default(),
+            class: None,
+            decl: None,
+            volatile: false,
+        }
+    }
+
+    /// Record an operation of shape `shape` with texel class `texel` ([`SlotPlan::observe`]).
+    pub fn observe(&mut self, shape: ImageShape, texel: Option<TexelClass>) -> Result<(), Error> {
+        match self.shape {
+            Some(s) if s != shape => return Err(refuse()),
+            _ => self.shape = Some(shape),
+        }
+        match (self.texel, texel) {
+            (Some(a), Some(b)) if a != b => return Err(refuse()),
+            (None, Some(b)) => self.texel = Some(b),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The heap class and declaration of group `h` with shape `shape` (a sampled group's texture
+/// sampled through a separate heap sampler), checked on the profile: the descriptor-indexing
+/// features the heap array needs (a runtime array, partially bound, indexed non-uniformly, updated
+/// after bind), and a storage class's formatless access. What the profile lacks is one
+/// `Unsupported{ArgumentBufferTextures}` naming all of it.
+fn declare_heap(
+    cx: &SelectCx<'_>,
+    h: &HeapPlan,
+    shape: ImageShape,
+) -> Result<(ImageHandleClass, ImageDecl), Error> {
+    let storage = h.access == ImageAccess::Storage;
+    let (dim, sym) = match shape.dim {
+        ImageDim::D1 => (Dim::D1, SymDim::D1),
+        ImageDim::D2 => (Dim::D2, SymDim::D2),
+        ImageDim::D3 => (Dim::D3, SymDim::D3),
+        // A texture buffer group is a texel-buffer class: a uniform texel buffer array where its
+        // members are read only, a formatless storage texel buffer array where they are written.
+        ImageDim::Buffer => (Dim::Buffer, SymDim::Buffer),
+        // A cube group that is only sampled and queried is the sampled cube class, its members
+        // held through their cube views: a size, array-size, or level-count query is the cube
+        // view's own, as a slot cube's is (an arrayed cube's size counts cubes). A cube read or
+        // written by face is addressed through a 2D-array view, which needs its own class.
+        ImageDim::Cube if !storage && !(h.uses.read || h.uses.write || h.uses.atomic) => {
+            if shape.array && !cx.profile.fields().images.cube_array {
+                return Err(Unsupported::needs(
+                    Feature::CubeArray,
+                    Capability::Feature(VkFeature::ImageCubeArray),
+                )
+                .into());
+            }
+            (Dim::Cube, SymDim::Cube)
+        }
+        ImageDim::Cube => {
+            return Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into())
+        }
+    };
+    let buffer = shape.dim == ImageDim::Buffer;
+    // A depth texture read without comparison is a member of the float class of its shape: the
+    // binder holds a depth texture there through its depth-aspect view (`bind::heap::fit`), whose
+    // texel's first component is the depth, and the class is declared without `Depth`, an operand
+    // Vulkan ignores. A group compared anywhere is the depth-comparison class of its shape, as a
+    // compared slot is (the depth-comparison classes, 2D and cube): the binder holds only depth
+    // formats there, through the same view, and the class is declared `Depth`. Metal has no
+    // writable depth texture.
+    let compare = shape.depth && h.uses.compare;
+    if shape.depth && storage {
+        return Err(refuse());
+    }
+    // No form of a multisampled storage image is built (no runtime enables
+    // `shaderStorageImageMultisample`).
+    if storage && shape.ms {
+        return Err(Unsupported::not_implemented(Feature::StorageImageMultisample).into());
+    }
+    if compare && !matches!(shape.dim, ImageDim::D2 | ImageDim::Cube) {
+        return Err(cx.invariant("a compared depth heap group that is neither 2D nor cube"));
+    }
+    let d = &cx.profile.fields().descriptors;
+    let images = &cx.profile.fields().images;
+    let mut missing = Vec::new();
+    let mut need = |has: bool, f: VkFeature| {
+        if !has {
+            missing.push(Capability::Feature(f));
+        }
+    };
+    need(
+        d.runtime_descriptor_array,
+        VkFeature::RuntimeDescriptorArray,
+    );
+    need(
+        d.partially_bound,
+        VkFeature::DescriptorBindingPartiallyBound,
+    );
+    if storage {
+        if buffer {
+            need(
+                d.non_uniform_storage_texel_buffer,
+                VkFeature::ShaderStorageTexelBufferArrayNonUniformIndexing,
+            );
+            need(
+                d.update_after_bind_storage_texel_buffer,
+                VkFeature::DescriptorBindingStorageTexelBufferUpdateAfterBind,
+            );
+        } else {
+            need(
+                d.non_uniform_storage_image,
+                VkFeature::ShaderStorageImageArrayNonUniformIndexing,
+            );
+            need(
+                d.update_after_bind_storage_image,
+                VkFeature::DescriptorBindingStorageImageUpdateAfterBind,
+            );
+        }
+        // A heap's storage classes are declared without a format, and the binder views its members
+        // for every access the device's features grant (`bind::heap`). The features name storage
+        // texel buffers too. A read needs `shaderStorageImageReadWithoutFormat`, or the formats'
+        // own bits (`DeviceProfile::storage_reads_by_format_bits`): the binder then holds a member
+        // whose view's format lacks the read bit for its writes alone, flagged, and a read through
+        // its handle reads the null element, where no read-write tier format's view lacks it
+        // (below).
+        need(
+            !h.uses.read
+                || images.storage_read_without_format
+                || cx.profile.storage_reads_by_format_bits(),
+            VkFeature::ShaderStorageImageReadWithoutFormat,
+        );
+        need(
+            !h.uses.write || images.storage_write_without_format,
+            VkFeature::ShaderStorageImageWriteWithoutFormat,
+        );
+    } else if buffer {
+        need(
+            d.non_uniform_uniform_texel_buffer,
+            VkFeature::ShaderUniformTexelBufferArrayNonUniformIndexing,
+        );
+        need(
+            d.update_after_bind_uniform_texel_buffer,
+            VkFeature::DescriptorBindingUniformTexelBufferUpdateAfterBind,
+        );
+    } else {
+        need(
+            d.non_uniform_sampled_image,
+            VkFeature::ShaderSampledImageArrayNonUniformIndexing,
+        );
+        need(
+            d.update_after_bind_sampled_image,
+            VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+        );
+    }
+    let texel = h.texel.unwrap_or(TexelClass::Float);
+    let class = ImageHandleClass {
+        dim: sym,
+        arrayed: shape.array,
+        multisampled: shape.ms,
+        sampled_type: texel.sampled_type(),
+        depth_compare: compare,
+        access: h.access,
+        format: if storage {
+            StorageFormatClass::Unknown
+        } else {
+            StorageFormatClass::NotStorage
+        },
+    };
+    // Where the formats' own bits grant the read, the class's neutral, which a null handle and
+    // a flagged member read, must have its format's read bit too, and so must the view of every
+    // read-write tier format the class holds, whose read Metal defines.
+    if storage && h.uses.read && cx.profile.storage_reads_by_format_bits() {
+        let format = crate::bind::neutral::storage_neutral(texel.sampled_type());
+        let usage = match buffer {
+            true => FormatUsage::StorageTexelBufferReadWithoutFormat,
+            false => FormatUsage::StorageImageReadWithoutFormat,
+        };
+        if !cx.profile.supports_format(format, usage) {
+            missing.push(Capability::Format { format, usage });
+        }
+        for gap in crate::bind::heap::tier_read_gaps(cx.profile, &class) {
+            if !missing.contains(&gap) {
+                missing.push(gap);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(
+            Unsupported::needs_any_of(Feature::ArgumentBufferTextures, vec![missing]).into(),
+        );
+    }
+    // A heap `ulong` texture would need a heap class of its own (its `RG32` declaration is not
+    // the formatless class's); not implemented.
+    if texel == TexelClass::Uint64 {
+        return Err(refuse());
+    }
+    let decl = ImageDecl {
+        dim,
+        arrayed: shape.array,
+        multisampled: shape.ms,
+        depth: compare,
+        usage: if storage {
+            ImageUsage::Storage
+        } else {
+            ImageUsage::Sampled
+        },
+        format: crate::spv::ImageFormat::Unknown,
+        texel,
+        cube_as_array: false,
+        class: StorageImageClass::Identity,
+        level_views: None,
+        extended: None,
+        x_channel: false,
+    };
+    Ok((class, decl))
+}
+
+/// The set-1 heap features a function's heap classes need besides the module's own (the layout's
+/// binding flags): `descriptorBindingPartiallyBound` and the classes' update-after-bind features.
+/// `compile` adds them to the artifact's requirements.
+pub fn heap_layout_features(plan: &crate::lower::select::Plan) -> Vec<VkFeature> {
+    let mut out = Vec::new();
+    for h in plan.families.texture.heap.values() {
+        let Some(class) = h.class else { continue };
+        out.push(VkFeature::DescriptorBindingPartiallyBound);
+        out.push(match (class.access, class.dim == SymDim::Buffer) {
+            (ImageAccess::Storage, false) => {
+                VkFeature::DescriptorBindingStorageImageUpdateAfterBind
+            }
+            (ImageAccess::Storage, true) => {
+                VkFeature::DescriptorBindingStorageTexelBufferUpdateAfterBind
+            }
+            (_, false) => VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+            (_, true) => VkFeature::DescriptorBindingUniformTexelBufferUpdateAfterBind,
+        });
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn needs(feature: Feature, f: VkFeature) -> Error {
+    Unsupported::needs(feature, Capability::Feature(f)).into()
+}
+
+/// How a read of an image or texel buffer returns Metal's out-of-bounds texel.
+///
+/// Metal reads the zero texel out of bounds, with the pixel format's missing components at their
+/// defaults (alpha 1), when any operand is out of range: the coordinate, the level, the array
+/// slice, the cube face, the cube index, or the sample (MSL 4.1 sections 2.9.1 and 6.13; measured).
+/// That is Vulkan's out-of-bounds read under `robustImageAccess2` (images) and
+/// `robustBufferAccess2` (texel buffers): zero with `(0, 0, 1)` substituted for the view format's
+/// missing G, B, and A. `robustImageAccess` alone reads a missing alpha as 0 or 1 and leaves a
+/// fetch at a level past the view's undefined, and `robustBufferAccess` may read any value of
+/// the buffer, so neither is Metal's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReadCheck {
+    /// The device's robustness returns Metal's texel; the access is left to it.
+    Device,
+    /// The shader clamps every operand into the bound resource, so the access stays inside it,
+    /// and selects Metal's out-of-bounds texel where an operand was out of range.
+    Shader,
+}
+
+/// Whether a read of a texture slot of shape `shape` (`storage`: a storage slot) is a sample of
+/// its cube element: a sampled cube's or cube array's element, a depth one's included, is its
+/// cube view, whose texels no fetch addresses (SPIR-V's `OpImageFetch` takes no cube), so the
+/// read samples it through element 0 of its sampler array ([`SlotPlan::face_sampler`]) at the
+/// texel's centre (`emit::cube_face_texel`). A depth cube's element is its depth view, which the
+/// plain float sampler samples as any other, its depth the first component. A sample clamps each
+/// operand, so such a read is checked in the shader on every device ([`ReadCheck::Shader`]).
+pub(super) fn samples_cube_element(storage: bool, shape: ImageShape) -> bool {
+    shape.dim == ImageDim::Cube && !storage
+}
+
+/// The sampler use of a read of a slot declared `decl`, a sampled cube or cube array
+/// ([`samples_cube_element`]): its numeric type's plain use, whose set-1 array's element 0 is the
+/// default sampler (nearest, every level; docs/RESOURCE-ID.md).
+pub(crate) fn face_sampler_use(decl: &ImageDecl) -> crate::metal::sampler::SamplerUse {
+    crate::metal::sampler::SamplerUse::new(false, decl.texel != TexelClass::Float)
+}
+
+/// How a read of an image (`buffer`: a texel buffer) returns Metal's out-of-bounds texel on the
+/// profile ([`ReadCheck`]).
+pub(super) fn read_check(cx: &SelectCx<'_>, buffer: bool) -> ReadCheck {
+    if contain::device_reads_texels(cx.profile, buffer) {
+        ReadCheck::Device
+    } else {
+        ReadCheck::Shader
+    }
+}
+
+/// Whether a write needs the in-shader bounds check: Metal discards an out-of-bounds write, and
+/// Vulkan does under `robustImageAccess` (images, either level) or `robustBufferAccess2` (texel
+/// buffers). Under `robustBufferAccess` a write past a texel buffer may instead modify any memory
+/// bound to the underlying buffer, so it is checked in the shader.
+pub(super) fn write_guard(cx: &SelectCx<'_>, buffer: bool) -> bool {
+    !contain::device_drops_texel_writes(cx.profile, buffer)
+}
+
+/// Whether the device's robustness is left both an out-of-bounds store and an out-of-bounds
+/// load of one resource variable with `uses` (`buffer`: a texel buffer), so that variable must be
+/// `Volatile`.
+///
+/// Vulkan's robust image and texel-buffer access discard an out-of-bounds store and read zero out
+/// of bounds, but "if a value was previously written to the same out of bounds location in the
+/// same shader invocation, that value may be returned instead; using the VolatileTexel image
+/// operand, the Volatile memory semantic, or the Volatile decoration to load the value will
+/// prevent prior stored values from being returned". Metal reads zero there (measured). A store is
+/// left to the device where [`write_guard`] does not guard it, a load where [`read_check`] leaves
+/// it to the device, and a texture atomic (which stores and returns the texel) is both where it is
+/// not guarded. A load the shader checks reads a clamped coordinate inside the resource, and a
+/// guarded store never reaches the device, so neither can meet the other out of bounds.
+fn forwards(cx: &SelectCx<'_>, uses: &Uses, buffer: bool) -> bool {
+    let atomic = uses.atomic && !write_guard(cx, buffer);
+    let store = (uses.write && !write_guard(cx, buffer)) || atomic;
+    let load = (uses.read && read_check(cx, buffer) == ReadCheck::Device) || atomic;
+    store && load
+}
+
+/// A write from a vertex or fragment function needs the stage's store feature.
+pub(super) fn stage_stores(cx: &SelectCx<'_>) -> Result<(), Error> {
+    let leaf = &cx.profile.fields().leaf;
+    match cx.stage {
+        Stage::Vertex if !leaf.vertex_stores_and_atomics => Err(needs(
+            Feature::StorageTextureInVertexStage,
+            VkFeature::VertexPipelineStoresAndAtomics,
+        )),
+        Stage::Fragment if !leaf.fragment_stores_and_atomics => Err(needs(
+            Feature::Lowering(LowerFamily::Texture),
+            VkFeature::FragmentStoresAndAtomics,
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The format a storage slot is declared with and its class: the slot's `StorageImageChoice` from
+/// the lowering inputs, or, without one, a formatless `Identity` declaration where the device's
+/// `shaderStorageImage{Read,Write}WithoutFormat` grant its accesses without a format, or, under the
+/// identity domains, a texture buffer's wherever the profile accesses storage so at all
+/// ([`texel_buffer_without_format`]) and another texture's where the formats' own bits grant its
+/// read ([`reads_by_format_bits`]); otherwise the format is an input the caller must supply
+/// (`NeedsInput`), and under the identity domains, which take no such input, a refusal. A choice
+/// whose view SPIR-V names no format for is declared without one wherever the profile accesses
+/// storage so at all, by the features or by the formats' own bits
+/// (`DeviceProfile::accesses_without_format`; the choice checked the view's bits).
+///
+/// A slot that is only queried accesses no texel, so it is declared `Unknown` with class
+/// `Identity` whatever the choice (queries need no format feature, and no format then pairs with
+/// its `float` sampled type). A read or written slot's choice must have the numeric type of the
+/// slot's texel class (a formatless choice's kept type, when it keeps one) and a 32-bit component
+/// (VUID-StandaloneSpirv-Image-04965); a choice that disagrees is `NotRepresentable(Format)`,
+/// never a mismatched declaration.
+fn storage_format(
+    cx: &SelectCx<'_>,
+    s: &SlotPlan,
+    texel: TexelClass,
+) -> Result<(crate::spv::ImageFormat, StorageImageClass), Error> {
+    if s.uses.atomic {
+        return atomic_format(cx, s, texel);
+    }
+    if !(s.uses.read || s.uses.write) {
+        return Ok((
+            crate::spv::ImageFormat::Unknown,
+            StorageImageClass::Identity,
+        ));
+    }
+    if texel == TexelClass::Uint64 {
+        return ulong_format(cx, s);
+    }
+    let images = &cx.profile.fields().images;
+    let formatless_ok = (!s.uses.read || images.storage_read_without_format)
+        && (!s.uses.write || images.storage_write_without_format);
+    // An 8-bit sRGB texture's storage element is its UNORM twin's view, which the slot converts
+    // to and from the format's codes (`LoweringInputs::srgb_storage`).
+    if srgb_storage(cx.inputs, s) {
+        if !cx
+            .profile
+            .accesses_without_format(s.uses.read, s.uses.write)
+        {
+            return Err(Unsupported::not_implemented(Feature::Format).into());
+        }
+        return Ok((
+            crate::spv::ImageFormat::Unknown,
+            StorageImageClass::SrgbEncode,
+        ));
+    }
+    // A `BGRA8Unorm` texture's storage element is an `R8G8B8A8_UNORM` view of its image, where the
+    // device stores no `B8G8R8A8_UNORM`: the slot exchanges red and blue
+    // (`LoweringInputs::bgra_storage`).
+    if bgra_storage(cx.inputs, s) {
+        if !cx
+            .profile
+            .accesses_without_format(s.uses.read, s.uses.write)
+        {
+            return Err(Unsupported::not_implemented(Feature::Format).into());
+        }
+        return Ok((
+            crate::spv::ImageFormat::Unknown,
+            StorageImageClass::SwizzleBgra,
+        ));
+    }
+    let Some(choice) = cx.inputs.storage_images.get(&s.slot) else {
+        if formatless_ok {
+            return Ok((
+                crate::spv::ImageFormat::Unknown,
+                StorageImageClass::Identity,
+            ));
+        }
+        // No input names the bound format: a texture buffer's access the profile takes without a
+        // format at all ([`texel_buffer_without_format`]), and a read the formats' own bits grant,
+        // as a heap storage class's is, are declared without one; any other formatless access the
+        // device does not take is not lowered yet.
+        if texel_buffer_without_format(cx, s) || reads_by_format_bits(cx, s, texel) {
+            return Ok((
+                crate::spv::ImageFormat::Unknown,
+                StorageImageClass::Identity,
+            ));
+        }
+        return Err(Unsupported::identity(IdentityCause::StorageTextureFormat).into());
+    };
+    // The view format's numeric type must be the declared sampled type's, whether the format is
+    // declared or (without a SPIR-V image format) formatless; a formatless choice states the type
+    // it keeps, if any.
+    let numeric = if choice.vk_format == vk::Format::UNDEFINED {
+        choice.numeric.map(Some)
+    } else {
+        Some(crate::bind::neutral::numeric_type(choice.vk_format))
+    };
+    if let Some(numeric) = numeric {
+        let class = match numeric {
+            Some(SampledType::Float) => TexelClass::Float,
+            Some(SampledType::Sint) => TexelClass::Sint,
+            Some(SampledType::Uint) => TexelClass::Uint,
+            Some(SampledType::Uint64) => TexelClass::Uint64,
+            None => return Err(Unsupported::not_representable(Feature::Format).into()),
+        };
+        if class != texel {
+            return Err(Unsupported::not_representable(Feature::Format).into());
+        }
+    }
+    // A view format without a SPIR-V image format is declared `Unknown`.
+    let format = crate::metal::format::spirv_image_format(choice.vk_format)
+        .unwrap_or(crate::spv::ImageFormat::Unknown);
+    // The sampled type is 32-bit; the 64-bit formats need a 64-bit one (`Int64ImageEXT`).
+    if matches!(
+        format,
+        crate::spv::ImageFormat::R64ui | crate::spv::ImageFormat::R64i
+    ) {
+        return Err(Unsupported::not_representable(Feature::Format).into());
+    }
+    if format == crate::spv::ImageFormat::Unknown
+        && !cx
+            .profile
+            .accesses_without_format(s.uses.read, s.uses.write)
+    {
+        let mut missing = Vec::new();
+        if s.uses.read && !images.storage_read_without_format {
+            missing.push(Capability::Feature(
+                VkFeature::ShaderStorageImageReadWithoutFormat,
+            ));
+        }
+        if s.uses.write && !images.storage_write_without_format {
+            missing.push(Capability::Feature(
+                VkFeature::ShaderStorageImageWriteWithoutFormat,
+            ));
+        }
+        return Err(Unsupported::needs_any_of(Feature::Format, vec![missing]).into());
+    }
+    if crate::spirv::requirements::extended_format(format) && !images.storage_extended_formats {
+        return Err(needs(
+            Feature::Format,
+            VkFeature::ShaderStorageImageExtendedFormats,
+        ));
+    }
+    // The converting classes exist for 8-bit UNORM color formats, half and small float ones and
+    // 1-bit alpha ones only. An `RGB9E5Float` slot stores its words in its `R32_UINT` alias, whose
+    // class `declare_slot` gives it.
+    let converting = !matches!(
+        choice.class,
+        StorageImageClass::Identity | StorageImageClass::SharedExponentBits
+    );
+    if converting && texel != TexelClass::Float {
+        return Err(Unsupported::not_representable(Feature::Format).into());
+    }
+    Ok((format, choice.class))
+}
+
+/// Whether texture-buffer storage slot `s`, which no input names the bound format of under the
+/// identity domains, is declared without a format: wherever the profile reads and writes storage
+/// so at all, as the slot does (`DeviceProfile::accesses_without_format`: the features, or Vulkan
+/// 1.3 or `VK_KHR_format_feature_flags2`, which enable the SPIR-V capabilities). Vulkan asks the
+/// format's bits of each view the access reaches (`VUID-vkCmdDispatch-OpTypeImage-07029`,
+/// `-07030`), and the binder answers per texture buffer at the draw or dispatch that binds it
+/// (the slot's interface states it formatless, `TextureSlot::declared_format`): one held as its own
+/// view whose format's buffer features lack the access's bit is refused there, and one held as
+/// words (`metal::format::texel_buffer_form`) is reached through the words' `R32ui` array, never
+/// through this declaration. A device whose formats' buffer features carry neither bit (Intel's
+/// Windows driver 101.2145 on the UHD Graphics 630) so runs such a slot over every texture buffer
+/// it holds as words.
+fn texel_buffer_without_format(cx: &SelectCx<'_>, s: &SlotPlan) -> bool {
+    s.shape.is_some_and(|shape| shape.dim == ImageDim::Buffer)
+        && cx
+            .profile
+            .accesses_without_format(s.uses.read, s.uses.write)
+}
+
+/// Whether storage slot `s` of texel class `texel`, which no input names the bound format of, is
+/// read without a format by the formats' own bits alone, as a heap storage class is
+/// (`DeviceProfile::storage_reads_by_format_bits`: ANV before Gfx12.5): the slot reads, the device
+/// writes without a format where the slot writes, and the class's neutral format, which an unbound
+/// slot reads, and the view of every read-write tier format the slot can hold, whose reads Metal
+/// defines, have the format's read bit (`bind::heap::tier_read_gaps`). A storage cube is the
+/// binder's 2D-array view. A texture buffer's slot is [`texel_buffer_without_format`]'s, which
+/// takes every profile this would.
+fn reads_by_format_bits(cx: &SelectCx<'_>, s: &SlotPlan, texel: TexelClass) -> bool {
+    let profile = cx.profile;
+    let Some(shape) = s.shape else {
+        return false;
+    };
+    if !s.uses.read
+        || !profile.storage_reads_by_format_bits()
+        || (s.uses.write && !profile.fields().images.storage_write_without_format)
+    {
+        return false;
+    }
+    let (dim, arrayed) = match shape.dim {
+        ImageDim::D1 => (SymDim::D1, shape.array),
+        ImageDim::D2 => (SymDim::D2, shape.array),
+        ImageDim::D3 => (SymDim::D3, false),
+        ImageDim::Cube => (SymDim::D2, true),
+        ImageDim::Buffer => return false,
+    };
+    let class = ImageHandleClass {
+        dim,
+        arrayed,
+        multisampled: shape.ms,
+        sampled_type: texel.sampled_type(),
+        depth_compare: false,
+        access: ImageAccess::Storage,
+        format: StorageFormatClass::Unknown,
+    };
+    let neutral = crate::bind::neutral::storage_neutral(texel.sampled_type());
+    profile.supports_format(neutral, FormatUsage::StorageImageReadWithoutFormat)
+        && crate::bind::heap::tier_read_gaps(profile, &class).is_empty()
+}
+
+/// The format of a `ulong` storage slot that is read or written: Metal binds only an `RG32Uint`
+/// texture to a `ulong` texture parameter (its API validation rejects every other format as
+/// incompatible with `MTLDataTypeULong`), viewed as `RG32_UINT`, which the profile must support for
+/// the slot's storage usage. The slot is declared `Rg32ui` where the profile has
+/// `shaderStorageImageExtendedFormats`, or where the slot's choice names that view (the binder's,
+/// for a device that cannot access it without a format); otherwise without a format where the
+/// profile reads and writes so (`Unknown`); otherwise it is `Unsupported{Format}` naming either
+/// route. A choice of any other view is `NotRepresentable(Format)`.
+fn ulong_format(
+    cx: &SelectCx<'_>,
+    s: &SlotPlan,
+) -> Result<(crate::spv::ImageFormat, StorageImageClass), Error> {
+    let mut declared = false;
+    if let Some(choice) = cx.inputs.storage_images.get(&s.slot) {
+        let view = matches!(
+            choice.vk_format,
+            vk::Format::R32G32_UINT | vk::Format::UNDEFINED
+        );
+        if !view || choice.class != StorageImageClass::Identity || choice.alias.is_some() {
+            return Err(Unsupported::not_representable(Feature::Format).into());
+        }
+        declared = choice.vk_format == vk::Format::R32G32_UINT;
+    }
+    let buffer = s.shape.is_some_and(|shape| shape.dim == ImageDim::Buffer);
+    let usage = if buffer {
+        crate::device::requirements::FormatUsage::StorageTexelBuffer
+    } else {
+        crate::device::requirements::FormatUsage::StorageImage
+    };
+    if !cx.profile.supports_format(vk::Format::R32G32_UINT, usage) {
+        return Err(Unsupported::needs(
+            Feature::Format,
+            Capability::Format {
+                format: vk::Format::R32G32_UINT,
+                usage,
+            },
+        )
+        .into());
+    }
+    let images = &cx.profile.fields().images;
+    if images.storage_extended_formats {
+        return Ok((crate::spv::ImageFormat::Rg32ui, StorageImageClass::Identity));
+    }
+    // Without a format by the device's features, or by `R32G32_UINT`'s own bits.
+    let use_ = match buffer {
+        true => crate::metal::format::StorageUse::texel_buffer(s.uses.read, s.uses.write),
+        false => crate::metal::format::StorageUse::texture(s.uses.read, s.uses.write),
+    };
+    let formatless = ((!s.uses.read || images.storage_read_without_format)
+        && (!s.uses.write || images.storage_write_without_format))
+        || crate::metal::format::without_format_gaps(vk::Format::R32G32_UINT, use_, cx.profile)
+            .is_empty();
+    if formatless && !declared {
+        return Ok((
+            crate::spv::ImageFormat::Unknown,
+            StorageImageClass::Identity,
+        ));
+    }
+    let extended = vec![Capability::Feature(
+        VkFeature::ShaderStorageImageExtendedFormats,
+    )];
+    let mut without = Vec::new();
+    if s.uses.read {
+        without.push(Capability::Feature(
+            VkFeature::ShaderStorageImageReadWithoutFormat,
+        ));
+    }
+    if s.uses.write {
+        without.push(Capability::Feature(
+            VkFeature::ShaderStorageImageWriteWithoutFormat,
+        ));
+    }
+    let routes = if declared {
+        vec![extended]
+    } else {
+        vec![extended, without]
+    };
+    Err(Unsupported::needs_any_of(Feature::Format, routes).into())
+}
+
+/// The format of a slot a texture atomic updates: Metal's texture atomics need an `R32Uint` or
+/// `R32Sint` texture of the texel's numeric type, and a Vulkan image atomic needs the declared
+/// `R32ui` / `R32i` format (VUID-StandaloneSpirv-OpImageTexelPointer-04658) with the format's
+/// storage-atomic feature (a texel buffer's storage-texel-buffer-atomic one). The slot's choice,
+/// when there is one, must be that format; without one, Metal's rule gives it (the binder's view of
+/// an `R32` texture, and the `R32` neutral of an unbound storage slot of that numeric type, have
+/// it). A `ulong` texture's atomics are refused before (`atomic::select`).
+fn atomic_format(
+    cx: &SelectCx<'_>,
+    s: &SlotPlan,
+    texel: TexelClass,
+) -> Result<(crate::spv::ImageFormat, StorageImageClass), Error> {
+    let buffer = s.shape.is_some_and(|shape| shape.dim == ImageDim::Buffer);
+    let (format, vk_format) = match texel {
+        TexelClass::Uint => (crate::spv::ImageFormat::R32ui, vk::Format::R32_UINT),
+        TexelClass::Sint => (crate::spv::ImageFormat::R32i, vk::Format::R32_SINT),
+        TexelClass::Uint64 | TexelClass::Float => return Err(refuse()),
+    };
+    if let Some(choice) = cx.inputs.storage_images.get(&s.slot) {
+        if choice.vk_format != vk_format || choice.class != StorageImageClass::Identity {
+            return Err(Unsupported::not_representable(Feature::Format).into());
+        }
+    }
+    let usage = if buffer {
+        crate::device::requirements::FormatUsage::StorageTexelBufferAtomic
+    } else {
+        crate::device::requirements::FormatUsage::StorageImageAtomic
+    };
+    if !cx.profile.supports_format(vk_format, usage) {
+        return Err(Unsupported::needs(
+            Feature::Format,
+            Capability::Format {
+                format: vk_format,
+                usage,
+            },
+        )
+        .into());
+    }
+    Ok((format, StorageImageClass::Identity))
+}
+
+/// The most mipmap levels a texture of `dim` can have on `profile`: `⌊log2 d⌋ + 1` for its largest
+/// extent `d`, the profile's `maxImageDimension` of that type (a cube's, a 2D array's 2D's), at
+/// least 1. A storage slot's level views hold this many elements, so every level of any texture the
+/// device can create has its element.
+pub fn max_levels(profile: &crate::device::DeviceProfile, dim: ImageDim) -> u32 {
+    let l = &profile.fields().limits;
+    let d = match dim {
+        ImageDim::D1 => l.max_image_dimension_1d,
+        ImageDim::D2 => l.max_image_dimension_2d,
+        ImageDim::D3 => l.max_image_dimension_3d,
+        ImageDim::Cube => l.max_image_dimension_cube,
+        ImageDim::Buffer => 1,
+    };
+    d.max(1).ilog2() + 1
+}
+
+/// The level views of storage slot `s`, checked on the profile, with their facts and push fields:
+/// `None` for a slot without them. The views are the run of set 1's storage array the slot's
+/// `PushField::TextureLevelBase` names, and no fact is stated: the consumer pushes the bound
+/// texture's level count and its run's first element.
+fn level_views(
+    cx: &SelectCx<'_>,
+    s: &SlotPlan,
+    shape: ImageShape,
+    push: &mut Vec<PushField>,
+) -> Result<Option<u32>, Error> {
+    let u = &s.uses;
+    // A slot of a `BGRA8Unorm` texture's `R8G8B8A8_UNORM` twin ([`bgra_storage`]) reaches the twin
+    // through its run alone, even at level 0: the runtime keeps the twin's view out of the
+    // texture's own storage element, which an argument buffer or a resource ID reaches with no
+    // exchange of red and blue.
+    let twin = bgra_storage(cx.inputs, s);
+    // A slot of the set this lowering does not exchange red and blue for (an integer one, or one a
+    // storage choice names) would reach the twin's `R8G8B8A8_UNORM` view as is, or the texture's
+    // own storage element, which is null: it is refused, as the texture's storage element is
+    // where there is no twin.
+    if cx.inputs.bgra_storage.contains(&s.slot) && !twin {
+        return Err(refuse());
+    }
+    if u.levels || u.level_views || twin {
+        push.push(PushField::TextureLevels(s.slot));
+    }
+    if !u.level_views && !twin {
+        return Ok(None);
+    }
+    // An image texel pointer into an element is not modelled (the atomics take no level).
+    if u.atomic {
+        return Err(refuse());
+    }
+    let n = max_levels(cx.profile, shape.dim);
+    // A constant at or past `n` is no level of any texture; `emit` indexes it as a dynamic one.
+    let non_uniform = u.dynamic_level || u.top_level >= u64::from(n);
+    if non_uniform && !cx.profile.fields().descriptors.non_uniform_storage_image {
+        return Err(needs(
+            Feature::Lowering(LowerFamily::Texture),
+            VkFeature::ShaderStorageImageArrayNonUniformIndexing,
+        ));
+    }
+    push.push(PushField::TextureLevelBase(s.slot));
+    Ok(Some(n))
+}
+
+/// The class of the image slot `s` is declared as where neither an extended-range nor a YCbCr
+/// write variant declares it otherwise: the class the function declares there (`Float` for a slot
+/// it only queries).
+pub(crate) fn image_class(s: &SlotPlan) -> TexelClass {
+    s.texel.unwrap_or(TexelClass::Float)
+}
+
+/// Whether storage slot `s` holds an 8-bit sRGB texture's UNORM twin, which converts its texels to
+/// and from the format's codes (`LoweringInputs::srgb_storage`, `StorageImageClass::SrgbEncode`): a
+/// `float` or `half` slot of the set that no storage choice names.
+pub(crate) fn srgb_storage(inputs: &crate::pipeline::LoweringInputs, s: &SlotPlan) -> bool {
+    inputs.srgb_storage.contains(&s.slot)
+        && !inputs.storage_images.contains_key(&s.slot)
+        && image_class(s) == TexelClass::Float
+}
+
+/// Whether storage slot `s` holds a `BGRA8Unorm` texture's `R8G8B8A8_UNORM` view, which it reads
+/// and writes with red and blue exchanged (`LoweringInputs::bgra_storage`,
+/// `StorageImageClass::SwizzleBgra`): a `float` or `half` slot of the set that no storage choice
+/// names, and not an sRGB twin's.
+pub(crate) fn bgra_storage(inputs: &crate::pipeline::LoweringInputs, s: &SlotPlan) -> bool {
+    inputs.bgra_storage.contains(&s.slot)
+        && !srgb_storage(inputs, s)
+        && !inputs.storage_images.contains_key(&s.slot)
+        && image_class(s) == TexelClass::Float
+}
+
+/// The declaration of slot `s`, checked on the profile, with the facts, push fields, and
+/// descriptors it contributes.
+fn declare_slot(
+    cx: &SelectCx<'_>,
+    s: &SlotPlan,
+    shape: ImageShape,
+    facts: &mut Vec<RuntimeFact>,
+    push: &mut Vec<PushField>,
+) -> Result<ImageDecl, Error> {
+    let images = &cx.profile.fields().images;
+    let storage = s.storage();
+    // A slot bound in an extended-range format holds its raw texels in an unsigned integer
+    // image.
+    let extended = cx.inputs.extended_range.get(&s.slot).copied();
+    let float = image_class(s) == TexelClass::Float;
+    // A slot that reads and writes an `RGB9E5Float` texture through its `R32_UINT` alias holds
+    // each texel's word there (`StorageImageClass::SharedExponentBits`): a `float` slot's reads
+    // and writes, as the binder chooses it (`metal::format::storage_choice`); no atomic.
+    let words = storage
+        && cx
+            .inputs
+            .storage_images
+            .get(&s.slot)
+            .is_some_and(|c| c.class == StorageImageClass::SharedExponentBits);
+    if words && (s.uses.atomic || !float) {
+        return Err(Unsupported::not_representable(Feature::Format).into());
+    }
+    let texel = match extended {
+        Some(_) => TexelClass::Uint,
+        None if words => TexelClass::Uint,
+        None => image_class(s),
+    };
+    if shape.depth && storage {
+        // Metal has no writable depth textures.
+        return Err(refuse());
+    }
+    // No form of a multisampled storage image is built (no runtime enables
+    // `shaderStorageImageMultisample`).
+    if storage && shape.ms {
+        return Err(Unsupported::not_implemented(Feature::StorageImageMultisample).into());
+    }
+    let cube = shape.dim == ImageDim::Cube;
+    // A cube that is read or written, or whose faces are fetched, and every storage cube, is the
+    // binder's 2D-array view, or a storage cube's element. A sampled cube's read samples its cube
+    // element ([`samples_cube_element`]).
+    let read_by_face = s.uses.read && !samples_cube_element(storage, shape);
+    let cube_as_array = cube && (storage || read_by_face || s.uses.write || s.uses.faces);
+    if cube && shape.array && !cube_as_array && !images.cube_array {
+        return Err(needs(Feature::CubeArray, VkFeature::ImageCubeArray));
+    }
+    let dim = match shape.dim {
+        ImageDim::D1 => Dim::D1,
+        ImageDim::D2 => Dim::D2,
+        ImageDim::D3 => Dim::D3,
+        ImageDim::Cube if cube_as_array => Dim::D2,
+        ImageDim::Cube => Dim::Cube,
+        ImageDim::Buffer => Dim::Buffer,
+    };
+    // Before the format: a refusal of the views holds whatever format the binder would supply.
+    let views = if storage {
+        level_views(cx, s, shape, push)?
+    } else {
+        None
+    };
+    let (format, class) = if storage {
+        // No input names the bound format: the slot is formatless. The push word is the
+        // contract: the consumer writes the bound texture's channel widths there, as for any
+        // slot's push field.
+        if s.uses.int_channels {
+            push.push(PushField::TextureIntegerChannels(s.slot));
+        }
+        storage_format(cx, s, texel)?
+    } else {
+        (
+            crate::spv::ImageFormat::Unknown,
+            StorageImageClass::Identity,
+        )
+    };
+    // An RGBX format's texels, converted around the class's conversion where the slot reads or
+    // writes them (an atomic or `ulong` slot's choice is never one: `storage_format` refuses it).
+    let x_channel = storage
+        && (s.uses.read || s.uses.write)
+        && cx
+            .inputs
+            .storage_images
+            .get(&s.slot)
+            .is_some_and(|c| c.x_channel);
+    // A storage cube's element is already the 2D-array view of its faces ([`identity_class`]): no
+    // binder chooses its view.
+    if cube_as_array && !storage {
+        facts.push(RuntimeFact::ImageViewShape { slot: s.slot });
+    }
+    // The runtime makes no texture buffer past `maxTexelBufferElements`: the slot's element is
+    // its one view.
+    Ok(ImageDecl {
+        dim,
+        arrayed: shape.array || cube_as_array,
+        multisampled: shape.ms,
+        depth: shape.depth,
+        usage: if storage {
+            ImageUsage::Storage
+        } else {
+            ImageUsage::Sampled
+        },
+        format,
+        texel,
+        cube_as_array,
+        class,
+        level_views: views,
+        extended,
+        x_channel,
+    })
+}
+
+/// The device compares a depth texture's texels (a sample or gather with comparison). Metal's
+/// `Depth32Float` texels hold any `float`, which a depth image keeps outside `[0, 1]` only under
+/// `VK_EXT_depth_range_unrestricted`, which no runtime enables: without it Vulkan takes no such
+/// value into a depth image, by a copy (`VUID-vkCmdCopyBufferToImage-pRegions-07931`) or by a
+/// render write (clamped to the viewport's depth range), whatever a driver is measured to keep.
+/// The device's comparison reads the texture's depth image, so the function records
+/// `PrecisionNote::RestrictedDepthRange` on every device. Its reads, samples and gathers record
+/// nothing:
+/// the interface's `TextureSlot::access` states them, and the consumer announces an upload into
+/// the depth image (`restricted-depth-upload`), which every read of it then reads. No module
+/// requires the extension, since every value within `[0, 1]` is exact without it.
+pub(crate) fn depth_comparison(cx: &mut SelectCx<'_>) {
+    cx.precision.insert(PrecisionNote::RestrictedDepthRange);
+}
+
+/// Complete the texture family's plan: declare every slot the function reads, writes, or
+/// queries, or whose faces it fetches, and contribute its descriptors and runtime facts.
+pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    cx.families.texture.check_occupancy = !cx.profile.fields().descriptors.null_descriptor;
+    let mut facts = Vec::new();
+    let mut push = Vec::new();
+    let mut decls = Vec::new();
+    // A slot's format input (`NeedsInput(StorageTextureFormat)`) waits for the heap's classes: a
+    // class the device refuses refuses the function whatever format the caller gives, so that
+    // refusal is the answer, not an input that would not let the function compile.
+    let mut input = None;
+    for (index, s) in &cx.families.texture.slots {
+        let used = s.uses.read || s.uses.write || s.uses.query || s.uses.atomic || s.uses.faces;
+        let Some(shape) = s.shape.filter(|_| used) else {
+            continue;
+        };
+        let d = match declare_slot(cx, s, shape, &mut facts, &mut push) {
+            Ok(d) => d,
+            Err(needs @ Error::NeedsInput(_)) => {
+                input = Some(needs);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        decls.push((*index, d));
+    }
+    // No variant is chosen by a slot's bound texture (cross-class reads, a texture buffer's
+    // parts): the slot reads whatever texture its resource ID names through the plain form.
+    let mut heap = Vec::new();
+    for (group, h) in &cx.families.texture.heap {
+        let used = h.uses.read || h.uses.write || h.uses.query || h.uses.sample;
+        let Some(shape) = h.shape.filter(|_| used) else {
+            continue;
+        };
+        let (class, decl) = declare_heap(cx, h, shape)?;
+        // Only queried: `Float` is a default, not the members' type. The group's element is the
+        // texture its resource ID names, whatever its numeric type, as a slot's is: a query reads
+        // the element's extent and its level, layer and sample counts, and accesses no texel
+        // (Vulkan's image query instructions), so no numeric type of the texture changes its
+        // answer.
+        heap.push((*group, (class, decl)));
+    }
+    if let Some(needs) = input {
+        return Err(needs);
+    }
+    // The groups of one heap class index one array: a load through any of them may meet a store
+    // through any other at the same element.
+    let mut class_uses: std::collections::BTreeMap<ImageHandleClass, Uses> = Default::default();
+    for (group, (class, _)) in &heap {
+        if let Some(h) = cx.families.texture.heap.get(group) {
+            let u = class_uses.entry(*class).or_default();
+            u.read |= h.uses.read;
+            u.write |= h.uses.write;
+            u.atomic |= h.uses.atomic;
+        }
+    }
+    // A slot's texture is an element of its class's array too, so a load through a slot may meet
+    // a store through any slot or group of its class.
+    let mut shared = class_uses;
+    for (index, d) in &decls {
+        let (Some(class), Some(s)) = (identity_class(d), cx.families.texture.slots.get(index))
+        else {
+            continue;
+        };
+        let u = shared.entry(class).or_default();
+        u.read |= s.uses.read;
+        u.write |= s.uses.write;
+        u.atomic |= s.uses.atomic;
+    }
+    let volatile_classes: Vec<ImageHandleClass> = shared
+        .iter()
+        .filter(|(class, u)| forwards(cx, u, class.dim == SymDim::Buffer))
+        .map(|(class, _)| *class)
+        .collect();
+    for (group, (class, decl)) in heap {
+        if let Some(h) = cx.families.texture.heap.get_mut(&group) {
+            h.class = Some(class);
+            h.decl = Some(decl);
+            h.volatile = volatile_classes.contains(&class);
+        }
+    }
+    for (index, d) in decls {
+        // A write of an 8-bit sRGB format's codes encodes by the device's conversion
+        // (`emit::srgb_codes`, `pack::pack`'s `unorm4x8_srgb`), where Metal encodes through its
+        // twelve-bit table; a read's decode records its own note.
+        let srgb = matches!(
+            d.class,
+            StorageImageClass::SrgbEncode | StorageImageClass::SrgbEncodeBgra
+        );
+        let written = cx
+            .families
+            .texture
+            .slots
+            .get(&index)
+            .is_some_and(|s| s.uses.write);
+        if srgb && written {
+            cx.precision.insert(PrecisionNote::DevicePackConversion);
+        }
+        let volatile = identity_class(&d).is_some_and(|c| volatile_classes.contains(&c));
+        if let Some(s) = cx.families.texture.slots.get_mut(&index) {
+            s.decl = Some(d);
+            s.volatile = volatile;
+        }
+    }
+    if !volatile_classes.is_empty() {
+        crate::lower::sync::memory_model::volatile_images(cx);
+    }
+    cx.facts.extend(facts);
+    cx.push.extend(push);
+    // A slot's texture is the element of the set-1 array of its declaration's class
+    // ([`identity_class`]) at the index its resource ID holds, which the slot's push field
+    // carries: the slot binds no descriptor of its own.
+    for s in cx.families.texture.slots.values() {
+        cx.push.insert(PushField::SlotGuestBase(s.slot));
+    }
+    Ok(())
+}
+
+impl SlotPlan {
+    /// Whether the identity domains lower the slot: its declaration has an identity array class
+    /// ([`identity_class`]), or it has none (a slot that is only tested for presence), and it reads
+    /// no state of the bound texture but its resource ID's (its presence, its format's missing
+    /// alpha and its border texels). A conversion by the bound format and an offset base each read
+    /// a constant or a binding the slot does not have there yet.
+    pub(crate) fn identity_lowered(&self) -> bool {
+        !self.offset_base
+            && self
+                .decl
+                .as_ref()
+                .is_none_or(|d| identity_class(d).is_some())
+    }
+
+    /// The sampler use whose set-1 array's element 0 the slot's reads sample through, where the
+    /// slot is a sampled cube or cube array that is read ([`samples_cube_element`]): its
+    /// declaration is then its cube element, and nothing else declares a cube read.
+    pub(crate) fn face_sampler(&self) -> Option<crate::metal::sampler::SamplerUse> {
+        let d = self.decl.as_ref()?;
+        (self.uses.read && d.dim == Dim::Cube && d.usage == ImageUsage::Sampled)
+            .then(|| face_sampler_use(d))
+    }
+}
+
+/// Under the identity domains, the class of the set-1 array whose elements texture slot
+/// declaration `decl` takes: its shape, numeric type and depth comparison, sampled, or a storage
+/// image without a format (the floor's `shaderStorageImageWriteWithoutFormat`), of a texture
+/// atomic's `R32ui` / `R32i` ([`atomic_format`]) or of a `ulong` texture's `Rg32ui`
+/// ([`ulong_format`]), each the format Metal requires of the bound texture there, whose storage
+/// element is of that format. A `ulong` slot is an `RG32` unsigned image whose two words the
+/// shader joins and splits, so its class is the unsigned integer one of its shape. A texture
+/// buffer's is a texel buffer's, uniform where the slot reads and storage where it writes, the
+/// element its resource ID holds in the texel-buffer arrays. A storage cube or cube array is
+/// declared as the 2D array of its faces (layer `6 · cube + face`), which is its storage element:
+/// the runtime holds a cube's storage view as that 2D array. A storage slot's level views are
+/// elements of the same array, the run its `PushField::TextureLevelBase` names. A sampled cube or
+/// cube array, read by face or not, is its cube view's ([`samples_cube_element`]). `None` for a
+/// declaration the identity arrays hold no element of yet: a sampled cube viewed as an array (a
+/// cube whose faces an emulated filter fetches), a texture buffer's parts, an extended-range or
+/// RGBX form, or a storage image with another format or a conversion. A storage image without a
+/// format whose class converts 8-bit sRGB codes (`SrgbEncode`, `LoweringInputs::srgb_storage`) is
+/// an element of the array without a format: the runtime holds such a texture's UNORM twin there.
+pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
+    let storage = decl.usage == ImageUsage::Storage;
+    // So is one whose class exchanges red and blue (`SwizzleBgra`, `LoweringInputs::bgra_storage`):
+    // the runtime holds such a texture's `R8G8B8A8_UNORM` view there.
+    let srgb = storage
+        && matches!(
+            decl.class,
+            StorageImageClass::SrgbEncode | StorageImageClass::SwizzleBgra
+        )
+        && decl.format == crate::spv::ImageFormat::Unknown;
+    let plain = !(decl.cube_as_array && !storage)
+        && decl.extended.is_none()
+        && !decl.x_channel
+        && (decl.class == StorageImageClass::Identity || srgb);
+    let dim = match decl.dim {
+        Dim::D1 => SymDim::D1,
+        Dim::D2 => SymDim::D2,
+        Dim::D3 => SymDim::D3,
+        Dim::Cube => SymDim::Cube,
+        Dim::Buffer => SymDim::Buffer,
+        _ => return None,
+    };
+    let format = match (storage, decl.format) {
+        (false, _) => StorageFormatClass::NotStorage,
+        (true, crate::spv::ImageFormat::Unknown) => StorageFormatClass::Unknown,
+        (true, crate::spv::ImageFormat::R32ui) => StorageFormatClass::Format(vk::Format::R32_UINT),
+        (true, crate::spv::ImageFormat::R32i) => StorageFormatClass::Format(vk::Format::R32_SINT),
+        (true, crate::spv::ImageFormat::Rg32ui) => {
+            StorageFormatClass::Format(vk::Format::R32G32_UINT)
+        }
+        (true, _) => return None,
+    };
+    if !plain {
+        return None;
+    }
+    Some(ImageHandleClass {
+        dim,
+        arrayed: decl.arrayed,
+        multisampled: decl.multisampled,
+        sampled_type: match decl.texel {
+            TexelClass::Uint64 => SampledType::Uint,
+            texel => texel.sampled_type(),
+        },
+        depth_compare: decl.depth,
+        access: match storage {
+            true => ImageAccess::Storage,
+            false => ImageAccess::Sampled,
+        },
+        format,
+    })
+}

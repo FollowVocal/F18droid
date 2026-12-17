@@ -2,10 +2,9 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.net.ConnectivityManager;
-import android.net.LinkProperties;
-import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
@@ -27,7 +26,7 @@ final class NetworkCheck {
     // 主线程管理同一次检查。重新打开对话框只订阅现有任务，不再发出网络请求。
     private static NetworkCheck current;
     private final Device device;
-    private final ArrayList<WeakReference<Dialogs.Modal>> dialogs = new ArrayList<>();
+    private final ArrayList<WeakReference<AlertDialog>> dialogs = new ArrayList<>();
     private String unseen;
 
     private NetworkCheck(Device device) { this.device = device; }
@@ -36,24 +35,11 @@ final class NetworkCheck {
         try {
             ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
             if (cm == null) return c.getString(R.string.net_unknown);
-            Network network = cm.getActiveNetwork();
-            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
             if (caps == null) return c.getString(R.string.net_offline);
-            String dns = c.getString(R.string.net_unknown);
-            if (android.os.Build.VERSION.SDK_INT >= 28) {
-                try {
-                    LinkProperties links = cm.getLinkProperties(network);
-                    if (links != null) dns = c.getString(NetworkLink.privateDnsActive(links)
-                            ? R.string.net_enabled : R.string.net_disabled);
-                } catch (RuntimeException ignored) {
-                    // Keep the validation and VPN result if the network disappeared.
-                }
-            }
-            String vpn = c.getString(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                    ? R.string.net_enabled : R.string.net_disabled);
             return c.getString(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     ? R.string.net_validated : R.string.net_unverified)
-                    + "\n" + c.getString(R.string.net_context, vpn, dns);
+                    + (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? " · VPN" : "");
         } catch (RuntimeException e) {
             return c.getString(R.string.net_unknown);
         }
@@ -68,10 +54,10 @@ final class NetworkCheck {
             current.observe(a);
             return;
         }
-        Dialogs.Builder dialog = Dialogs.builder(a).setTitle(R.string.net_check)
+        AlertDialog.Builder dialog = new AlertDialog.Builder(a).setTitle(R.string.net_check)
                 .setNegativeButton(android.R.string.cancel, null);
         if (current != null && current.device == device) {
-            selectable(dialog.setMessage(a.getString(R.string.net_previous, current.unseen)).show());
+            dialog.setMessage(a.getString(R.string.net_previous, current.unseen)).show();
             current = null;
             return;
         }
@@ -84,7 +70,7 @@ final class NetworkCheck {
     }
 
     private void observe(Activity a) {
-        Dialogs.Modal dialog = Dialogs.builder(a).setTitle(R.string.net_check)
+        AlertDialog dialog = new AlertDialog.Builder(a).setTitle(R.string.net_check)
                 .setMessage(host(a) + a.getString(R.string.net_in_progress, device.system))
                 .setPositiveButton(android.R.string.ok, null).show();
         dialog.setOwnerActivity(a);
@@ -114,20 +100,14 @@ final class NetworkCheck {
         }, "guest network check").start();
     }
 
-    private static void selectable(Dialogs.Modal dialog) {
-        android.widget.TextView text = dialog.findViewById(android.R.id.message);
-        if (text != null) text.setTextIsSelectable(true);
-    }
-
     private void finish(String message) {
         boolean shown = false;
-        for (WeakReference<Dialogs.Modal> ref : dialogs) {
-            Dialogs.Modal dialog = ref.get();
+        for (WeakReference<AlertDialog> ref : dialogs) {
+            AlertDialog dialog = ref.get();
             if (dialog == null || !dialog.isShowing()) continue;
             Activity a = dialog.getOwnerActivity();
             if (a == null || a.isDestroyed() || a.isFinishing()) continue;
             dialog.setMessage(message);
-            selectable(dialog);
             shown = true;
         }
         dialogs.clear();

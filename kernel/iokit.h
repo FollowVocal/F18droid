@@ -26,6 +26,12 @@ bool serve(mig::Kobj kind, const mig::Request& rq, mig::ReplySpec& out);
 // the registry (an IOMedia with that BSD name)? Gives its device number.
 bool disk_node(const char* name, bool* raw, uint32_t* rdev);
 
+// Reads a little-endian 32-bit integer property from an IODeviceTree node in the loaded
+// registry (e.g. node "defaults", property "kern.max_task_pmem"); fallback when the node
+// or property is absent or not a 4-byte data/number value. The registry is loaded before
+// guest processes fork, so this is safe from any guest syscall context afterwards.
+uint32_t device_tree_u32(const char* node, const char* prop, uint32_t fallback);
+
 // iokit_user_client_trap(connect, index, p1..p6): a[0] is the connection's name.
 uint64_t user_client_trap(const uint64_t* a);
 
@@ -38,9 +44,5 @@ void reset_after_fork();
 
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();
-
-// Override the platform serial number (IOPlatformSerialNumber and DeviceTree serial-number)
-// reported by IOKit. Empty or null keeps the registry's default.
-void set_serial(const char* serial);
 
 }  // namespace idroid::iokit

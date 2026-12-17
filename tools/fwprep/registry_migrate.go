@@ -114,14 +114,75 @@ func maxRegistryID(v value) uint64 {
 	return uint64(maxID)
 }
 
+// setRootIOKitBuildVersion sets the root node's IOKitBuildVersion in a decoded registry,
+// preserving every other property.
+func setRootIOKitBuildVersion(v value, version string) {
+	root, _, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	props, i := root.get("props")
+	if pd, ok := props.(vDict); ok {
+		pd.set("IOKitBuildVersion", vStr(version))
+		root.set("props", pd)
+		return
+	}
+	if i >= 0 {
+		root.set("props", vDict{{"IOKitBuildVersion", vStr(version)}})
+	}
+}
+
+// migrateRegistryVersion updates the OS version metadata of a version 7 registry in place
+// when its retained DeviceTree is gone: IOKitBuildVersion (the upstream default for a
+// default/legacy root, the verified Darwin release for a target) and the identity's OS
+// version fields (or removes the identity for the default/legacy state). Every other registry
+// entry is kept. Unknown/invalid states return rv.err before touching any file, and a failed
+// commit restores the previous files so a retry is safe. Without a retained tree the root
+// model cannot be re-read; this port supports iPhone14,7 only, so the phone defaults apply.
+func migrateRegistryVersion(root, dir string, rv rootVersion) error {
+	if rv.err != nil {
+		return rv.err
+	}
+	snaps, err := snapshotVersionFiles(dir)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error { snaps.restore(); return err }
+	v, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		return fail(err)
+	}
+	setRootIOKitBuildVersion(v, iokitBuildVersionForState(rv))
+	if err := applyIdentityForMigration(dir, rv); err != nil {
+		return fail(err)
+	}
+	if err := writeVersionFile(filepath.Join(dir, registryFile), serializeRegistry(v)); err != nil {
+		return fail(err)
+	}
+	if err := writeVersionFile(filepath.Join(dir, registryStamp), []byte(registryVersion)); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
 // Legacy local IPSW installs only have the generated registry. Replace or add the
 // battery service and add the motion sensors' and the ringer's services under AppleARMPE
-// while preserving every other registry entry.
-func migrateRegistry(dir string) error {
+// while preserving every other registry entry. The OS version metadata is updated to the
+// resolved firmware state as well (unknown/invalid states fail before any write; a failed
+// commit restores the previous files).
+func migrateRegistry(root, dir string, rv rootVersion) error {
+	if rv.err != nil {
+		return rv.err
+	}
+	snaps, err := snapshotVersionFiles(dir)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error { snaps.restore(); return err }
 	path := filepath.Join(dir, registryFile)
 	v, err := readRegistry(path)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	_, children, _ := registryNodes(v)
 	for _, child := range children {
@@ -141,7 +202,7 @@ func migrateRegistry(dir string) error {
 				entryID, _ := node.get("id")
 				id, ok := entryID.(vNum)
 				if !ok {
-					return fmt.Errorf("invalid battery registry ID")
+					return fail(fmt.Errorf("invalid battery registry ID"))
 				}
 				services[i] = nodeValue(batteryService(&ids{uint64(id)}))
 				battery = true
@@ -159,10 +220,19 @@ func migrateRegistry(dir string) error {
 		// The children key already exists on the parsed node.
 		platform.set("children", services)
 		singleFramebufferLayer(v)
-		addBacklightControl(v, next)
-		return writeRegistryAndStamp(dir, v, registryVersion)
+		setRootIOKitBuildVersion(v, iokitBuildVersionForState(rv))
+		if err := applyIdentityForMigration(dir, rv); err != nil {
+			return fail(err)
+		}
+		if err := writeVersionFile(path, serializeRegistry(v)); err != nil {
+			return fail(err)
+		}
+		if err := writeVersionFile(filepath.Join(dir, registryStamp), []byte(registryVersion)); err != nil {
+			return fail(err)
+		}
+		return nil
 	}
-	return fmt.Errorf("registry has no AppleARMPE node")
+	return fail(fmt.Errorf("registry has no AppleARMPE node"))
 }
 
 // singleFramebufferLayer gives every framebuffer service in the registry the one full-frame
@@ -203,30 +273,4 @@ func readRegistry(path string) (value, error) {
 		return nil, fmt.Errorf("invalid registry root")
 	}
 	return v, nil
-}
-
-// Old phone roots can lack the separate DeviceTree file. Their registry still
-// holds the panel properties needed by backlightService.
-func addBacklightControl(v value, next *ids) {
-	node, children, ok := registryNodes(v)
-	if !ok {
-		return
-	}
-	if name, _ := node.get("name"); name == vStr("backlight") {
-		for _, child := range children {
-			service, _, _ := registryNodes(child)
-			if class, _ := service.get("class"); class == vStr("AppleARMBacklight") {
-				return
-			}
-		}
-		props, _ := node.get("props")
-		if d, ok := props.(vDict); ok {
-			service := backlightService(&regNode{props: d}, next)
-			node.set("children", append(children, nodeValue(service)))
-		}
-		return
-	}
-	for _, child := range children {
-		addBacklightControl(child, next)
-	}
 }

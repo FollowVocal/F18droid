@@ -1,118 +1,81 @@
-# Known issues
+# Known Issues — F18droid v0.1.0 Alpha 1 (R114 / 378 source)
 
-Read this before reporting. Please don't open a new issue for what is listed here; if you have
-something new about one, add it with your logs to the issue named.
+This is an early alpha source candidate. The list below separates verified facts from
+known limits and unverified areas.
 
-## First boot stuck (v0.1)
+## Verified scope (not a general compatibility claim)
 
-On v0.1, a boot that stays on the Apple logo or "Starting iOS for the first time" has three known
-causes, all fixed in [v0.2](https://github.com/tiann/iDroid/releases/tag/v0.2):
+- **One verified device family/configuration:** OPPO PMX110 on Android 17, using the
+  owner's R114/378 test build. On that device the owner confirmed the real iOS Home
+  Screen, Settings and Safari start page rendered correctly, and accepted R114 as the
+  stable rendering baseline.
+- **In-place upgrade evidence only:** the available R113 → R114 evidence is an in-place
+  upgrade on that same device; existing Guest data was retained during validation.
+- **No broad test matrix:** other Android versions, other SoCs/GPUs, other OEM skins and
+  fresh-install / cold-start scenarios have not been fully accepted.
 
-- on Adreno GPUs, backboardd aborted with `Metal failed to build render pipeline` (`luma_boost_lph`,
-  which needs `VK_EXT_attachment_feedback_loop_layout`): #2;
-- the first boot of a new system waited for a daemon v0.1 had removed: #43;
-- iconservicesagent crashed, so the Home Screen had no icons: #6.
+## Not yet verified (do not assume support)
 
-**Uninstall v0.1 first**, then install the latest release and let it download and prepare the
-firmware again: a system v0.1 prepared does not get the fixes.
+- Fresh installation on a clean device, including first-run firmware preparation and
+  first boot.
+- Cold-start timing and first-boot stability on a clean device.
+- Devices other than the verified OPPO PMX110 / Android 17 configuration, including
+  Qualcomm Adreno, ARM Mali, MediaTek and PowerVR variants.
+- Wide application compatibility, background behaviour, long-run stability, thermal and
+  memory pressure, and multi-user / multi-instance use.
+- Android versions below the upstream requirements; the GPU host is intended for Android
+  11+ and the general app baseline follows the upstream project requirements.
+- Any feature or device not explicitly listed as verified above.
+- Turnip / libadrenotools alternate-driver builds: these are optional upstream targets
+  listed in `gpu/sources.lock`, but they were **not** included in the R114 APK and are
+  not validated here.
 
-## Fixed in v0.5
+## Known GPU / rendering / startup limits
 
-Seen on v0.4 and fixed in [v0.5](https://github.com/tiann/iDroid/releases/tag/v0.5), which installs
-over it and keeps the iOS system; these need no new issue:
+- The GPU path depends on the device Vulkan driver meeting metal2vulkan's feature floor.
+  Devices below the floor may fall back to CPU rendering or fail to start the GPU host.
+- The GPU stack is a work-in-progress paravirtual Metal path (`reims-vgpu` +
+  `metal2vulkan`); driver-specific failures, shader translation gaps, swapchain/display
+  synchronization issues and app-specific rendering artefacts remain possible.
+- R114 restores the pre-R105/R90 baseline GPU behaviour. R111/R112 experimental GPU
+  patches are **not** part of this baseline and are not merged here.
+- Boot time on the verified device is still long; first boot and clean-start timings are
+  not claimed and should not be generalized.
+- Some apps or system surfaces may show black frames, missing content, incorrect colours
+  or instability; the verified Home Screen / Settings / Safari start page result does not
+  imply general app compatibility.
+- Existing device data must not be assumed portable between signing identities, package
+  names or baselines. Closed-alpha device testing must not wipe existing Guest data
+  without explicit owner authorization.
 
-- **Safari's page stays black or white, or freezes after its first frame**, while Safari's own bar
-  still answers: `com.apple.WebKit.GPU` aborted on a `TwoPlaneBlend` pipeline the GPU host refused
-  (#113, #294). #152 draws those blends in the shader.
-- **The boot stays on the Apple logo**, every Control widget trapping: #342, fixed by #356.
-- **The screen freezes a second after the Home Screen shows** on the Adreno 740, with the phone
-  getting hot: #367, fixed by #396.
-- **No sound from music, videos or ringtones**: #491.
-- **An IPA whose `Info.plist` is an XML property list is refused** as having no bundle identifier:
-  #208, fixed by #336.
-- **Flutter apps open to a black screen**: #341.
+## Source / packaging notes
 
-The rest of what v0.5 fixed and brought (haptics, the motion sensors, Home from Android's Back) is
-in [its notes](https://github.com/tiann/iDroid/releases/tag/v0.5).
+- The repository contains **no APK**, no firmware and no Apple system image. No public
+  APK download or GitHub Release is provided.
+- `third_party/reims-vgpu/` is a patched working snapshot. The patch series is in
+  `gpu/patches/reims-vgpu/`; re-applying patches to a newer upstream commit is not
+  guaranteed to apply cleanly without review.
+- `third_party/metal2vulkan/Cargo.lock` is included even though upstream ignores
+  `Cargo.lock`; it records the R114 dependency resolution and is not a claim that future
+  `cargo update` runs are forbidden.
+- The public-source check for this repository is a static completeness check, not a full
+  reproducible-build certification.
 
-Still open in v0.5 and on `main`:
+## Legal / rights notes
 
-- **iOS shows Wi-Fi off and no cellular service.** iOS reaches the Internet through Android's
-  connection whatever these show (#96): try a page in Safari. iOS has no cellular modem; showing
-  Android's Wi-Fi in iOS is #235.
-- **No network in some apps, or in all of iOS**: #210.
-- **Photos draws a photo black at full size** (its thumbnail draws): #193.
-- **A large Unity game (星布谷地, `PetitPlanet`) opens, shows its notice and logs in, then cannot
-  download its data.** Its download is libcurl's `getaddrinfo()`, which #210 breaks; the game's own
-  `Player.log` says `error=No Internet Connection` for its first API call, and the JIGUANG SDK it
-  ships repeats `DNS request failed`. Login itself works because it goes through Network.framework.
-  While the game is up its UI runs at about 10 fps (the completion wait, #671), and `audiomxd`
-  asserts `waveform is not loaded` when the game asks for its audio.
-- **Android's navigation gestures get in the way of iOS's** swipe up from the bottom and its
-  swipes down from the top: #87. For the Home Screen, v0.5 takes a Back gesture from the right
-  edge of the screen, or the Back button. A swipe an iOS app takes from the right edge itself
-  (Safari's forward) does not reach it for that.
+See `docs/THIRD-PARTY-RIGHTS.md` and `THIRD-PARTY-NOTICES.md`. In particular:
 
-## How long it takes
-
-On the test phone (Adreno 840), preparing the firmware takes about two minutes after the download,
-and the first boot reaches the Home Screen in about 40 seconds; later boots take under a minute. A
-first boot still short of the Home Screen after several minutes is stuck, not loading: report it
-with the logs.
-
-## What a device needs
-
-The first-run guide checks these; a device with a red item cannot run iDroid for now, and needs
-no issue.
-
-| Requirement | Notes |
-| --- | --- |
-| LSE atomics | Older cores such as Cortex-A73/A53 (the Snapdragon 685's) lack them and **will not be supported**: iOS has about a million of these instructions, and doing them in software would make it too slow (#17). |
-| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI). Linux 4.19+ where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
-| 6 GB of memory for iOS, 8 GB recommended | The guide lets you continue with less. Support for 4 GB is experimental. Enable memory expansion if available. Android may stop iOS when memory runs low. |
-| 50 GB of free storage | |
-
-Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that requirement in
-[v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3) (#20).
-
-## GPU
-
-A device whose GPU cannot draw for iOS is not supported: the setup guide stops at its GPU
-step. CPU rendering can be chosen there. It is slow: animations and scrolling stutter, and
-some screens and apps do not draw correctly. That is expected, and reports of it are not
-looked into. Earlier versions drew on the CPU there without asking.
-
-Android 10 is among those devices: the GPU host and its Vulkan library need Android 11 or
-later, independent of the Linux kernel version.
-
-| GPU | State |
-| --- | --- |
-| Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. The Adreno 740 (Snapdragon 8 Gen 2), whose Qualcomm driver is below the floor, draws through Mesa's Turnip, which the package carries ([docs/gpu/adreno-740-turnip.md](docs/gpu/adreno-740-turnip.md)). Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
-| Mali | GPU rendering has been tested on Mali-G715 (Pixel 9a and Pixel 9 Pro XL), Mali-G2 Ultra NX (Dimensity 9600 Pro), Mali-G925-Immortalis (Xiaomi 15S Pro), and Mali-G615 MC6 (motorola edge 60 pro, driver r44p1; with the main-branch floor and camera patches the GPU draws and runs without `ERROR_DEVICE_LOST`, #28). Drivers without `VK_EXT_robustness2::nullDescriptor` use guarded texture accesses (#103, #541). `logicOp` and `dualSrcBlend` are optional too: a driver without them is above the floor where it meets the rest of it, and only a pipeline that asks for another logic operation, or whose fragment function declares a second colour output (`[[color(0), index(1)]]`), whether or not a blend reads it, is refused (#28). On Mali-G615 the missing `dualSrcBlend` refuses backboardd's `fixed_frag_lph_cph` pipeline, which restarts iOS when an app is killed from the guest's multitasking view (#472). |
-| PowerVR | Supported on the C-Series (driver 26.1, tested on the Pixel 11 Pro XL) and the D-Series (DXT-48-1536 MC1, driver 26.1, tested on the Pixel 10 Pro, [docs/gpu/powervr.md](docs/gpu/powervr.md)): `shaderOutputViewportIndex` is optional (#21) and `BGRA8Unorm` storage goes through an RGBA8 view (#121). A screen opened for the first time can still stall while the driver compiles its pipelines; the pipeline cache (#22) spares the next time. Tracked in #16. |
-
-One PowerVR D-Series limitation is known and accepted (#663): a shader that takes a derivative
-(or an implicit texture LOD) of a color it fetched from the framebuffer can draw a wrong pixel
-along a triangle's edge. Such a device reports `shaderTileImageReadFromHelperInvocation` false,
-so the on-chip tile read (`VK_EXT_shader_tile_image`) returns Vulkan's *poison* in an edge's
-helper lane, where the slower sampled path would read the correct texel. A plain
-`[[color(n)]]` fetch that does not feed a derivative is unaffected; the fault needs that
-narrow shader shape and a triangle edge in the same pixel.
-
-That is the case when the guide's "Graphics" item says the GPU cannot draw for iOS. To ask for a
-GPU, give its tracking issue a 👍 or write in
-[Discussions](https://github.com/tiann/iDroid/discussions/categories/ideas), rather than opening
-an issue.
-
-## The signing key
-
-The project's signing key stays private: any APK signed with it installs as an update over the
-official app. Sign your own builds with your own key and package name
-([TRADEMARKS.md](TRADEMARKS.md)); the official app's logs need no rebuild (#57).
-
-## How to report
-
-Long-press iDroid's icon → **Settings** → **Share logs**, after the problem and before opening the
-app again (each boot overwrites the log), and attach the ZIP file to a
-[bug report](https://github.com/tiann/iDroid/issues/new/choose). A report without logs is closed
-at once; reply to it with them and it is reopened.
+- The app icon and boot artwork (6 PNG files) are stated by the owner to be AI-generated;
+  exact generation tool/terms and whether any third-party input was used are not recorded
+  in this repository and should be documented by the owner if needed.
+- Upstream iDroid names/pictures are reserved by upstream `TRADEMARKS.md`. The guest
+  installer build path now uses `assets/f18droid-installer-logo.svg`; the upstream
+  website source under `site/` and the generated upstream web SVGs under `assets/` are
+  retained for attribution/reference and are not deployed or used as F18droid branding.
+- Historical activation/compatibility code inherited from upstream is retained as part of
+  the R114 baseline and is not modified by this source release. GPL does not resolve
+  separate third-party/Apple terms or legal restrictions; see
+  `docs/THIRD-PARTY-RIGHTS.md` for the file-level inventory and the need for owner/legal
+  review before distributing binaries.
+- AI-generated or upstream materials do not imply any endorsement by Apple, Google or the
+  upstream iDroid project.

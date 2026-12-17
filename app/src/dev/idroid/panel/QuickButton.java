@@ -36,7 +36,6 @@ final class QuickButton extends FrameLayout {
         button = new ImageButton(context);
         button.setBackground(background);
         button.setImageResource(R.drawable.nav_assist);
-        button.setColorFilter(context.getColor(R.color.text_primary));
         button.setScaleType(ImageButton.ScaleType.CENTER);
         button.setContentDescription(context.getString(R.string.nav_title));
         button.setOnClickListener(v -> show.run());
@@ -47,7 +46,7 @@ final class QuickButton extends FrameLayout {
     }
 
     void attach(ViewGroup parent) {
-        // 和 iPad 缩放按钮一样，第一指所在的视图接收整组手势，防止第二指抢走触摸。
+        // 和其他浮层一样，第一指所在的视图接收整组手势，防止第二指抢走触摸。
         parent.setMotionEventSplittingEnabled(false);
         setMotionEventSplittingEnabled(false);
         int fill = ViewGroup.LayoutParams.MATCH_PARENT;

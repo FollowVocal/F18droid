@@ -217,12 +217,6 @@ var added = map[string][]kv{
 		// iBoot writes the panel's UI scale here (3: @3x, 390 x 844 points on this panel);
 		// MobileGestalt's main-screen-scale and with it every UIKit size come from it.
 		{"display-scale", vData(u32(3))},
-	},
-}
-
-// The phone's alone, set by buildRegistry for the phone's tree.
-var phoneAdded = map[string][]kv{
-	"chosen": {
 		// The fuse state iBoot reports. The template has zeros; this is a production-fused
 		// device that has been demoted (certificate production/secure, effective AP
 		// production status 0). It is the closest real state to this environment, where
@@ -238,40 +232,6 @@ var phoneAdded = map[string][]kv{
 		{"effective-security-mode-sep", vData(u32(1))},
 	},
 }
-
-// What differs on a watch (Watch7,1: S9, board 8): the chip, and a panel at @2x. Set by
-// buildRegistry for the tree it is given. The watch's tree keeps the fuse state its template has:
-// the phone's stands in for an activation a phone needs before SpringBoard shows its Home Screen,
-// and nothing of a watch's boot here was found to need one (its setup is pairing, which the
-// firmware's own ForceNoBuddy leaves out: data.go).
-var watchFills = map[string][]byte{
-	"chip-id":                 u32(0x8310),
-	"board-id":                u32(0x08),
-	"regulatory-model-number": []byte("A2978\x00"),
-}
-var watchAdded = map[string][]kv{
-	"chosen": {{"display-scale", vData(u32(2))}},
-}
-
-// What differs on an iPad (iPad14,1, the iPad mini of the 6th generation, Wi-Fi: the phone's
-// chip on board 4): what iBoot would fill in of its own, and a panel at @2x. Its fuse state
-// is the phone's, for the phone's reason: it has SpringBoard, and an activation to be past.
-var padFills = map[string][]byte{
-	"serial-number":           []byte("F2LXJ0NN0J31\x00"),
-	"mlb-serial-number":       []byte("C07J31000000000AB\x00"),
-	"region-info":             []byte("LL/A\x00"),
-	"model-number":            []byte("MK7M3\x00"),
-	"regulatory-model-number": []byte("A2567\x00"),
-	"board-id":                u32(0x04),
-}
-
-func padAdded() map[string][]kv {
-	chosen := append([]kv{}, phoneAdded["chosen"]...)
-	return map[string][]kv{"chosen": append(chosen, kv{"display-scale", vData(u32(2))})}
-}
-
-var deviceFills map[string][]byte
-var deviceAdded map[string][]kv
 
 // Nodes left out: hardware whose absence the system handles (xART: no gigalocker, no SEP
 // object storage).
@@ -294,9 +254,7 @@ func dtToNodes(n *dtNode, id *ids) *regNode {
 	var props vDict
 	for _, p := range n.props {
 		if p.placeholder {
-			if f, ok := deviceFills[p.name]; ok {
-				props.set(p.name, vData(f))
-			} else if f, ok := fills[p.name]; ok {
+			if f, ok := fills[p.name]; ok {
 				props.set(p.name, vData(f))
 			}
 			continue
@@ -308,9 +266,6 @@ func dtToNodes(n *dtNode, id *ids) *regNode {
 		name = cstr(v)
 	}
 	for _, e := range added[name] {
-		props.set(e.k, e.v)
-	}
-	for _, e := range deviceAdded[name] {
 		props.set(e.k, e.v)
 	}
 	r := &regNode{name: name, class: "IOService", chain: []string{"IOService", "IORegistryEntry", "OSObject"},
@@ -375,16 +330,14 @@ func cameraServices(id *ids) []*regNode {
 }
 
 func buildRegistry(dt *dtNode, camera bool) *regNode {
+	return buildRegistryWithVersion(dt, camera, defaultIOKitBuildVersion)
+}
+
+// buildRegistryWithVersion is buildRegistry with the target firmware's IOKitBuildVersion.
+// A root-aware caller (writeRegistry) passes the firmware's verified version; makeRegistry
+// and the tests of the registry shape use the upstream default through buildRegistry.
+func buildRegistryWithVersion(dt *dtNode, camera bool, ioKitBuildVersion string) *regNode {
 	id := &ids{0x100000100}
-	deviceFills, deviceAdded = nil, phoneAdded
-	m, _ := dt.prop("model")
-	watch := strings.HasPrefix(cstr(m), "Watch")
-	if watch {
-		deviceFills, deviceAdded = watchFills, watchAdded
-	}
-	if strings.HasPrefix(cstr(m), "iPad") {
-		deviceFills, deviceAdded = padFills, padAdded()
-	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
 	// a published service sends its clients down the hardware path.
@@ -465,12 +418,8 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// and volume buttons, keys of the consumer page.
 	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
-	// The motion sensors: the phone's (a watch's are not fed by anything yet).
-	if !watch {
-		services = append(services, stylusService(id))
-		services = append(services, motionServices(id)...)
-		services = append(services, ringerService(id))
-	}
+	services = append(services, motionServices(id)...)
+	services = append(services, ringerService(id))
 
 	services = append(services, batteryService(id))
 
@@ -522,9 +471,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
 				{"IOMFBNumLayers", framebufferLayers()}}})
 	}
-	// On the OLED phone the same interface is a virtual control, not a claim
-	// about the physical panel. Without it CoreBrightness ignores slider changes.
-	if node := find(tree, "backlight"); node != nil && (lcd(dt) || strings.HasPrefix(cstr(m), "iPhone")) {
+	if node := find(tree, "backlight"); node != nil && lcd(dt) {
 		node.children = append(node.children, backlightService(node, id))
 	}
 	// The platform expert is named after the board and carries the device tree root's model
@@ -544,7 +491,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 			{"IOPolledInterface", vStr("")}},
 		children: services}
 	return &regNode{name: "Root", class: "IORegistryEntry", chain: []string{"IORegistryEntry", "OSObject"}, planes: 3,
-		id: 0x100000100 - 1, props: vDict{{"IOKitBuildVersion", vStr("Darwin Kernel Version 27.2.0")},
+		id: 0x100000100 - 1, props: vDict{{"IOKitBuildVersion", vStr(ioKitBuildVersion)},
 			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(2)},
 			{"IORegistryPlanes", vDict{{"IOService", vStr("IOService")}, {"IODeviceTree", vStr("IODeviceTree")}}}},
 		children: []*regNode{platform, tree}}
@@ -561,9 +508,9 @@ func framebufferLayers() value {
 
 // powerd matches this IOPMPowerSource. The kernel overlays one host reading per
 // request. Capacities are in mAh, except CurrentCapacity and MaxCapacity (percent).
-// lcd says whether the tree's panel is lit from behind (an iPad mini's), not one whose
-// pixels light themselves (the phone's, the watch's): its backlight node has the table of
-// the backlight's current, which only such a panel has.
+// lcd says whether the tree's panel is lit from behind, not one whose pixels light
+// themselves (the phone's): its backlight node has the table of the backlight's current,
+// which only such a panel has.
 func lcd(dt *dtNode) bool {
 	for _, c := range dt.children {
 		if n, _ := c.prop("name"); cstr(n) == "backlight" {
@@ -581,7 +528,7 @@ func lcd(dt *dtNode) bool {
 // where nobody serves it; SpringBoard's watchdog on the backlight ends it meanwhile. The
 // driver says the range of its brightness and its panel's calibration, which a real one
 // reads from the panel; here it is the product's own range, which the tree has (16.16
-// fixed-point nits). The slider position travels on the panel link.
+// fixed-point nits). The brightness set goes nowhere: the host's screen has its own.
 func backlightService(node *regNode, id *ids) *regNode {
 	fixed := func(name string) uint64 {
 		if v, _ := node.props.get(name); v != nil {
@@ -656,17 +603,6 @@ func hidService(id *ids, name, product string, page, usage uint64, extra vDict) 
 // itself, as locationd looks it up: device motion on Apple's motion page (whose latest sample
 // locationd reads through IOHIDLib's FastPath) and the sensor page's device orientation. All
 // fed by the host's sensors.
-// Apple Pencil stylus digitizer service (HID Digitizers page 0x0D, Stylus 0x20 / Pen 0x02).
-func stylusService(id *ids) *regNode {
-	return hidService(id, "stylus", "Apple Pencil", 0x0D, 0x20, vDict{
-		{"DisplayIntegrated", vBool(true)},
-		{"DeviceUsagePairs", vArray{
-			vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x20)}},
-			vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x02)}},
-		}},
-	})
-}
-
 func motionServices(id *ids) []*regNode {
 	return []*regNode{hidService(id, "accel", "Accelerometer", 0xFF00, 0x03, nil),
 		hidService(id, "gyro", "Gyro", 0xFF00, 0x09, nil),
@@ -772,41 +708,14 @@ func makeRegistry(devicetree, out string, camera bool) error {
 	if err != nil {
 		return err
 	}
-	var reg *regNode
-	if isMacTree(dt) {
-		reg = buildMacRegistry(dt)
-	} else {
-		reg = buildRegistry(dt, camera)
-	}
+	reg := buildRegistry(dt, camera)
 	return os.WriteFile(out, serializeRegistry(nodeValue(reg)), 0o644)
 }
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
-// next boot (refreshRegistry).
+// next boot (refreshRegistry). 8: the root's IOKitBuildVersion follows the verified
+// firmware version (and a phone root's identity carries its OS version metadata).
 const registryVersion = "8\n"
-
-// The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
-// the watches' registries again and leaves the phones' (which keep no tree to make one from
-// where an older fwprep installed them).
-const watchRegistryVersion = "3.2\n"
-
-// The same for macOS roots.
-const macRegistryVersion = "mac-5\n"
-
-// And of an iPad's tree.
-const padRegistryVersion = "2\n"
-
-// stampFor is the version a registry made from this tree is stamped with.
-func stampFor(dt *dtNode) string {
-	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
-		return watchRegistryVersion
-	} else if strings.HasPrefix(cstr(m), "Mac") {
-		return macRegistryVersion
-	} else if strings.HasPrefix(cstr(m), "iPad") {
-		return padRegistryVersion
-	}
-	return registryVersion
-}
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
@@ -817,30 +726,152 @@ const (
 	registryTree  = "DeviceTree"
 )
 
+// fileSnapshot is one version-bearing file before a commit, so a failed multi-file update
+// can restore the previous consistent state before returning the error.
+type fileSnapshot struct {
+	path   string
+	data   []byte
+	exists bool
+}
+
+func snapshotFile(path string) (fileSnapshot, error) {
+	b, err := os.ReadFile(path)
+	if err == nil {
+		return fileSnapshot{path: path, data: b, exists: true}, nil
+	}
+	if os.IsNotExist(err) {
+		return fileSnapshot{path: path}, nil
+	}
+	return fileSnapshot{}, err
+}
+
+// restore puts the file back as it was, using writeFileAtomic (not versionWriteFile, so a
+// test's injected write fault cannot disable recovery).
+func (s fileSnapshot) restore() {
+	if s.exists {
+		_ = writeFileAtomic(s.path, s.data)
+		return
+	}
+	_ = os.Remove(s.path)
+}
+
+type versionSnapshots struct{ identity, registry, stamp fileSnapshot }
+
+func snapshotVersionFiles(dir string) (versionSnapshots, error) {
+	var s versionSnapshots
+	var err error
+	if s.identity, err = snapshotFile(identityPath(dir)); err != nil {
+		return s, err
+	}
+	if s.registry, err = snapshotFile(filepath.Join(dir, registryFile)); err != nil {
+		return s, err
+	}
+	if s.stamp, err = snapshotFile(filepath.Join(dir, registryStamp)); err != nil {
+		return s, err
+	}
+	return s, nil
+}
+
+func (s versionSnapshots) restore() {
+	s.identity.restore()
+	s.registry.restore()
+	s.stamp.restore()
+}
+
+// versionMetadataMatches reports whether the root's existing registry and identity already
+// carry the version metadata rv calls for. It catches a commit cut short after the stamp
+// became current (e.g. an externally damaged file) and drives repair without rebuilding.
+// The detailed parser/validator is verifyVersionMetadata (verify.go), shared with the boot
+// guard's `fwprep verify` command.
+func versionMetadataMatches(dir string, rv rootVersion) bool {
+	return verifyVersionMetadata(dir, rv) == nil
+}
+
+// commitVersionMetadata updates an existing registry's root IOKitBuildVersion and the
+// identity's version fields (or removes the identity for the default/legacy state) without
+// rebuilding the registry. It is used for tree-less migration and consistency repair, and
+// restores the previous files on any failure so a retry starts from a consistent state.
+func commitVersionMetadata(dir string, rv rootVersion) error {
+	snaps, err := snapshotVersionFiles(dir)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error { snaps.restore(); return err }
+	v, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		return fail(err)
+	}
+	setRootIOKitBuildVersion(v, iokitBuildVersionForState(rv))
+	if err := applyIdentityForMigration(dir, rv); err != nil {
+		return fail(err)
+	}
+	if err := writeVersionFile(filepath.Join(dir, registryFile), serializeRegistry(v)); err != nil {
+		return fail(err)
+	}
+	if err := writeVersionFile(filepath.Join(dir, registryStamp), []byte(registryVersion)); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
 // refreshRegistry makes the root's registry again when an older fwprep made it, or when
 // registry.bin is missing or corrupt (e.g. zero-filled after a host crash while its tiny
-// stamp survived): from the kept device tree, from a downloaded tree, or by updating the
-// battery service in place.
+// stamp survived): from the kept device tree, from a downloaded tree, or by updating existing
+// metadata in place. Without an explicit device profile, unknown/invalid version materials
+// keep existing metadata: a stale stamp is an error (retry when the materials are repaired),
+// while an already-current registry is left alone.
 func refreshRegistry(root, tree string) (bool, error) {
+	return refreshRegistryFor(root, tree, "")
+}
+
+// refreshRegistryFor is refreshRegistry with the explicitly selected device profile ("" if
+// unknown). With a profile, abnormal version materials always return an error, even when the
+// registry's stamp is current.
+func refreshRegistryFor(root, tree, profile string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
-	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
-	if err != nil && !os.IsNotExist(err) {
-		return false, err
+	stamp, stampErr := os.ReadFile(filepath.Join(dir, registryStamp))
+	if stampErr != nil && !os.IsNotExist(stampErr) {
+		return false, stampErr
 	}
 	_, regErr := readRegistry(filepath.Join(dir, registryFile))
 	regOK := regErr == nil
 	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
+	rv := resolveRootVersion(root, dir, profile)
+	if rv.err != nil && profile != "" {
+		return false, rv.err
+	}
+	current := regOK && stampErr == nil && string(stamp) == registryVersion
 	if keptErr == nil {
-		if regOK && string(stamp) == stampFor(dt) {
+		if current {
+			if rv.err != nil {
+				fmt.Fprintln(os.Stderr, "fwprep: keeping existing version metadata:", rv.err)
+				return false, nil // unknown/invalid materials: preserve existing metadata
+			}
+			if versionMetadataMatches(dir, rv) {
+				return false, nil
+			}
+			return true, commitVersionMetadata(dir, rv)
+		}
+		if rv.err != nil {
+			return false, rv.err // stale stamp, cannot resolve version: leave existing files, retry later
+		}
+		return true, writeRegistry(root, dir, dt, nil, profile)
+	}
+	if current {
+		if rv.err != nil {
+			fmt.Fprintln(os.Stderr, "fwprep: keeping existing version metadata:", rv.err)
 			return false, nil
 		}
-		return true, writeRegistry(dir, dt, nil)
-	}
-	if regOK && err == nil && string(stamp) == registryVersion {
-		return false, nil
+		if versionMetadataMatches(dir, rv) {
+			return false, nil
+		}
+		return true, commitVersionMetadata(dir, rv)
 	}
 	if tree != "" {
-		return true, installRegistry(root, tree)
+		if rv.err != nil {
+			return false, rv.err
+		}
+		return true, installRegistryFor(root, tree, profile)
 	}
 	if !os.IsNotExist(keptErr) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
@@ -848,44 +879,115 @@ func refreshRegistry(root, tree string) (bool, error) {
 	if !regOK {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
+	if rv.err != nil {
+		return false, rv.err
+	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n":
-		return true, migrateRegistry(dir)
+	case "7\n":
+		// Version 7 roots without their retained tree only need the version metadata
+		// updated in place; everything else the registry holds is kept.
+		return true, migrateRegistryVersion(root, dir, rv)
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n":
+		return true, migrateRegistry(root, dir, rv)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
 	}
 }
 
 // installRegistry makes the root's registry from the device tree, and keeps the tree and
-// the version beside it.
-func installRegistry(root, tree string) error {
+// the version beside it. It is the profile-less wrapper used by tests and host tools.
+func installRegistry(root, tree string) error { return installRegistryFor(root, tree, "") }
+
+// installRegistryFor makes the root's registry for a selected device profile ("" when
+// unknown). A selected profile's version materials are enforced: a mismatch or missing
+// SystemVersion fails instead of silently producing the iOS 27 defaults.
+func installRegistryFor(root, tree, profile string) error {
 	dt, raw, err := readDeviceTree(tree)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Join(root, registryDir)
+	// Resolve before creating anything: abnormal version materials on a selected profile
+	// (or an unknown/real-root invalid state) fail without touching the root.
+	if rv := resolveRootVersion(root, dir, profile); rv.err != nil {
+		return rv.err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return writeRegistry(dir, dt, raw)
+	return writeRegistry(root, dir, dt, raw, profile)
 }
 
-func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
-	if keepTree != nil {
-		if err := writeFileAtomic(filepath.Join(dir, registryTree), keepTree); err != nil {
-			return err
+// writeRegistry commits the retained tree (when given), the identity, the registry and the
+// version stamp for a root, restoring the previous version-bearing files if any write fails
+// so a retry is safe. It never deletes or rewrites an existing valid version configuration
+// when the root's SystemVersion is unknown/invalid; those states return an error up front.
+func writeRegistry(root, dir string, dt *dtNode, keepTree []byte, profile string) error {
+	model, _ := dt.prop("model")
+	if m := cstr(model); m != "" && m != phoneModel {
+		if profile != "" {
+			exp, ok := expectedForProfile(profile)
+			if !ok {
+				return fmt.Errorf("unknown device profile %q", profile)
+			}
+			if m != exp.model {
+				return fmt.Errorf("device profile %q expects model %s, device tree is %s", profile, exp.model, m)
+			}
 		}
+		// Non-phone roots keep the upstream path; this port supports iPhone14,7 only.
+		return writeNonPhoneRegistry(root, dir, dt, keepTree)
 	}
-	if err := writeIdentity(dir, dt); err != nil {
+	rv := resolveRootVersion(root, dir, profile)
+	if rv.err != nil {
+		return rv.err
+	}
+	snaps, err := snapshotVersionFiles(dir)
+	if err != nil {
 		return err
 	}
-	var reg *regNode
-	if isMacTree(dt) {
-		reg = buildMacRegistry(dt)
-	} else {
-		reg = buildRegistry(dt, false)
+	fail := func(err error) error { snaps.restore(); return err }
+	if keepTree != nil {
+		if err := writeFileAtomic(filepath.Join(dir, registryTree), keepTree); err != nil {
+			return fail(err)
+		}
 	}
-	return writeRegistryAndStamp(dir, nodeValue(reg), stampFor(dt))
+	if err := writeIdentity(root, dir, dt, rv); err != nil {
+		return fail(err)
+	}
+	reg := buildRegistryWithVersion(dt, false, iokitBuildVersionForState(rv))
+	if err := writeVersionFile(filepath.Join(dir, registryFile), serializeRegistry(nodeValue(reg))); err != nil {
+		return fail(err)
+	}
+	if err := writeVersionFile(filepath.Join(dir, registryStamp), []byte(registryVersion)); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
+// writeNonPhoneRegistry keeps the upstream non-phone path: old identity fields, default
+// IOKitBuildVersion, and the same safe commit/restore around the version-bearing files.
+func writeNonPhoneRegistry(root, dir string, dt *dtNode, keepTree []byte) error {
+	snaps, err := snapshotVersionFiles(dir)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error { snaps.restore(); return err }
+	if keepTree != nil {
+		if err := writeFileAtomic(filepath.Join(dir, registryTree), keepTree); err != nil {
+			return fail(err)
+		}
+	}
+	if err := writeNonPhoneIdentity(root, dir, dt); err != nil {
+		return fail(err)
+	}
+	reg := buildRegistryWithVersion(dt, false, defaultIOKitBuildVersion)
+	if err := writeVersionFile(filepath.Join(dir, registryFile), serializeRegistry(nodeValue(reg))); err != nil {
+		return fail(err)
+	}
+	if err := writeVersionFile(filepath.Join(dir, registryStamp), []byte(registryVersion)); err != nil {
+		return fail(err)
+	}
+	return nil
 }
 
 func writeRegistryAndStamp(dir string, v value, stamp string) error {
@@ -933,19 +1035,20 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 func registryCmd(args []string) error {
 	fl := flag.NewFlagSet("registry", flag.ExitOnError)
 	root := fl.String("root", "", "the root whose registry to make again if an older fwprep made it")
+	device := fl.String("device", "", "the selected device profile (e.g. iPhone14,7-ios18); pins the expected firmware version")
 	camera := fl.Bool("camera", false, "include the experimental D27 camera and preview scaler in an output registry")
 	fl.Parse(args)
 	if *root != "" {
 		if *camera || fl.NArg() > 1 {
 			usage()
 		}
-		made, err := refreshRegistry(*root, fl.Arg(0))
+		made, err := refreshRegistryFor(*root, fl.Arg(0), *device)
 		if made {
 			fmt.Println("registry: made again")
 		}
 		return err
 	}
-	if fl.NArg() != 2 {
+	if *device != "" || fl.NArg() != 2 {
 		usage()
 	}
 	return makeRegistry(fl.Arg(0), fl.Arg(1), *camera)

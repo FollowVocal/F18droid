@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -47,12 +46,7 @@ const (
 )
 
 type codePatch struct {
-	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
-	cpuApp      bool   // gate on the app's Metal device, not the window server's
-	always      bool   // apply privately on iOS with or without a GPU (alwaysFile), with cpuSubcache
-	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
-	alsoPad     bool   // the same target verified in padCacheUUID
 	addr        uint64
 	expect      []uint32
 	words       []uint32
@@ -66,12 +60,6 @@ func cbz64(from uint64, n uint32, to uint64) uint32 {
 	return 0xB4000000 | uint32(((to-from)>>2)&0x7FFFF)<<5 | n&0x1F
 }
 
-func adrpAdd(pc uint64, r uint32, addr uint64) (uint32, uint32) {
-	d := uint32((addr >> 12) - (pc >> 12))
-	return 0x90000000 | (d&3)<<29 | ((d>>2)&0x7ffff)<<5 | r,
-		0x91000000 | uint32(addr&4095)<<10 | r<<5 | r
-}
-
 // Code patches, by unslid address (a patch already made is left; expect, where given, is
 // what must be there otherwise, and so is what sum is of: the way to check the firmware's
 // instructions without having them here). New ones go here; `fwprep cache -patch-only` adds them to
@@ -83,13 +71,6 @@ var codePatches = []codePatch{
 	// renderer() returns. (Where the GPU's host runs, ikernel undoes this at load:
 	// kernel/loader.cpp.)
 	{addr: 0x184301BB4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x184301BB4, 0x1846713D8)}},
-	// QuartzCore query_displays starts a five-second retry budget before
-	// the first synchronous CASGetDisplays. At boot that call alone took
-	// 30.6 s on a Pixel 6 and returned 0xfb294002 (server not ready).
-	// chronod aborted before its first retry (#1847). Give the existing
-	// retry loop 40 s: add x21, x19, x0, lsl #3 (start + 8 * five seconds).
-	// The retry interval, success path and permanent errors stay the same.
-	{addr: 0x1843D6800, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
 	{addr: 0x1846BA540, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] makes a handler
@@ -129,149 +110,32 @@ var codePatches = []codePatch{
 	// "extended colours", and CADisplay makes the gamut of it that UIKit's traits give: P3, or
 	// sRGB. With the 8-bit framebuffer asked for (CAEnableDeepFramebuffer, data.go) the bit is
 	// off, as it also chooses the framebuffer's format. But the display has the gamut
-	// (HasExtendedColorDisplay; an iPad's too, whose cache has this QuartzCore at the same
-	// addresses), and the firmware's pictures are thinned for it: 4,352 in 138 of iOS 27.2.1's
+	// (HasExtendedColorDisplay), and the firmware's pictures are thinned for it: 4,352 in 138
+	// of iOS 27.2.1's
 	// catalogues are there for P3 alone, and an app that asks for sRGB gets nil. Journal ends on
 	// that as it opens. So the copy that is sent has the bit, and the server's own stays:
 	// ldr x9, [x8, #688] (this word and the next in one); orr x9, x9, #8;
 	// str x9, [x20, #8856]; nop.
 	{addr: 0x1843DA054, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
 		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
-	// WebCore PlatformCALayer::contentsFormatForLayer: request standard
-	// contents (mov w0, #1) for the software window server. With a P3 display
-	// the web process otherwise paints b3a8 and w30r tiles that the software
-	// compositor leaves blank even though links on the page work. Keep the
-	// display gamut for UIKit assets and the GPU compositor's formats.
-	{addr: 0x1A0687AC4, cpuSubcache: ".09", padCPU: true, sum: "3d086ff82ea1aca123d2ffba7a39a3b1fc80e502cc87552cc678999a2c44e7ec",
-		words: []uint32{0x52800020}},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
 		words: posterSnapshot()},
 	// _FBSSnapshot: request standard gamut (mov w2, #0 for
-	// kCASnapshotFormatWideGamut), which it does not where the display has P3 (above). Neither
-	// the software window server nor the GPU's gives a wide picture: the two-plane surface
-	// ('b3a8') is left transparent, and PosterBoard keeps that as a wallpaper's preview. The
-	// framebuffer has 8 bits a colour in any case.
-	{addr: 0x1A88B49DC, phone: true, alsoPad: true, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+	// kCASnapshotFormatWideGamut). The software window server fails to
+	// render the wide surface, leaving a transparent but cacheable image.
+	{addr: 0x1A88B49DC, cpuSubcache: ".11", sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
 		words: []uint32{0x52800002}},
 	// +[PUIImageOnDiskFormat defaultFormat]: use the framework's png
 	// format. The software compositor cannot display ASTC snapshots.
 	{addr: 0x1B409055C, cpuSubcache: ".13", sum: "bcd421e838a0c4da10dfe6fbc5722e0402ce81a3eac35dee0ded37210d008096",
 		words: []uint32{branch(0x1B409055C, 0x1B40E8F5C)}},
 	// PRSCodableImage: use UTTypePNG instead of UTTypeHEIC for a new bitmap.
-	// HEVC encoding fails with -12782, leaving Settings with no image to decode: "Unable to
-	// Save Wallpaper" from a photo, GPU or not. Same target in the iPad's cache.
+	// HEVC encoding fails with -12782, leaving Settings with no image to decode.
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
-	{addr: 0x1C60B3DC0, cpuSubcache: ".17", always: true, padCPU: true, sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
+	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
-	// +[PFParallaxAssetResource saveImage:toURL:error:] (PhotosFormats): a poster made from a photo
-	// archives its proxy image as HEIC, and HEVC encoding fails with -12782 here: "Unable to Save
-	// Wallpaper". The function takes the HEIC type identifier from the framework's table of
-	// constants and then uses it; the two words write the page and the offset of UTTypePNG
-	// (0x1E0BDCCE0) into the same register in its place. The reader,
-	// +newImageWithContentsOfURL:error:, makes its image source without a type. Same bytes in
-	// the iPad's cache.
-	{addr: 0x1B41A920C, cpuSubcache: ".13", always: true, padCPU: true, sum: "39e9f2c633039210f1a9ed75fe9b8232433a482b26be3fbf11b42dedd3c7b2a8",
-		words: []uint32{0xF0165188, 0x91338108}},
-	// PFFigEncodeCVPixelBufferToData and ...ToURL (PhotosFormats): the layer stack's matte and
-	// background are encoded as HEIF with the 'hvc1' codec, which fails here (-12782, "Failed to
-	// write layer stack"). Take the 'jpeg' codec constant (0x1E5AEA7A0, the one
-	// PFFigJPEGDataFromImage uses) in place of 'hvc1' (0x1E5AEA800): add x8, x8, #0x7a0.
-	{addr: 0x1B41B2820, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
-		words: []uint32{0x911E8108}},
-	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
-		words: []uint32{0x911E8108}},
-	// H264SW (24B156): a non-reference B picture can repeat the preceding reference's
-	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills
-	// the reference list with missing pictures and turns subsequent frames green (#2139).
-	// H.264 8.2.5.2 excludes both PrevRefFrameNum and its modular successor. For frames,
-	// branch to the field path's equality check before the common successor check
-	// (cbz w8, 0x2460E7C54). Genuine gaps still take the usual path.
-	{addr: 0x2460E7C48, cpuSubcache: ".44", always: true, sum: "9b8402508b5fcaa482a2300aacc7bbe77762bd698de8c86b7de0ea0d67b7511c",
-		words: []uint32{0x34000068}},
-	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
-	// takes its disabled path. Weather keeps the gradient instead of submitting
-	// a VFXLoadRequest. Removal requests still reach executeRequests: after
-	// clearing pendingRequests, release the batch as for an empty queue.
-	{addr: 0x204EF2CE0, cpuSubcache: ".28", cpuApp: true, sum: "c693e1a59039b59acf290d351674b8d49d6a2a0bd8383f90ef41b2c1e19295e6",
-		words: []uint32{branch(0x204EF2CE0, 0x204EF2CF8)}},
-	{addr: 0x204EB8A9C, cpuSubcache: ".28", cpuApp: true, sum: "6d2dac4a3f443bf3f00716095fc9b3f727c4d05a7c23a3dc9fb19eed7c73f78e",
-		words: []uint32{branch(0x204EB8A9C, 0x204EB9110)}},
-	// Even with no animation, Weather calls WeatherConditionBackgroundManager
-	// pause at launch. Both play and pause force its lazy VFXScene, whose
-	// ShaderCache passes the nil default Metal device to swift_getObjectType
-	// (#1911). Use MicaBackgroundAnimation's non-VFX play. For pause, finish
-	// synchronously: call the optional completion in x21 with its Swift
-	// context (x19) in x20, then take the manager's usual return path.
-	{addr: 0x2051E8F9C, cpuSubcache: ".28", cpuApp: true, sum: "b5b2271f7ac63bb3e8bda7bd86321f8f47e1f11565615786cc0eff39933d40fb",
-		words: []uint32{branch(0x2051E8F9C, 0x2051EC290)}},
-	{addr: 0x2051E9018, cpuSubcache: ".28", cpuApp: true, sum: "a20231b72d9e2596f8afb88225d3536fefd9c5d03073462ebd9d91c488213c55",
-		words: []uint32{cbz64(0x2051E9018, 21, 0x2051E9050), 0xAA1303F4, 0xD63F02A0, branch(0x2051E9024, 0x2051E9050)}},
-	// ChronoServices IconStore: HEVC encoding fails with -12782, leaving
-	// chronod with empty temporary files to discard on every boot. Take
-	// the PNG case for both the cache URL and the ImageIO destination.
-	{addr: 0x18BFF7CAC, phone: true, sum: "149d00acb1a8ab810e3dc36ee798d2d806179a6107fb48c3524cada2f352decd",
-		words: []uint32{branch(0x18BFF7CAC, 0x18BFF7D00)}},
-	{addr: 0x18C07A738, phone: true, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
-		words: []uint32{branch(0x18C07A738, 0x18C07A774)}},
-	// SpringBoard (24B156): SBCreateSnapshotBelowWindowWithOptions puts
-	// window.screen.displayConfiguration.name in its options. If there's no
-	// name, the dictionary raises during the switcher's crossfade (#1811).
-	// Return no image, as on buffer allocation failure, rather than guessing
-	// which display to capture. The two sites are in the same subcache, so
-	// applyCodePatches checks both before changing either.
-	// Pair the stores of the first two keys and values (fp = sp + 0x3b0).
-	// Load the display name and origin X keys from the same page in x11
-	// and store them together, freeing four words after the name lookup.
-	{addr: 0x227045778, phone: true, sum: "10c5a6548d1cbed0baaabd082601433c29beefa4e181d83cc31d2b08ef050d87",
-		words: []uint32{0xA925ABA8, 0xA928DBA9, 0xF02087EB, 0xF945E16C,
-			0xF946156D, 0xF940018C, 0xF94001AD, 0xA926B7AC}},
-	// cbnz x25, continue; release the display configuration in x23,
-	// clear x23 (the result) and join the tail that releases the surface in x22.
-	{addr: 0x2270457B8, phone: true, sum: "e26ea49c68fc940479701a30b6461dce4be53b016e1445afb0df5e47c2106f55",
-		words: []uint32{0xB5000099, branch(0x2270457BC, 0x22813F3C0) | 0x80000000,
-			0xAA1F03F7, branch(0x2270457C4, 0x227045888)}},
-	// SpringBoardHome's App Library normally uses Spotlight, whose
-	// indexers are disabled in launchd.go. In _setupLibrary load the
-	// SBHIconLibraryPredicateQueryEngine class from the 24B156 ObjC
-	// class list (0x1E181BD08) to search the icon model locally.
-	{addr: 0x1C5B15168, phone: true, sum: "b0c79a243ffeb5d6ee97e482931b92dfe3b5e0f526decef9d8d7066d70e32da5",
-		words: []uint32{0xD00DE828, 0xF9468500}},
-	{addr: layeredIconPC, phone: true, sum: "cbd3a71db7e0779fa7444a14bd29b2471c807d579adf0220b5f9013ff69ca85d",
-		words: layeredIconCache()},
-	// CMCapture (24B156): cameracaptured unconditionally calls FigCapturePreloadShaders on
-	// startup, whose background block invokes PrewarmThreadSafeSBPs to dlopen Apple-ISP
-	// VideoProcessor bundles (VIS, NRF, SDOF, Disparity, SmartStyle, CMImaging) and compile
-	// thousands of unused compute pipelines through gpu-host during boot. Skip the call
-	// (nop) while keeping the rest of the block so sDeferredShaderCacheCopySemaphore and
-	// gShaderPreloadingCompleted still finish cleanly; shaders Camera2 actually uses compile
-	// lazily when Camera opens.
-	{addr: 0x1B0929CE8, phone: true, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
-		words: []uint32{0xD503201F}},
-	// AirPlaySupport (24B156): AirPlay's real-time audio connection always registers with
-	// rtPTPClockServer, which makes a CM8021ASClock on its first client. That needs the
-	// kernel's IOTimeSync gPTP services, which ikernel does not have, so audio to a HomePod
-	// never starts (-16060), even with forceAirPlay2NTP (airplay.go) timing the session
-	// over NTP. Run the server on host time instead. In
-	// rtPTPClockServer_registerClientInternal, server->clock (x20 + 0x10) becomes
-	// CFRetain(CMClockGetHostTimeClock()) with no error: bl the stubs at 0x2300DDD40 and
-	// 0x2300DD6D0, str x0, [x20, #0x10], mov w0, #0, then nop over the old call and its
-	// error branch.
-	{addr: 0x229366CC8, phone: true, sum: "317b8e10c436d1fbeeac46a1cafd61454a2065094bf7358c18f8dcdd6e0f1fcc",
-		words: []uint32{branch(0x229366CC8, 0x2300DDD40) | 0x80000000, branch(0x229366CCC, 0x2300DD6D0) | 0x80000000,
-			0xF9000A80, 0x52800000, 0xD503201F, 0xD503201F}},
-	// Its snapshot (sub_229366A88) maps host time h and h + 1 s through
-	// CM8021ASClockGetClockTimeForHostTime, which gives kCMTimeInvalid for any other clock.
-	// Make both CMTimeMaximum(h, h) (the stub at 0x2300DE040, x0 = x1 = sp + 0x40): PTP time
-	// is host time at rate 1. The grandmaster outputs stay zero and equal, so its retry loop
-	// ends.
-	{addr: 0x229366B18, phone: true, sum: "91022e14e8c56f352a3a5ba7648def667b8febcce5b0d53e3f737029dabafc4e",
-		words: []uint32{0x910103E0}}, // add x0, sp, #0x40
-	{addr: 0x229366B38, phone: true, sum: "7ea2dcc43a918c6b5740cb8103c81f68b8f4d4a588f63c84371eb715408678a9",
-		words: []uint32{branch(0x229366B38, 0x2300DE040) | 0x80000000, 0x910103E0}},
-	{addr: 0x229366B5C, phone: true, sum: "27b44ae046e4fe6856c456d0d2b573ccbbb3e71ba58c0e4327f5a2fbd26ac7d3",
-		words: []uint32{branch(0x229366B5C, 0x2300DE040) | 0x80000000}},
 }
 
 const posterPC = 0x222D56470
@@ -284,7 +148,10 @@ func posterSnapshot() []uint32 {
 	var w []uint32
 	pc := func() uint64 { return posterPC + 4*uint64(len(w)) }
 	emit := func(words ...uint32) { w = append(w, words...) }
-	addr := func(r uint32, a uint64) { emit(adrpAdd(pc(), r, a)) }
+	addr := func(r uint32, a uint64) { // adrp + add
+		d := uint32((a >> 12) - (pc() >> 12))
+		emit(0x90000000|(d&3)<<29|((d>>2)&0x7ffff)<<5|r, 0x91000000|uint32(a&4095)<<10|r<<5|r)
+	}
 	call := func(a uint64) {
 		if delta := int64(a - pc()); delta >= -1<<27 && delta < 1<<27 {
 			emit(branch(pc(), a) | 0x80000000)
@@ -310,39 +177,101 @@ func posterSnapshot() []uint32 {
 	return w
 }
 
-const layeredIconPC = 0x1C2059ED8
+// This PhotosFormats patch is applied only in PhotosPosterProvider's private cache
+// mappings. fwprep supplies the code changes and the Darwin helper's address table
+// so the transformed cache on disk remains usable by other PhotosFormats clients.
+const wallpaperCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
+const wallpaperCacheMetadata = "idroid-wallpaper-jpeg"
 
-// 24B156 ISShouldSkipCacheForIcon normally excludes all ISLayeredIcon
-// images. The calendar includes the rendered date in its cache key and
-// the clock hands are drawn separately. Keep the existing exclusions for
-// Siri and other layered icons. Class, selector and type names are from
-// the iPhone cache's Objective-C metadata and constant strings.
-func layeredIconCache() []uint32 {
-	var w []uint32
-	pc := func() uint64 { return layeredIconPC + 4*uint64(len(w)) }
-	emit := func(words ...uint32) { w = append(w, words...) }
-	call := func(a uint64) { emit(branch(pc(), a) | 0x80000000) }
+func saveWallpaperCacheMetadata(dir string) error {
+	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var uuid [16]byte
+	if _, err := f.ReadAt(uuid[:], 0x58); err != nil {
+		return nil // no complete cache header
+	}
+	if fmt.Sprintf("%x", uuid) != wallpaperCacheUUID {
+		return nil
+	}
+	const proxy = 0x1b41a920c
+	const exporter = 0x1b41b2574
+	const jpegType = 0x1e0bdcdb8
+	delta := uint32((jpegType >> 12) - (proxy >> 12))
+	proxyWords := [4]uint32{
+		0x90000008 | (delta&3)<<29 | ((delta&0x1fffff)>>2)<<5,
+		0xf9400100 | ((jpegType&0xfff)/8)<<10,
+		0xd503201f, // nop
+		0,
+	}
+	out := append([]byte("IDRJPEG1"), uuid[:]...)
+	for _, address := range [...]uint64{
+		0x180000000, proxy, exporter,
+		// Match WallpaperJpegAPI in guest/wallpaper/jpeg_abi.h.
+		0x1b0f1abc0, // cvPixelFormat
+		0x1b0f2107c, // cvWidth
+		0x1b0f210d4, // cvHeight
+		0x1b0f320e0, // cvLock
+		0x1b0f32450, // cvBase
+		0x1b0f35cf4, // cvStride
+		0x1b0f328e0, // cvPlaneCount
+		0x1b0f31e30, // cvPlaneBase
+		0x1b0f3281c, // cvPlaneStride
+		0x1b0f323b8, // cvPlaneHeight
+		0x180551938, // libcMalloc
+		0x183b2c4f0, // cgDeviceRGB
+		0x183b32160, // cgBitmapCreate
+		0x183b53288, // cgBitmapImage
+		0x18067c96c, // cfMutableData
+		0x1878a7924, // cgDestination
+		0x1e27dd398, // jpegTypeIdentifier
+		0x1878a70e8, // cgAddImage
+		0x187892600, // cgFinalize
+		0x180620f18, // cfDataLength
+		0x180620f70, // cfDataBytes
+		0x1807740d0, // cfWriteURL
+		0x180601c70, // cfRelease
+		0x180549494, // libcFree
+		0x1b0f32164, // cvUnlock
+	} {
+		out = le.AppendUint64(out, address)
+	}
+	for _, word := range proxyWords {
+		out = le.AppendUint32(out, word)
+	}
+	path := filepath.Join(dir, wallpaperCacheMetadata)
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, out) {
+		return nil
+	}
+	return writeFileAtomic(path, out)
+}
 
-	emit(0xAA1303E0)                                   // x19 holds the icon
-	call(0x1C81195B0)                                  // objc_opt_class
-	emit(adrpAdd(pc(), 8, 0x1EE7F8470))                // ISLayeredIcon
-	emit(0xEB08001F)                                   // cmp x0, x8
-	emit(0x54000001 | uint32((0x1C2059F38-pc())/4)<<5) // b.ne: use cache
-	emit(0xAA1303E0)
-	emit(adrpAdd(pc(), 1, 0x1F62AE070)) // typeIdentifier
-	call(0x1C8000800)                   // objc_msgSend
-	call(0x1C81194C0)                   // objc_claimAutoreleasedReturnValue
-	emit(0xAA0003F4)                    // x20 is released by the existing tail
-	emit(cbz64(pc(), 20, 0x1C2059F40))  // no type: skip cache
-	emit(adrpAdd(pc(), 2, 0x1E6F8A180)) // com.apple.application-icon.clock.base
-	call(0x1C80023B0)                   // compare:
-	emit(cbz64(pc(), 0, 0x1C2059F2C))   // equal: skip the second comparison
-	emit(0xAA1403E0)
-	emit(adrpAdd(pc(), 2, 0x1E8640E68)) // com.apple.application-icon.calendar.base
-	call(0x1C80023B0)
-	emit(0xF100001F, 0x1A9F07F5) // cmp x0, #0; cset w21, ne
-	emit(branch(pc(), 0x1C2059F44))
-	return w
+func finishCachePatches(dir string) error {
+	if err := saveRestoreFiles(dir); err != nil {
+		return err
+	}
+	return saveWallpaperCacheMetadata(dir)
+}
+
+// A phone upgraded in place only needs the metadata. Its cache pages and Data
+// volume are left alone.
+func refreshWallpaperCacheMetadata(root string) error {
+	for _, dir := range []string{
+		filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir),
+		filepath.Join(root, iosCacheDir),
+	} {
+		if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err == nil {
+			return saveWallpaperCacheMetadata(dir)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 var le = binary.LittleEndian
@@ -472,9 +401,8 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // host. XPACD becomes a NOP too: the data pointers it strips were never signed (a canonical
 // user address has nothing where the signature would be), and dyld4 strips one in each
 // step of its loader lists (AuthenticatedValue). PACGA (a keyed hash: there is no plain
-// form, and the key is ikernel's, drawn at each boot: ikernel rewrites a PACGA that traps
-// to a branch into a stub of its own, docs/pacga.md), LDRAA whose offset no LDR takes and
-// FJCVTZS are left; so is code outside the cache (dyld itself, the programs).
+// form), LDRAA whose offset no LDR takes and FJCVTZS are left; so is code outside the
+// cache (dyld itself, the programs).
 // Two more are rewritten only for a host without PAuth (Options.NoPauth), where each is a
 // trap and ikernel does in software exactly what the plain form does; a host with PAuth
 // runs them as they are. XPACI becomes a NOP: the compiler strips a code pointer to check
@@ -735,56 +663,29 @@ func installName(b []byte, cmds [][3]uint64) string {
 	return ""
 }
 
-// The same two patches for the QuartzCore of watchOS 27.2 (24S118, Watch7,1). The words this
-// list replaces are kept beside the cache (restoreFile), and ikernel puts them back at load
-// where the GPU's host runs (kernel/loader.cpp).
-var watchCodePatches = []codePatch{
-	// The window server's two (windowServerPatches below counts them).
-	{addr: 0x183ACA964, expect: []uint32{0xD503237F}, words: []uint32{branch(0x183ACA964, 0x183DB7730)}},
-	{addr: 0x183E08B14, words: []uint32{0xD2800000, 0xD65F03C0}},
-	// NanoTimeKit: without a Metal device every face is unavailable (NTKFaceStyleIsAvailable
-	// asks NTKGPUIsEnabled first), and the face gallery's loading is not written for that: a
-	// bundle's default face is nil, an array is made of its options, and ClockFace ends on
-	// the exception, again at each start, a few seconds apart, so the face flickers. The block
-	// that loads one bundle's gallery faces (-[NTKFacesBundleArrayGalleryCollection
-	// loadFaces]'s) returns at once: the gallery is empty where no face could be added
-	// anyway.
-	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
-}
-
-// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
-// probes a fixed 40-bit address (0x7180000000 + 24 GiB), where 39-bit Android hosts map
-// Bionic/linker64/stack, so fixed mach_vm_map returns KERN_NO_SPACE (3). Clearing the
-// strict-abort flag lets libmalloc take its built-in fallback cleanly. Unlike
-// watchCodePatches, this patch is required with and without a GPU and is never restored.
-var macCodePatches = []codePatch{
-	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
+// iOS 18.6.2 (22G100, iPhone 14): the three patches every phone gets, at this cache's
+// addresses (resolved by symbol from the 18.6.2 cache; see ios18-audit/). The P3
+// catalogue, PosterBoard, FBSnapshot and codable-image patches are not made here yet:
+// their 18.6.2 addresses are not known, so this list deliberately leaves them out.
+var ios18CodePatches = []codePatch{
+	// QuartzCore: CA::WindowServer::AccelServer::renderer() -> Server::sw_renderer()
+	{addr: 0x18476B7C4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x18476B7C4, 0x1849CF1A0)}},
+	// CAMetalContextCreate(): return NULL at once.
+	{addr: 0x18488CFE4, words: []uint32{0xD2800000, 0xD65F03C0}},
+	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] -> cbz x1,
+	// -[PKSelectionView editingInteractionConfiguration] (mov x0, #0; ret).
+	{addr: 0x1C42A7314, expect: []uint32{0xD503237F}, words: []uint32{cbz64(0x1C42A7314, 1, 0x1C42FB4D0)}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
-	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
-	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
-}
-
-// Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
-// present (via idroid-restore / idroid-restore-apps).
-var restoreForGPUByCache = map[string]bool{
-	"5d2c3c24243038ad87c8de1e45cab89c": true,
+	"e8c275c2b8ac307592b611fa15d0b5c3": ios18CodePatches,
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 func selectCodePatches(dir string) {
-	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
-	for _, p := range codePatches {
-		if !p.phone {
-			activePatches = append(activePatches, p)
-		}
-	}
-	replaced.Lock()
-	replaced.uuid, replaced.words = "", map[uint64]uint32{}
-	replaced.Unlock()
+	activePatches = codePatches
 	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
 	if err != nil {
 		return
@@ -795,157 +696,28 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
-	if id == phoneCacheUUID {
-		activePatches = codePatches
-	} else if id == padCacheUUID {
-		for _, p := range codePatches {
-			if p.phone && p.alsoPad {
-				activePatches = append(activePatches, p)
-			}
-		}
-	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
-		if restoreForGPUByCache[id] {
-			replaced.Lock()
-			replaced.uuid = id
-			replaced.words = map[uint64]uint32{}
-			replaced.Unlock()
-		}
 	}
 }
 
-// What the patches of a cache with a list of its own replaced, by address: the words that
-// were in this copy of the firmware, kept on the device beside the cache so that ikernel can
-// put them back for a system with a GPU. They are never in this repository: the file is made
-// from the user's firmware when it is prepared. A cache patched by an fwprep that kept no
-// such file has none (a patch already made tells nothing of what was there), and is not
-// restored: its system draws on the CPU as before, until its firmware is installed again.
-//
-//	uuid 5d2c3c24243038ad87c8de1e45cab89c     the cache's, from its header
-//	183aca964 xxxxxxxx                        address and word, hexadecimal, one a line
-const restoreFile = "idroid-restore"
-
-var replaced struct {
-	sync.Mutex
-	uuid  string // "" where the cache has no list of its own: nothing is kept
-	words map[uint64]uint32
-}
-
-// saveReplaced adds what this run's patches replaced to dir's restoreFile. A word the file
-// already has for the cache stays: it is the firmware's.
-func saveReplaced(dir string) error {
-	replaced.Lock()
-	defer replaced.Unlock()
-	if replaced.uuid == "" || len(replaced.words) == 0 {
-		return nil
-	}
-	path := filepath.Join(dir, restoreFile)
-	words := map[uint64]uint32{}
-	for a, w := range replaced.words {
-		words[a] = w
-	}
-	if b, err := os.ReadFile(path); err == nil {
-		lines := strings.Split(string(b), "\n")
-		if len(lines) > 0 && lines[0] == "uuid "+replaced.uuid {
-			for _, l := range lines[1:] {
-				var a uint64
-				var w uint32
-				if n, _ := fmt.Sscanf(l, "%x %x", &a, &w); n == 2 {
-					words[a] = w
-				}
-			}
-		}
-	}
-	addrs := make([]uint64, 0, len(words))
-	for a := range words {
-		addrs = append(addrs, a)
-	}
-	sort.Slice(addrs, func(i, j int) bool { return addrs[i] < addrs[j] })
-	var out strings.Builder
-	fmt.Fprintf(&out, "uuid %s\n", replaced.uuid)
-	for _, a := range addrs {
-		fmt.Fprintf(&out, "%x %08x\n", a, words[a])
-	}
-	return writeFileAtomic(path, []byte(out.String()))
-}
-
-// A GPU that draws for the apps but not for the window server (ikernel's `--gpu-not
-// backboardd`: a host that took the device under metal2vulkan's small floor, whose
-// translator refuses the two-plane blends the watch's window server composites with) gets
-// back only the words that are not the window server's: those of restoreFile but the first
-// windowServerPatches patches' of the cache's list, in a file of the same form beside it.
-const appsRestoreFile = "idroid-restore-apps"
-
-const windowServerPatches = 2
-
-// saveAppsRestore writes dir's appsRestoreFile from its restoreFile, where there is one for
-// a cache with a list of its own.
-func saveAppsRestore(dir string) error {
-	b, err := os.ReadFile(filepath.Join(dir, restoreFile))
-	if err != nil {
-		return nil
-	}
-	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	if !strings.HasPrefix(lines[0], "uuid ") {
-		return nil
-	}
-	id := strings.TrimPrefix(lines[0], "uuid ")
-	patches, ok := patchesByCache[id]
-	if !ok || !restoreForGPUByCache[id] || len(patches) < windowServerPatches {
-		return nil
-	}
-	server := map[uint64]bool{}
-	for _, p := range patches[:windowServerPatches] {
-		for i := range p.words {
-			server[p.addr+uint64(i)*4] = true
-		}
-	}
-	out := lines[0] + "\n"
-	for _, l := range lines[1:] {
-		var a uint64
-		var w uint32
-		if n, _ := fmt.Sscanf(l, "%x %x", &a, &w); n == 2 && !server[a] {
-			out += l + "\n"
-		}
-	}
-	path := filepath.Join(dir, appsRestoreFile)
-	if old, err := os.ReadFile(path); err == nil && string(old) == out {
-		return nil
-	}
-	return writeFileAtomic(path, []byte(out))
-}
-
-// saveRestoreFiles writes both files for the cache in dir, after its patches were made: a
-// fresh preparation and a later run of the patches alone leave the same two.
+// saveRestoreFiles writes the files beside the cache in dir that ikernel reads at load,
+// after its patches were made: a fresh preparation and a later run of the patches alone
+// leave the same ones.
 func saveRestoreFiles(dir string) error {
-	if err := saveCPUOverlay(dir); err != nil {
-		return err
-	}
-	if err := saveReplaced(dir); err != nil {
-		return err
-	}
-	return saveAppsRestore(dir)
+	return saveCPUOverlay(dir)
 }
 
-// The phone and pad have different UIKit addresses. Only include explicitly
-// verified targets on the pad. The overlays modify private mappings only:
-// snapshots depend on the window server, app rendering on whether the process
-// itself has Metal. Those can differ on the same boot.
+// Only the verified phone cache gets these words. ikernel applies them to
+// private mappings, here only when there is no GPU.
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
-const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
-const cpuAppsFile = "idroid-cpu-apps"
-
-// For what a system needs with a GPU as well: the patches ikernel makes in each process's own
-// copy of the cache on iOS, whatever draws the window server (kernel/loader.cpp).
-const alwaysFile = "idroid-always"
 
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
-	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
-	f, err := os.Open(main)
+	const main = "dyld_shared_cache_arm64e"
+	f, err := os.Open(filepath.Join(dir, main))
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -955,37 +727,18 @@ func saveCPUOverlay(dir string) error {
 	var uuid [16]byte
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
-	id := hex.EncodeToString(uuid[:])
-	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
+	if err != nil || hex.EncodeToString(uuid[:]) != phoneCacheUUID {
 		return nil
 	}
-	if id == phoneCacheUUID {
-		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile),
-			saveCPUFile(main, dir, id, alwaysFile))
-	}
-	return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, alwaysFile))
-}
 
-// The file a patch with cpuSubcache goes to.
-func overlayFile(p codePatch) string {
-	switch {
-	case p.always:
-		return alwaysFile
-	case p.cpuApp:
-		return cpuAppsFile
-	}
-	return cpuFile
-}
-
-func saveCPUFile(main, dir, id, name string) error {
-	path := filepath.Join(dir, name)
+	path := filepath.Join(dir, cpuFile)
 	var out strings.Builder
-	fmt.Fprintf(&out, "uuid %s\n", id)
+	fmt.Fprintf(&out, "uuid %s\n", phoneCacheUUID)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || overlayFile(p) != name {
+		if p.cpuSubcache == "" {
 			continue
 		}
-		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {
+		if err := checkCPUCode(filepath.Join(dir, main+p.cpuSubcache), p); err != nil {
 			// An app boot can continue after a failed job. Discard a stale overlay.
 			if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
 				return e
@@ -1039,9 +792,8 @@ var activePatches = codePatches
 
 // applyCodePatches makes the code patches in b. The patches that are not made already
 // are all checked before any is made: one that does not fit (a cache they were not made
-// for) leaves the cache as it was, and the words of the ones before it as the firmware's
-// for restoreFile - made half way, they would look made already on the next run, and
-// their words could never be kept for ikernel to put back.
+// for) leaves the cache as it was, and the words of the ones before it as the firmware's -
+// made half way, they would look made already on the next run.
 func applyCodePatches(b []byte) (int, error) {
 	maps, err := plainMappings(b)
 	if err != nil {
@@ -1085,16 +837,11 @@ func applyCodePatches(b []byte) (int, error) {
 			break
 		}
 	}
-	replaced.Lock()
 	for _, l := range todo {
 		for i, w := range l.p.words {
-			if replaced.uuid != "" {
-				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
-			}
 			le.PutUint32(b[l.off+uint64(i)*4:], w)
 		}
 	}
-	replaced.Unlock()
 	return done, nil
 }
 
@@ -1108,8 +855,8 @@ type Options struct {
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
-// installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
-// defaults, which suit a host with every feature.
+// installs the firmware). Elsewhere they are the defaults, which suit a host with every
+// feature.
 func HostOptions() Options {
 	o := hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
 	o.SoftPacga = coresDiffer(pacgaByCore())
@@ -1211,7 +958,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	if failure != nil {
 		return failure
 	}
-	return saveRestoreFiles(dir)
+	return finishCachePatches(dir)
 }
 
 // The standalone cache command knows the UUID before any worker starts. During
@@ -1252,8 +999,8 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 }
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
-// Sealed read-only cache files (e.g. macOS after sealMacSystemFiles) are made temporarily
-// owner-writable and restored to their original mode once unmapped.
+// A read-only cache file is made temporarily owner-writable and restored to its original
+// mode once unmapped.
 func mapFile(path string, fn func(b []byte) error) error {
 	var restoreMode os.FileMode
 	restore := false
@@ -1307,25 +1054,16 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
-	return saveRestoreFiles(dir)
+	return finishCachePatches(dir)
 }
 
 // A root prepared by an older fwprep gets the code patches added since, before a boot
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
-const (
-	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
-)
+const phoneCachePatchVersion = "phone-1\n" // 1: the display's gamut
 
 func refreshCachePatches(root string) error {
-	if isMac(root) {
-		return nil // refreshMacCachePatches
-	}
 	version := phoneCachePatchVersion
-	if isWatch(root) {
-		version = watchCachePatchVersion
-	}
 	dir := ""
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
@@ -1361,18 +1099,15 @@ var pacgaImages = []string{
 	"/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
 }
 
-// An iPhone's, iPad's or watch's cache whose PACGA were left, for want of the knowledge that this
-// host's cores do not agree on it, has them rewritten before a boot (`fwprep job`): by an older
-// fwprep, by one on a computer, or when Android let it run on some of the cores only. Preparing
-// the firmware anew would mean downloading it again. Only the images above are looked at, which
-// the main file's image table places. The stamp says it is done; where the cores agree, or cannot
-// be asked, there is none, and the next boot asks them again.
+// An iPhone's cache whose PACGA were left, for want of the knowledge that this host's cores do
+// not agree on it, has them rewritten before a boot (`fwprep job`): by an older fwprep, by one
+// on a computer, or when Android let it run on some of the cores only. Preparing the firmware
+// anew would mean downloading it again. Only the images above are looked at, which the main
+// file's image table places. The stamp says it is done; where the cores agree, or cannot be
+// asked, there is none, and the next boot asks them again.
 const softPacgaVersion = "1\n"
 
 func refreshSoftPacga(root string, cores func() []coreCode) error {
-	if isMac(root) {
-		return nil
-	}
 	dir := ""
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
@@ -1461,42 +1196,6 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 		return nil
 	})
 	return at, err
-}
-
-const macCachePatchVersion = "mac-4\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin
-
-func refreshMacCachePatches(root string) error {
-	if !isMac(root) {
-		return nil
-	}
-	var dir string
-	for _, rel := range []string{
-		"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
-		"System/Library/dyld",
-	} {
-		cand := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e")); err == nil {
-			dir = cand
-			break
-		}
-	}
-	if dir == "" {
-		return nil
-	}
-	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
-	if b, err := os.ReadFile(stamp); err == nil && string(b) == macCachePatchVersion {
-		return nil
-	}
-	if err := patchCache(dir); err != nil {
-		return err
-	}
-	if err := repairMacOSData(root); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
-		return err
-	}
-	return writeFileAtomic(stamp, []byte(macCachePatchVersion))
 }
 
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file

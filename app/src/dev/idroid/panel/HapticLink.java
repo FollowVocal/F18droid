@@ -41,21 +41,19 @@ final class HapticLink implements Closeable {
     private volatile boolean closed;
     private LocalSocket current;  // guarded by this
 
-    /** Null for macOS (its audio driver has no actuator) or if the socket cannot be made. */
+    /** Null where the socket cannot be made: iOS goes without haptics. */
     static HapticLink open(Context c, IntSupplier audioLatencyMs) {
-        Device device = Device.current(c);
-        if (device == Device.MAC) return null;
         try {
-            return new HapticLink(c, device.home(c), audioLatencyMs);
+            return new HapticLink(c, audioLatencyMs);
         } catch (IOException e) {
             Log.w(TAG, "cannot serve haptics", e);
             return null;
         }
     }
 
-    private HapticLink(Context c, File home, IntSupplier audioLatencyMs) throws IOException {
+    private HapticLink(Context c, IntSupplier audioLatencyMs) throws IOException {
         app = c.getApplicationContext();
-        File path = new File(home, "haptic.sock");  // beside the root: where ikernel looks
+        File path = new File(Kernel.home(c), "haptic.sock");
         path.delete();  // only here: as this link closes, the next one's may be there
         bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
         try {
@@ -65,7 +63,7 @@ final class HapticLink implements Closeable {
             bound.close();
             throw e;
         }
-        sink = new DelayedSink(() -> Haptics.of(app), audioLatencyMs);
+        sink = new DelayedSink(Haptics.of(c), audioLatencyMs);
         Thread t = new Thread(this::serve, "haptic-link");
         t.setPriority(Thread.MAX_PRIORITY);
         t.start();
@@ -156,7 +154,7 @@ final class HapticLink implements Closeable {
     // Use one queue for taps and both edges of a vibration. A falling audio delay must
     // never let a stop overtake its start. Equal deadlines run in insertion order.
     static final class DelayedSink implements HapticDetector.Sink, Closeable {
-        private HapticDetector.Sink target;  // guarded by this
+        private final HapticDetector.Sink target;
         private final IntSupplier delayMs;
         private final HandlerThread thread = new HandlerThread("haptic-sync");
         private final Handler handler;
@@ -164,24 +162,11 @@ final class HapticLink implements Closeable {
         private long sustainDelay = -1;
         private boolean closed;
 
-        DelayedSink(java.util.function.Supplier<HapticDetector.Sink> factory, IntSupplier delayMs) {
+        DelayedSink(HapticDetector.Sink target, IntSupplier delayMs) {
+            this.target = target;
             this.delayMs = delayMs;
             thread.start();
             handler = new Handler(thread.getLooper());
-            // Probe the vibrator on the playback queue, before the first event.
-            // Do not hold the monitor over Binder calls: close() can race startup.
-            handler.post(() -> {
-                HapticDetector.Sink ready;
-                try {
-                    ready = factory.get();
-                } catch (RuntimeException e) {
-                    Log.w(TAG, "cannot initialize haptics", e);
-                    return;
-                }
-                synchronized (this) {
-                    if (!closed) target = ready;
-                }
-            });
         }
 
         private synchronized void dispatch(Runnable action, boolean sustain) {
@@ -194,7 +179,7 @@ final class HapticLink implements Closeable {
             if (sustain && sustainDelay < 0) sustainDelay = lastDeadline - now;
             handler.postAtTime(() -> {
                 synchronized (this) {
-                    if (!closed && target != null) action.run();
+                    if (!closed) action.run();
                 }
             }, lastDeadline);
         }
@@ -211,7 +196,7 @@ final class HapticLink implements Closeable {
 
         @Override
         public synchronized void sustainEnd() {
-            dispatch(() -> target.sustainEnd(), true);
+            dispatch(target::sustainEnd, true);
             sustainDelay = -1;
         }
 
@@ -219,7 +204,7 @@ final class HapticLink implements Closeable {
         public synchronized void close() {
             closed = true;
             thread.quit();
-            if (target != null) target.sustainEnd();
+            target.sustainEnd();
         }
     }
 }

@@ -10,7 +10,7 @@ package dev.idroid.panel;
  * On portrait-natural phones where the activity stays at ROTATION_0 this is the identity.
  * On landscape-natural tablets and foldable inner displays (e.g. Galaxy Z Fold8, #1108),
  * portrait display mode sits at ROTATION_90 or ROTATION_270 relative to the hardware sensor
- * axes; without remapping, gravity points along x instead of y and iOS/iPadOS rotates 90°.
+ * axes; without remapping, gravity points along x instead of y and iOS rotates 90°.
  */
 final class MotionAxes {
     static final int ROTATION_0 = 0, ROTATION_90 = 1, ROTATION_180 = 2, ROTATION_270 = 3;
@@ -20,10 +20,6 @@ final class MotionAxes {
     private static final double[] ANGLES = {0, 0, 180, -90, 90};
 
     private MotionAxes() { }
-
-    static int portraitRotation(int physicalWidth, int physicalHeight) {
-        return physicalWidth > physicalHeight ? ROTATION_270 : ROTATION_0;
-    }
 
     /** Screen-frame X component from natural sensor (x, y) at `rotation` (Surface.ROTATION_*). */
     static float remapX(int rotation, float x, float y) {

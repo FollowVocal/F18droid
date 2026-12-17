@@ -10,7 +10,6 @@ import android.os.Bundle;
 import android.widget.Toast;
 
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 
 /**
  * An IPA file shared to iDroid (ACTION_SEND, SEND_MULTIPLE) or opened with it (ACTION_VIEW),
@@ -37,7 +36,11 @@ public final class InstallActivity extends Activity {
         if (request != PICK_IPA || result != RESULT_OK) return;
         ArrayList<Uri> selected = new ArrayList<>();
         if (data != null && data.getClipData() != null) {
-            selected = clipFiles(data.getClipData(), false);
+            ClipData clip = data.getClipData();
+            for (int i = 0; i < clip.getItemCount(); ++i) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && "content".equals(uri.getScheme()) && !selected.contains(uri)) selected.add(uri);
+            }
         } else if (data != null && data.getData() != null && "content".equals(data.getData().getScheme())) {
             selected.add(data.getData());
         }
@@ -59,21 +62,11 @@ public final class InstallActivity extends Activity {
     }
 
     @Override
-    protected void attachBaseContext(android.content.Context base) {
-        super.attachBaseContext(AppLanguage.wrap(base));
-    }
-
-    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         finish();
         if (Setup.needed(this)) {
             Toast.makeText(this, R.string.ipa_no_ios, Toast.LENGTH_LONG).show();
-            return;
-        }
-        // Apps are the iPhone's and the iPad's: their installer daemon takes them, and a watch has none.
-        if (!Device.current(this).ios()) {
-            Toast.makeText(this, R.string.ipa_phone_only, Toast.LENGTH_LONG).show();
             return;
         }
         ClipData clip = null;
@@ -91,7 +84,7 @@ public final class InstallActivity extends Activity {
         // The permission to read the files goes with the clip to MainActivity, which keeps it
         // while it lives (this activity is gone by the time they are read).
         Intent i = new Intent(this, MainActivity.class)
-                .setAction(Installer.ACTION)
+                .setAction(Installer.action(this))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                         | Intent.FLAG_GRANT_READ_URI_PERMISSION);
         i.setClipData(clip);
@@ -102,39 +95,17 @@ public final class InstallActivity extends Activity {
         }
     }
 
-    private static ArrayList<Uri> clipFiles(ClipData clip, boolean single) {
-        ArrayList<Uri> out = new ArrayList<>();
-        if (clip == null) return out;
-        for (int i = 0; i < clip.getItemCount(); ++i) {
-            Uri uri = clip.getItemAt(i).getUri();
-            if (uri == null || !"content".equals(uri.getScheme()) || out.contains(uri)) continue;
-            out.add(uri);
-            if (single) break;
-        }
-        return out;
-    }
-
-    static ArrayList<Uri> files(Intent intent) {
+    private static ArrayList<Uri> files(Intent intent) {
         ArrayList<Uri> out = new ArrayList<>();
         String action = intent == null ? null : intent.getAction();
         if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
             out.add(intent.getData());
-        } else if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
-            boolean single = Intent.ACTION_SEND.equals(action);
-            // When streams are present the clip can also carry unrelated permission grants.
-            // Only use the clip as the file list for senders that omit EXTRA_STREAM.
-            if (!intent.hasExtra(Intent.EXTRA_STREAM)) return clipFiles(intent.getClipData(), single);
-            if (single) {
-                Object stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-                if (stream instanceof Uri) out.add((Uri) stream);
-            } else {
-                ArrayList<?> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-                // As with ClipData, each URI should create one job in first-seen order.
-                LinkedHashSet<Uri> unique = new LinkedHashSet<>();
-                if (streams != null) for (Object stream : streams)
-                    if (stream instanceof Uri) unique.add((Uri) stream);
-                out.addAll(unique);
-            }
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            Uri u = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (u != null) out.add(u);
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Uri> us = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (us != null) out.addAll(us);
         }
         return out;
     }

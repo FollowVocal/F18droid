@@ -4,7 +4,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -17,7 +16,6 @@ import (
 
 	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/types"
-	"golang.org/x/sys/unix"
 )
 
 func TestInstallEntries(t *testing.T) {
@@ -28,23 +26,21 @@ func TestInstallEntries(t *testing.T) {
 	main, large := regular(cache), regular(cache+".81.dyldlinkedit")
 	other := regular("other.symbols")
 	entries := []apfs.Entry{main, regular(cache + ".atlas"), large, regular(cache + ".symbols"), regular(cache + ".map"), other}
-	for _, dir := range []string{iosCacheDir, macCacheDir} {
-		filter := installEntries(false, dir)
-		if got := filter(dir, slices.Clone(entries)); !slices.Equal(got, []apfs.Entry{large, main, other}) {
-			t.Errorf("cache in %s: %v", dir, got)
-		}
-		if got := filter(dir+"/nested", slices.Clone(entries)); !slices.Equal(got, entries) {
-			t.Errorf("filtered another directory: %v", got)
-		}
+	filter := installEntries(false, iosCacheDir)
+	if got := filter(iosCacheDir, slices.Clone(entries)); !slices.Equal(got, []apfs.Entry{large, main, other}) {
+		t.Errorf("cache in %s: %v", iosCacheDir, got)
+	}
+	if got := filter(iosCacheDir+"/nested", slices.Clone(entries)); !slices.Equal(got, entries) {
+		t.Errorf("filtered another directory: %v", got)
 	}
 	if got := installEntries(true, "")(iosCacheDir, slices.Clone(entries)); !slices.Equal(got, entries) {
 		t.Errorf("filtered the wrong volume: %v", got)
 	}
-	watch := installEntries(true, iosCacheDir)
-	if got := watch("", []apfs.Entry{regular(".file"), other}); !slices.Equal(got, []apfs.Entry{other}) {
+	system := installEntries(true, iosCacheDir)
+	if got := system("", []apfs.Entry{regular(".file"), other}); !slices.Equal(got, []apfs.Entry{other}) {
 		t.Errorf("system root: %v", got)
 	}
-	if got := watch(iosCacheDir, slices.Clone(entries)); !slices.Equal(got, []apfs.Entry{large, main, other}) {
+	if got := system(iosCacheDir, slices.Clone(entries)); !slices.Equal(got, []apfs.Entry{large, main, other}) {
 		t.Errorf("system cache: %v", got)
 	}
 }
@@ -218,56 +214,5 @@ func TestExtractFailedWriteDoesNotLink(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "alias")); !os.IsNotExist(err) {
 		t.Fatalf("linked an incomplete file: %v", err)
-	}
-}
-
-func TestExtractPreservesSetuidAndSetgid(t *testing.T) {
-	root := t.TempDir()
-	mode := os.ModeSetuid | os.ModeSetgid | 0o4555
-	v := testVolume{
-		dirs: map[uint64][]apfs.Entry{
-			1: {{ID: 2, Name: "sudo", Type: uint16(types.DT_REG)}},
-		},
-		files: map[uint64]*apfs.File{
-			2: {Mode: mode, UID: 0, GID: 80, ReaderAt: strings.NewReader("x"), Size: 1},
-		},
-	}
-	e := &extractor{jobs: make(chan fileJob, 1), first: map[uint64]*fileTarget{}}
-	if err := e.dir(v, 1, root, "", nil); err != nil {
-		t.Fatal(err)
-	}
-	close(e.jobs)
-	for j := range e.jobs {
-		if err := e.unpack(v, make([]byte, 1), j); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := e.finish(); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(root, "sudo")
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode()&os.ModeSetuid == 0 {
-		t.Fatalf("extracted mode %v lost setuid bit", info.Mode())
-	}
-	if info.Mode()&os.ModeSetgid == 0 {
-		t.Fatalf("extracted mode %v lost setgid bit", info.Mode())
-	}
-	if info.Mode().Perm() != 0o755 {
-		t.Fatalf("extracted perm = %#o, want 0755", info.Mode().Perm())
-	}
-	var owner [8]byte
-	n, err := unix.Getxattr(path, "user.idroid.owner", owner[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != len(owner) {
-		t.Fatalf("owner xattr size = %d, want %d", n, len(owner))
-	}
-	if uid, gid := binary.LittleEndian.Uint32(owner[0:4]), binary.LittleEndian.Uint32(owner[4:8]); uid != 0 || gid != 80 {
-		t.Fatalf("owner xattr = %d:%d, want 0:80", uid, gid)
 	}
 }

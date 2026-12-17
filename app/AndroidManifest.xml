@@ -1,44 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.idroid.panel">
-    <!-- No versionCode or versionName here: scripts/build-apk.sh takes them from git. -->
+    <!-- No versionCode or versionName here: scripts/build-apk.sh takes them from the build.
+         package= is the internal Java/R namespace; aapt2 manifest package renaming applies APPLICATION_ID
+         from app/standalone.properties; ${...} tokens are substituted by scripts/build-apk.sh. -->
 
-    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33" />
     <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <!-- The panel link is a TCP socket on the loopback interface. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Optional guest LAN access, requested from Settings on Android 17+. -->
-    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- iOS's haptics (HapticLink). -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- Where the phone is, for iOS's Location Services (LocationLink), while iDroid is in
-         front: asked at the first start, never in the background. -->
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
-
-    <queries>
-        <package android:name="moe.shizuku.privileged.api" />
-    </queries>
 
     <application
-        android:name=".IdroidApp"
-        android:label="iDroid"
-        android:icon="@mipmap/ic_launcher"
+        android:label="${APP_NAME}"
+        android:icon="@mipmap/ic_launcher_anime"
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="true"
@@ -47,17 +33,37 @@
             android:name=".MainActivity"
             android:exported="true"
             android:screenOrientation="unspecified"
-            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustNothing|stateHidden"
             android:supportsPictureInPicture="true"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation" />
+        <!-- Two launcher entries for the same activity, switched in Settings: the anime character
+             icon (default) and the previous F18 icon. -->
+        <activity-alias
+            android:name="dev.idroid.panel.LauncherAnime"
+            android:targetActivity="dev.idroid.panel.MainActivity"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_anime"
+            android:label="${APP_NAME}">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- A long press on the app's icon: the settings. -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
-        </activity>
+        </activity-alias>
+        <activity-alias
+            android:name="dev.idroid.panel.LauncherClassic"
+            android:targetActivity="dev.idroid.panel.MainActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="${APP_NAME}">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts_classic" />
+        </activity-alias>
         <!-- The settings, in a task of their own: opening them from the launcher's shortcut
              (which clears the task it starts in) leaves iOS's task as it is. -->
         <activity
@@ -65,7 +71,13 @@
             android:exported="false"
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
-            android:taskAffinity="dev.idroid.panel.settings"
+            android:taskAffinity="${APPLICATION_ID}.settings"
+            android:screenOrientation="portrait" />
+        <activity
+            android:name=".ServiceManagerActivity"
+            android:exported="false"
+            android:label="系统服务管理"
+            android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
         <activity
             android:name=".SetupActivity"
@@ -75,35 +87,13 @@
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"
-            android:authorities="dev.idroid.panel.logs"
+            android:authorities="${APPLICATION_ID}.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
-        <provider
-            android:name=".PrivilegeBinderProvider"
-            android:authorities="dev.idroid.panel.privilege"
-            android:exported="false" />
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="dev.idroid.panel.shizuku"
-            android:enabled="true"
-            android:exported="true"
-            android:multiprocess="false"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL">
-            <meta-data
-                android:name="moe.shizuku.client.V3_SUPPORT"
-                android:value="true" />
-        </provider>
-        <meta-data
-            android:name="moe.shizuku.client.V3_SUPPORT"
-            android:value="true" />
         <!-- iOS kept running while the app is elsewhere (BackgroundService). -->
         <service
             android:name=".BackgroundService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keep the user-started guest OS running while its display is in the background, until shutdown." />
-        </service>
+            android:exported="false" />
         <service
             android:name=".DownloadService"
             android:exported="false"
@@ -143,33 +133,5 @@
                 <data android:mimeType="application/vnd.iphone" />
             </intent-filter>
         </activity>
-        <!-- Files shared to On My iPhone in iOS's Files app (SendActivity). -->
-        <activity
-            android:name=".SendActivity"
-            android:exported="true"
-            android:label="@string/send_target"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar"
-            android:taskAffinity=""
-            android:excludeFromRecents="true"
-            android:noHistory="true"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <action android:name="android.intent.action.SEND_MULTIPLE" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="*/*" />
-            </intent-filter>
-        </activity>
-        <!-- iOS's files in Android's Files app and file pickers (IosFiles). -->
-        <provider
-            android:name=".IosFiles"
-            android:authorities="dev.idroid.panel.files"
-            android:exported="true"
-            android:grantUriPermissions="true"
-            android:permission="android.permission.MANAGE_DOCUMENTS">
-            <intent-filter>
-                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
-            </intent-filter>
-        </provider>
     </application>
 </manifest>

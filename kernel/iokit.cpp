@@ -4,16 +4,22 @@
 #include "iokit.h"
 
 #include <sys/mman.h>
-#include <sys/random.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
+#include <map>
+
+#ifndef SWAP_PACE_EXPERIMENT
+#define SWAP_PACE_EXPERIMENT 0
+#endif
+
+#ifndef SWAP_DIAG_DETAIL
+#define SWAP_DIAG_DETAIL 1
+#endif
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -21,22 +27,18 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <map>
-#include <memory>
 #include <mutex>
-#include <set>
 #include <new>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "aks.h"
-#include "acm.h"
 #include "battery.h"
 #include "commpage.h"
+#include "device_tree_value.h"
 #include "gpu.h"
+#include "hid_format.h"
 #include "hostlink.h"
-#include "iokit_package.h"
 #include "iosurface.h"
 #include "ipc.h"
 #include "lock.h"
@@ -44,14 +46,10 @@
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
-#include "scaler.h"
 #include "shm.h"
 #include "signals.h"
-#include "trap.h"
 #include "vm.h"
 #include "wifi.h"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::iokit {
 
@@ -487,7 +485,6 @@ struct Node {
   Value props;
   int parent = -1;
   std::vector<int> children;
-  std::string socket;  // a package's service (iokit_package.h): where its daemon listens
 };
 
 std::vector<Node> g_nodes;
@@ -495,8 +492,6 @@ int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
-char g_serial_override[64];
-std::string g_default_serial;
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -529,98 +524,6 @@ int add_node(const Value& v, int parent) {
   return idx;
 }
 
-// The Apple Credential Manager, the kext that holds the authentication contexts (what
-// LocalAuthentication, coreauthd and Settings' passcode screens create and ask). Its client
-// library (ACMKernelControl: IOServiceMatching("AppleCredentialManager"), IOServiceOpen type
-// 0, then one struct method, selector 0, a command in and its answer out) finds no such
-// service here: ACMContextCreate fails with -5, and Photos' Recently Deleted then asks for a
-// passcode that was never set. The service is published so the library gets its connection;
-// each command's id is logged (--log missing).
-void add_credential_manager() {
-  int parent = -1;
-  uint64_t top = 0;
-  for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (g_nodes[i].cls == "AppleCredentialManager") return;
-    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
-    if (g_nodes[i].id > top) top = g_nodes[i].id;
-  }
-  if (parent < 0) return;
-  auto str = [](const char* s) {
-    Value v;
-    v.t = Value::kString;
-    v.s = s;
-    return v;
-  };
-  Node n;
-  n.name = n.cls = "AppleCredentialManager";
-  n.chain = {"AppleCredentialManager", "IOService", "IORegistryEntry", "OSObject"};
-  n.id = top + 1;
-  n.planes = 1;
-  n.props.t = Value::kDict;
-  n.props.dict = {{"IOClass", str("AppleCredentialManager")},
-                  {"IOProviderClass", str("IOResources")},
-                  {"IOUserClientClass", str("AppleCredentialManagerUserClient")}};
-  n.parent = parent;
-  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
-  g_nodes.push_back(std::move(n));
-}
-
-bool conforms(const Node& n, const std::string& cls);
-bool accepting(const std::string& cls);
-
-// The services packages publish (iokit_package.h), where the boot allows packages theirs:
-// under IOResources, as the services no hardware stands behind are. A package's service is
-// one the system does not have: a class a node already has, or stands for, is left out.
-void add_package_services() {
-  if (!proc::g_sileo_enabled) return;
-  char hp[path::kMax];
-  if (path::resolve("/System/Library/Caches/idroid/package-services.bin", true, hp) != 0) return;
-  int fd = open(hp, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return;
-  std::vector<uint8_t> buf;
-  uint8_t tmp[16384];
-  ssize_t r;
-  while ((r = read(fd, tmp, sizeof tmp)) > 0 && buf.size() < (4u << 20)) buf.insert(buf.end(), tmp, tmp + r);
-  close(fd);
-  Value root;
-  if (!BinParser(buf.data(), buf.size()).parse(&root)) {
-    ILOG(kLoad, "IOKit: the packages' services cannot be read (%s)", hp);
-    return;
-  }
-  const Value* services = root.get("services");
-  if (!services) return;
-  int parent = -1;
-  uint64_t top = 0;
-  for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
-    if (g_nodes[i].id > top) top = g_nodes[i].id;
-  }
-  if (parent < 0) return;
-  for (const Value& v : services->arr) {
-    const Value* cls = v.get("class");
-    const Value* socket = v.get("socket");
-    const Value* props = v.get("props");
-    if (!cls || cls->s.empty() || !socket || socket->s.empty() || !props || props->t != Value::kDict) continue;
-    bool taken = accepting(cls->s);
-    for (size_t i = 0; i < g_nodes.size() && !taken; ++i) taken = conforms(g_nodes[i], cls->s);
-    if (taken) {
-      ILOG(kLoad, "IOKit: a package's service %s is left out: the system has that class", cls->s.c_str());
-      continue;
-    }
-    Node n;
-    n.name = n.cls = cls->s;
-    n.chain = {cls->s, "IOService", "IORegistryEntry", "OSObject"};
-    n.id = ++top;
-    n.planes = 1;
-    n.props = *props;
-    n.socket = socket->s;
-    n.parent = parent;
-    g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
-    g_nodes.push_back(std::move(n));
-    ILOG(kLoad, "IOKit: a package's service %s (%s)", cls->s.c_str(), socket->s.c_str());
-  }
-}
-
 void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
@@ -643,25 +546,12 @@ void add_virtual_services() {
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
   publish(std::move(hid));
 
-  if (identity::mac()) {
-    Node disk;
-    disk.name = disk.cls = "IOBlockStorageDriver";
-    disk.chain = {"IOBlockStorageDriver", "IOService", "IORegistryEntry", "OSObject"};
-    publish(std::move(disk));
-  }
-
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
-    return v;
-  };
-  auto flag = [](bool b) {
-    Value v;
-    v.t = Value::kBool;
-    v.b = b;
     return v;
   };
   Node n;
@@ -672,10 +562,7 @@ void add_virtual_services() {
                   {"IOProviderClass", str("IOResources")},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
-                  {"MetalPluginClassName", str("RgfxMetalDevice")},
-                  {"IOGLESBundleName", str("AppleMetalGLRenderer")},
-                  {"IOGLESMetalBundleName", str("AppleMetalGLRenderer")},
-                  {"IOGLESDefaultUseMetal", flag(true)}};
+                  {"MetalPluginClassName", str("RgfxMetalDevice")}};
   publish(std::move(n));
 }
 
@@ -1007,21 +894,6 @@ void sync_display_timing() {
       }
       set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
     }
-    if (identity::mac()) {
-      Value layers;
-      layers.t = Value::kDict;
-      set_prop(layers, "MaxNumLayers", make_num(2, 32));
-      Value ffr;
-      ffr.t = Value::kBool;
-      ffr.b = false;
-      set_prop(layers, "FullFrameRequired", std::move(ffr));
-      set_prop(n.props, "IOMFBNumLayers", std::move(layers));
-      Value tval;
-      tval.t = Value::kBool;
-      tval.b = true;
-      set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", tval);
-      set_prop(n.props, "IOMFBRGBSupportsCursorOnSCLregionKey", tval);
-    }
   }
 }
 
@@ -1035,78 +907,9 @@ void size_disk() {
   statfs(hp, &hs);
   const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
   for (auto& n : g_nodes) {
-    if (n.cls != "IOMedia" && n.cls != "AppleAPFSVolume") continue;
+    if (n.cls != "IOMedia") continue;
     for (auto& kv : n.props.dict)
       if (kv.first == "Size") kv.second.num = size;
-  }
-}
-
-// Exposes the device-tree root as IOPlatformExpertDevice in both IODeviceTree and IOService
-// planes (matching XNU's platform expert device node) and populates IOPlatformSerialNumber
-// and DeviceTree serial-number on both IOPlatformExpertDevice and AppleARMPE. libMobileGestalt
-// queries IOServiceMatching("IOPlatformExpertDevice") for IOPlatformSerialNumber; without this
-// class on a node in the registry, Settings > General > About shows "Not Available".
-void configure_platform() {
-  int platform = -1;
-  for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (g_nodes[i].cls == "AppleARMPE" || conforms(g_nodes[i], "IOPlatformExpert")) {
-      platform = static_cast<int>(i);
-      break;
-    }
-  }
-  if (platform < 0 && g_dt_root < 0) return;
-
-  if (g_default_serial.empty()) {
-    if (g_dt_root >= 0) {
-      if (const Value* v = g_nodes[g_dt_root].props.get("serial-number"); v && !v->s.empty()) {
-        std::string s = v->s;
-        while (!s.empty() && s.back() == 0) s.pop_back();
-        if (!s.empty()) g_default_serial = std::move(s);
-      }
-    }
-    if (g_default_serial.empty() && platform >= 0) {
-      if (const Value* v = g_nodes[platform].props.get("IOPlatformSerialNumber"); v && !v->s.empty())
-        g_default_serial = v->s;
-    }
-    if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0D27";
-  }
-
-  const std::string serial = g_serial_override[0] ? std::string(g_serial_override) : g_default_serial;
-  Value serial_str;
-  serial_str.t = Value::kString;
-  serial_str.s = serial;
-  Value serial_data;
-  serial_data.t = Value::kData;
-  serial_data.s = serial;
-  serial_data.s.push_back('\0');
-
-  if (platform >= 0) {
-    if (g_nodes[platform].cls == "AppleARMPE") {
-      g_nodes[platform].chain = {"AppleARMPE", "IODTPlatformExpert", "IOPlatformExpert",
-                                 "IOService", "IORegistryEntry", "OSObject"};
-      if (g_dt_root < 0)
-        g_nodes[platform].chain.insert(g_nodes[platform].chain.begin() + 3, "IOPlatformExpertDevice");
-    } else if (g_dt_root < 0 && !conforms(g_nodes[platform], "IOPlatformExpertDevice")) {
-      g_nodes[platform].chain.push_back("IOPlatformExpertDevice");
-    }
-    set_prop(g_nodes[platform].props, "IOPlatformSerialNumber", serial_str);
-    set_prop(g_nodes[platform].props, "serial-number", serial_data);
-  }
-
-  if (g_dt_root >= 0) {
-    Node& dt = g_nodes[g_dt_root];
-    dt.cls = "IOPlatformExpertDevice";
-    dt.chain = {"IOPlatformExpertDevice", "IOService", "IORegistryEntry", "OSObject"};
-    dt.planes |= 1;  // present in both IOService and IODeviceTree planes, as in XNU
-    set_prop(dt.props, "IOPlatformSerialNumber", serial_str);
-    set_prop(dt.props, "serial-number", serial_data);
-    if (platform >= 0) {
-      for (const char* k : {"IOPlatformUUID", "model", "compatible"}) {
-        if (!dt.props.get(k)) {
-          if (const Value* v = g_nodes[platform].props.get(k)) set_prop(dt.props, k, *v);
-        }
-      }
-    }
   }
 }
 
@@ -1145,16 +948,13 @@ void load() {
     }
   }
   sync_display_timing();
-  configure_platform();
   size_disk();
   add_virtual_services();
-  add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
   add_smc();
   add_haptics();
-  add_package_services();  // last: a class of the system's own is never a package's
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -1214,24 +1014,6 @@ void read_battery(Value& props) {
 
 const Value& node_properties(int node, Value& snapshot) {
   const Value& props = g_nodes[node].props;
-  if (g_nodes[node].cls == "IOBlockStorageDriver") {
-    auto& io = proc::transfers();
-    Value stats;
-    stats.t = Value::kDict;
-    auto counter = [&](const char* key, uint64_t value) {
-      Value v;
-      v.t = Value::kNumber;
-      v.num = value;
-      stats.dict.emplace_back(key, std::move(v));
-    };
-    counter("Operations (Read)", io.reads.load());
-    counter("Operations (Write)", io.writes.load());
-    counter("Bytes (Read)", io.read_bytes.load());
-    counter("Bytes (Write)", io.written_bytes.load());
-    snapshot = props;
-    snapshot.dict.emplace_back("Statistics", std::move(stats));
-    return snapshot;
-  }
   if (node != g_battery) return props;
   snapshot = props;
   read_battery(snapshot);
@@ -1245,12 +1027,6 @@ bool conforms(const Node& n, const std::string& cls) {
 }
 
 int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : 1; }
-
-int registered_plane_bit(const std::string& plane) {
-  if (plane == "IOService") return 1;
-  if (plane == "IODeviceTree") return 2;
-  return 0;
-}
 
 std::vector<int> children_in(int i, int bit) {
   std::vector<int> r;
@@ -1301,16 +1077,6 @@ int from_path(const std::string& path) {
   int bit = plane_bit(plane);
   int cur = bit == 2 ? g_dt_root : 0;
   if (cur < 0) return -1;
-  if (bit == 1 && (rest.empty() || rest == "/")) {
-    // On macOS, IORegistryEntryFromPath("IOService:/") resolves to IOPlatformExpertDevice
-    // (the root platform expert holding IOPlatformSerialNumber and serial-number).
-    for (int c : children_in(cur, bit)) {
-      for (const auto& cls : g_nodes[c].chain) {
-        if (cls == "IOPlatformExpertDevice") return c;
-      }
-    }
-    return cur;
-  }
   if (bit == 2 && !rest.empty() && rest[0] != '/') {
     // an alias: /aliases/<name> holds the path
     rest = "/" + rest;
@@ -1431,18 +1197,8 @@ struct Connection {
   bool home_button = false;
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
-  int package_fd = -1;  // to the daemon of a package's service (iokit_package.h); -1: none, or lost
 };
 ObjectList<Connection> g_conns;
-
-// One request at a time on a connection to a package's daemon, whichever thread asks.
-std::mutex g_package_locks[16];
-std::mutex& package_lock(uint64_t connection) { return g_package_locks[connection % 16]; }
-
-void close_package(Connection& c) {
-  if (c.package_fd >= 0) close(c.package_fd);
-  c.package_fd = -1;
-}
 
 // The client of IOHIDLib's FastPath (locationd's device motion): reads the latest event
 // through a mapping of its own instead of the queue.
@@ -1538,14 +1294,13 @@ bool prop_bytes(const Value& v, std::string* out) {
   }
 }
 
-// OOL replies keep their bytes alive until the reply is copied (synchronously).
-std::vector<uint8_t> g_ool;
-
+// OOL replies keep their bytes in the ReplySpec until the reply is copied synchronously.
+// Do not share a global buffer here: guest threads can issue IOKit calls concurrently.
 void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
-  g_ool = bytes;
+  out.ool_storage = bytes;
   out.has_ool = true;
-  out.ool = g_ool.data();
-  out.ool_len = static_cast<uint32_t>(g_ool.size());
+  out.ool = out.ool_storage.data();
+  out.ool_len = static_cast<uint32_t>(out.ool_storage.size());
 }
 
 // The display. A swap makes a surface the front buffer: the framebuffer holds it (it
@@ -1589,6 +1344,56 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
+// `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
+// reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
+// the host times its part of the frame from (kernel/gpu_link.h's kPresent).
+void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
+             uint64_t since_ns = 0) {
+  if (copied) *copied = false;
+  if (surface_id != g_front.id) {
+    iosurface::Props lay;
+    void* base = nullptr;
+    if (!iosurface::hold(surface_id, &lay, &base)) {
+      ILOG(kMissing, "framebuffer: swap %u names surface %u, which does not exist", swap_id, surface_id);
+      return;
+    }
+    uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+    const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+    const uint64_t bpp = rgba16f ? 8 : 4;
+    const uint64_t row_bytes = uint64_t{w} * bpp;
+    uint64_t tail_rows = 0;
+    const bool valid_layout =
+        w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
+        lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+        lay.bytes_per_row >= row_bytes &&
+        !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
+        tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+    if (!valid_layout) {
+      ILOG(kMissing,
+           "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
+           swap_id, surface_id, w, h, lay.bytes_per_element,
+           static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
+           lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
+      iosurface::unhold(surface_id);
+      return;
+    }
+    uint32_t old;
+    {
+      std::lock_guard<std::mutex> hold(g_front.lock);
+      old = g_front.id;
+      g_front.id = surface_id;
+      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+    }
+    if (old) iosurface::unhold(old);
+  }
+  hostlink::set_scanout(front_lock, front_unlock);
+  // The GPU's picture, where the host shows those: the surface's pages are not read at all.
+  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
+  g_front_on_host.store(on_host);
+  if (!on_host) hostlink::changed();
+}
+
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
 // on the layer's surface gives the first its value once the picture is in it, and the
 // display gives the second its value once the surface is off the glass, which is what the
@@ -1602,241 +1407,25 @@ struct SwapEvent {
   uint64_t name;  // the event's port's
   uint64_t value;
 };
-// One of a swap's layers: its surface, the rectangle of it shown and where on the panel, in
-// pixels (x, y, width, height; a zero width is the whole surface, or the whole panel).
-struct SwapLayer {
-  uint32_t surface;
-  uint32_t src[4], dst[4];
-  // A reference to the surface from SwapEnd until the swap is off the glass, as the display
-  // takes one: the compositor may let go of a video's frame once it has given it.
-  std::shared_ptr<void> held;
-  bool ycbcr = false;        // the surface is YCbCr the scaler reads: a video's frames
-  bool presentable = false;  // valid_picture_layout() held when the layer was pinned
-};
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
-  std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
-  bool held = false;       // extra queue reference if no layer holds the eventless swap's surface
+  bool held = false;       // temporary IOSurface ref held across queue wait for eventless swaps
+  bool paced = false;      // an eventless swap counted in g_swaps_unshown (R83 experiment)
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
-
-bool valid_picture_layout(const iosurface::Props& lay) {
-  const uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-  const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-  const uint64_t bpp = rgba16f ? 8 : 4;
-  const uint64_t row_bytes = uint64_t{w} * bpp;
-  uint64_t tail_rows = 0;
-  return w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-         lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-         lay.bytes_per_row >= row_bytes &&
-         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
-}
-
-// Hold a new front buffer before sending it to the host, but publish its pixels to
-// the panel link only after the GPU wait. Never hold g_front.lock across the wait.
-bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* picture) {
-  iosurface::Props lay;
-  void* base = nullptr;
-  if (!iosurface::hold(surface_id, &lay, &base)) {
-    ILOG(kMissing, "framebuffer: swap %u names surface %u, which does not exist", swap_id, surface_id);
-    return false;
-  }
-  uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-  const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-  if (!valid_picture_layout(lay)) {
-    ILOG(kMissing,
-         "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
-         swap_id, surface_id, w, h, lay.bytes_per_element,
-         static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
-         lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
-    iosurface::unhold(surface_id);
-    return false;
-  }
-  *picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
-  return true;
-}
-
-void wait_failed(uint32_t id, const SwapEvent& e) {
-  ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", id,
-       (unsigned long long)e.name, (unsigned long long)e.value);
-}
-
-// A null swap is the CPU-only path (synchronous or composed). Return true when
-// the host copied the picture, with any signals it already posted removed from
-// the swap.
-bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false) {
-  using Result = gpulink::SwapResult;
-  const bool changed = surface_id != g_front.id;
-  hostlink::Picture picture{};
-  const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
-  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  Result result = Result::Separate;
-  if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
-    const auto& w = swap->waits.front();
-    const auto& s = swap->signals.front();
-    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
-    if (result == Result::WaitFailed) wait_failed(swap_id, w);
-    if (result == Result::Released) {
-      swap->signals.clear();
-      static bool reported = false;
-      if (!reported) {
-        ILOG(kFrames, "framebuffer: GPU host combined wait, present and release");
-        reported = true;
-      }
-    }
-  }
-  if (swap && result == Result::Separate) {
-    for (const SwapEvent& e : swap->waits)
-      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap_id, e);
-  }
-  if (!valid) return false;
-  if (changed) {
-    uint32_t old;
-    {
-      std::lock_guard<std::mutex> hold(g_front.lock);
-      old = g_front.id;
-      g_front.id = surface_id;
-      g_front.picture = picture;
-    }
-    if (old) iosurface::unhold(old);
-  }
-  hostlink::set_scanout(front_lock, front_unlock);
-  bool copied = result == Result::Copied || result == Result::Released;
-  bool on_host = copied || result == Result::Held;
-  if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
-  // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
-  // shown only where the host's display lets go of the GPU picture it showed before.
-  if (!swap && g_front_on_host.load()) gpu::present_surface(0);
-  g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
-  return copied;
-}
-
-// The surface the panel shows for a swap. A phone's display pipe scans out up to four layers,
-// each scaled from its rectangle into its place on the panel, YCbCr or RGB: QuartzCore gives
-// it a video's frames as a layer of their own ("detached"), with nothing else in the swap
-// where nothing covers them. The host shows one RGB picture: a swap with such a layer is put
-// together here, as the display pipe blends its layers, in a surface of the framebuffer's
-// own (one of a few, so the one the host still shows is not written); any other shows its
-// surface, as before.
-class Composer {
- public:
-  // Whether `swap` is put together here, in a surface of the framebuffer's: one with a
-  // YCbCr layer, a video's frames, which the host cannot show (any other shows the swap's own
-  // surface).
-  static bool composes(const Swap& swap) {
-    for (const SwapLayer& l : swap.layers)
-      if (l.ycbcr) return true;
-    return false;
-  }
-
-  // The surface to show for `swap`: its own where it is one, 0 where there is nothing to show.
-  uint32_t shown(const Swap& swap) {
-    if (!composes(swap)) return swap.surface;
-    std::lock_guard<std::mutex> hold(lock_);
-    if (pid_ != getpid()) {  // a fork's: its parent's surfaces are its parent's to write
-      pid_ = getpid();
-      for (Target& t : targets_) t = {};
-    }
-    Target& t = targets_[next_];
-    if (!t.id && !make(&t)) return swap.surface;
-    next_ = (next_ + 1) % kTargets;
-    iosurface::cpu_writes(t.id);
-    bool first = true;
-    for (const SwapLayer& l : swap.layers) {
-      iosurface::Props lp;
-      void* base;
-      if (!iosurface::hold(l.surface, &lp, &base)) continue;
-      if (!scaler::knows(lp)) {
-        ILOG(kMissing, "framebuffer: swap %u layer surface %u of format %#x is not shown", swap.id, l.surface,
-             lp.pixel_format);
-        iosurface::unhold(l.surface);
-        continue;
-      }
-      scaler::Rect from{float(l.src[0]), float(l.src[1]), float(l.src[2]), float(l.src[3])};
-      if (!l.src[2] || !l.src[3]) from = {0, 0, float(lp.width), float(lp.height)};
-      from.w = std::min(from.w, float(lp.width) - from.x), from.h = std::min(from.h, float(lp.height) - from.y);
-      scaler::Box to{l.dst[0], l.dst[1], l.dst[2], l.dst[3]};
-      if (!to.w || !to.h) to = {0, 0, uint32_t(t.p.width), uint32_t(t.p.height)};
-      if (from.w > 0 && from.h > 0 && to.x < t.p.width && to.y < t.p.height) {
-        to.w = std::min<uint32_t>(to.w, uint32_t(t.p.width) - to.x);
-        to.h = std::min<uint32_t>(to.h, uint32_t(t.p.height) - to.y);
-        iosurface::cpu_reads(l.surface);
-        // The bottom layer lies on black (the target is one of a swap some frames back: what
-        // it showed there is gone); those above it over what is below.
-        if (first) black_around(t, to);
-        scaler::copy(lp, static_cast<const uint8_t*>(base), from, t.p, t.base, to, 0, !first);
-        first = false;
-      }
-      iosurface::unhold(l.surface);
-    }
-    if (first) black_around(t, {0, 0, 0, 0});  // no layer shown: all of it black
-    return t.id;
-  }
-
- private:
-  static constexpr int kTargets = 3;
-  struct Target {
-    uint32_t id = 0;
-    iosurface::Props p{};
-    uint8_t* base = nullptr;
-  };
-
-  // Makes the target black but for `inside` (in it), which the bottom layer covers.
-  static void black_around(const Target& t, scaler::Box inside) {
-    const uint64_t row = t.p.width * 4;
-    for (uint32_t y = 0; y < t.p.height; ++y) {
-      uint8_t* r = t.base + t.p.offset + y * t.p.bytes_per_row;
-      if (y < inside.y || y >= inside.y + inside.h || !inside.w) {
-        memset(r, 0, row);
-        continue;
-      }
-      memset(r, 0, uint64_t(inside.x) * 4);
-      memset(r + uint64_t(inside.x + inside.w) * 4, 0, row - uint64_t(inside.x + inside.w) * 4);
-    }
-  }
-
-  static bool make(Target* t) {
-    iosurface::Props p{};
-    p.width = kPanelWidth, p.height = kPanelHeight;
-    p.pixel_format = 0x42475241;  // 'BGRA'
-    p.bytes_per_element = 4, p.element_width = 1, p.element_height = 1;
-    std::vector<uint64_t> out;
-    std::vector<uint8_t> reply;
-    if (iosurface::method(0, {}, std::string(), &p, out, reply) || reply.size() < 0x1c) {
-      ILOG(kMissing, "framebuffer: no surface to put a swap's layers together in");
-      return false;
-    }
-    uint32_t id;
-    memcpy(&id, reply.data() + 0x18, 4);
-    void* base;
-    if (!iosurface::hold(id, &t->p, &base)) return false;
-    if (!scaler::knows(t->p)) {  // (as made: never)
-      iosurface::unhold(id);
-      return false;
-    }
-    t->id = id, t->base = static_cast<uint8_t*>(base);
-    return true;
-  }
-
-  std::mutex lock_;
-  int pid_ = 0;
-  int next_ = 0;
-  Target targets_[kTargets];
-};
-Composer g_composer;
 
 std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
 std::deque<Swap> g_swaps;
 int g_swaps_pid = 0;  // the process whose thread shows them
+uint32_t g_swaps_unshown = 0;  // eventless swaps handed to the show thread and not yet shown
+std::condition_variable g_swaps_shown;
+constexpr uint32_t kSwapPaceMs = 100;  // experiment upper bound only, not a per-frame delay
 
 uint64_t frames_now_ns() {
   struct timespec ts;
@@ -1844,6 +1433,20 @@ uint64_t frames_now_ns() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
+
+// R82 SwapEnd diagnostic: bounded, low-overhead swap lifecycle records keyed by SwapBegin id.
+// Detail lines stop after kSwapDiagDetail; after that only a summary every 128 swaps.
+constexpr unsigned kSwapDiagDetail = 20000;
+std::atomic<unsigned> g_swapdiag_lines{0};
+std::atomic<unsigned> g_swapdiag_total{0}, g_swapdiag_noevent{0}, g_swapdiag_events{0};
+bool swapdiag_on() {
+  if (!SWAP_DIAG_DETAIL) return false;
+  const unsigned n = g_swapdiag_lines.load(std::memory_order_relaxed);
+  if (n < kSwapDiagDetail) return true;
+  if ((g_swapdiag_total.load(std::memory_order_relaxed) & 127) == 0) return true;
+  g_swapdiag_lines.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
@@ -1874,11 +1477,9 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
 }
 
 void* show_swaps(void*) {
-  // Only this dedicated display worker gets render priority. SwapEnd itself
-  // can run on a guest worker that will later take unrelated work.
-  pthread_setname_np(pthread_self(), "display-swap");
-  setpriority(PRIO_PROCESS, 0, -8);
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
+  uint32_t shown_id = 0;
+  std::map<uint32_t, uint64_t> last_shown_ns;  // per surface, for reuse timing
   bool settle = false;
   for (;;) {
     Swap swap;
@@ -1901,37 +1502,67 @@ void* show_swaps(void*) {
       g_swaps.pop_front();
     }
     if (swap.blank) {
-      // The GPU's host shows the surface no longer, so the compositor may let go of it
-      // and any pending release signals from the previous swap can fire immediately.
+      // The GPU's host shows the surface no longer, so the compositor may let go of it.
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
-      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
-      shown.clear();
       continue;
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
-    const bool composed = Composer::composes(swap);
+    const uint64_t take_ns = frames_now_ns();
+    const bool diag = swapdiag_on();
+    if (diag) {
+      g_swapdiag_lines.fetch_add(1, std::memory_order_relaxed);
+      const auto it = last_shown_ns.find(swap.surface);
+      logf("DIAG swap_take id=%u surf=%u t_ns=%llu q_ns=%llu behind_ms=%llu reuse_ms=%lld queued_after_pop=%zu paced=%d",
+           swap.id, swap.surface, (unsigned long long)take_ns, (unsigned long long)swap.queued_ns,
+           (unsigned long long)((take_ns - swap.queued_ns) / 1000000),
+           it == last_shown_ns.end() ? -1ll : (long long)((take_ns - it->second) / 1000000),
+           g_swaps.size(), swap.paced ? 1 : 0);
+    }
+    bool wait_failed = false;
+    for (const SwapEvent& e : swap.waits)
+      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) {
+        wait_failed = true;
+        ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
+             (unsigned long long)e.name, (unsigned long long)e.value);
+      }
+    const uint64_t waits_ns = frames_now_ns();
+    if (diag) {
+      g_swapdiag_lines.fetch_add(1, std::memory_order_relaxed);
+      logf("DIAG swap_waits_done id=%u t_ns=%llu waited_ms=%llu failed=%d",
+           swap.id, (unsigned long long)waits_ns, (unsigned long long)((waits_ns - take_ns) / 1000000), wait_failed ? 1 : 0);
+    }
     bool copied = false;
-    if (composed) {
-      for (const SwapEvent& e : swap.waits)
-        if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
-      // A swap put together here is a copy as well, made before it is shown: the swap before's
-      // surfaces are off the glass as the copy starts. (The compositor's next frame, which the
-      // copy's reading of a surface the GPU draws waits for, may wait for them.)
-      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
-      shown.clear();
-      // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
-      // the host's display has no texture of it, so it goes by the panel link.
-      if (uint32_t composed_surface = g_composer.shown(swap)) present(swap.id, composed_surface);
-      copied = true;
-    } else {
-      // A previous surface still on the glass must be released first.
-      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load());
+    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    const uint64_t present_ns = frames_now_ns();
+    if (diag) {
+      g_swapdiag_lines.fetch_add(1, std::memory_order_relaxed);
+      logf("DIAG swap_present id=%u surf=%u t_ns=%llu present_ms=%llu copied=%d",
+           swap.id, swap.surface, (unsigned long long)present_ns,
+           (unsigned long long)((present_ns - waits_ns) / 1000000), copied ? 1 : 0);
     }
     if (swap.held) iosurface::unhold(swap.surface);
+    if (swap.paced) {
+      // R83 experiment: shown (present returned, copy done) -> one fewer unshown eventless swap,
+      // wake an eventless SwapEnd waiting for it.
+      std::lock_guard<std::mutex> hold(g_swaps_lock);
+      if (g_swaps_unshown) --g_swaps_unshown;
+      g_swaps_shown.notify_all();
+    }
     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+    if (!shown.empty() || shown_id) {
+      const uint64_t now_ns = frames_now_ns();
+      if (swapdiag_on()) {
+        g_swapdiag_lines.fetch_add(1, std::memory_order_relaxed);
+        logf("DIAG swap_signals_handled id=%u t_ns=%llu age_ms=%llu by=next_swap (event signals only, not GPU consumption)",
+             shown_id, (unsigned long long)now_ns,
+             (unsigned long long)(now_ns > swap.queued_ns ? (now_ns - swap.queued_ns) / 1000000 : 0));
+      }
+    }
+    last_shown_ns[swap.surface] = present_ns;
+    shown_id = swap.id;
     shown = std::move(swap.signals);
     // And this swap's own, where the screen shows a copy of it the host's display made: a
     // phone's panel scans the surface out until the next swap, this one does not. The
@@ -1941,6 +1572,13 @@ void* show_swaps(void*) {
     // next frame is on the GPU's queue behind this one's.
     if (copied) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+      if (!shown.empty()) {
+        const uint64_t now_ns = frames_now_ns();
+        if (swapdiag_on()) {
+          g_swapdiag_lines.fetch_add(1, std::memory_order_relaxed);
+          logf("DIAG swap_signals_handled id=%u t_ns=%llu by=copied (event signals only)", shown_id, (unsigned long long)now_ns);
+        }
+      }
       shown.clear();
     }
     settle = true;
@@ -1948,39 +1586,14 @@ void* show_swaps(void*) {
   return nullptr;
 }
 
-bool is_eventless_swap(const Swap& swap) {
-  return !swap.blank && swap.waits.empty() && swap.signals.empty();
-}
-
-void release_swaps(std::vector<Swap>& swaps) {
-  for (Swap& s : swaps) {
-    if (s.held) iosurface::unhold(s.surface);
-  }
-  // Clearing also drops each SwapLayer::held custom deleter (iosurface::unhold).
-  swaps.clear();
-}
-
-// The panel is turned off: queued eventless swaps are dropped (nothing would see them),
-// evented ones still run, then it shows no surface.
+// The panel is turned off: after the swaps given so far, it shows no surface.
 void swaps_blank() {
-  std::vector<Swap> dropped;
-  bool pushed = false;
-  {
-    std::lock_guard<std::mutex> hold(g_swaps_lock);
-    if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
-    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back())) {
-      dropped.push_back(std::move(g_swaps.back()));
-      g_swaps.pop_back();
-    }
-    if (g_swaps.empty() || !g_swaps.back().blank) {
-      Swap blank;
-      blank.blank = true;
-      g_swaps.push_back(std::move(blank));
-      pushed = true;
-    }
-  }
-  if (pushed) g_swaps_changed.notify_one();
-  release_swaps(dropped);
+  std::lock_guard<std::mutex> hold(g_swaps_lock);
+  if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
+  Swap blank;
+  blank.blank = true;
+  g_swaps.push_back(std::move(blank));
+  g_swaps_changed.notify_one();
 }
 
 // The event a port of the caller's names in a swap's state: 0 where it is none of the GPU's.
@@ -1994,13 +1607,13 @@ void swap_end(Swap swap) {
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
-    // Even without swap events (e.g. macOS WindowServer), use show_swaps when the
+    // Even without swap events (e.g. a window server that reports none), use show_swaps when the
     // GPU host is active and this process is not excluded (--gpu-not) so frames
     // take the zero-copy AHardwareBuffer display link, SwapEnd stays asynchronous,
     // frame_hint gets queued_ns, and swaps_blank() works.
     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      if (swap.surface) present(swap.id, swap.surface);
       return;
     }
     g_swaps.clear();
@@ -2008,138 +1621,76 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      if (swap.surface) present(swap.id, swap.surface);
       return;
     }
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
-  bool presentable_surface = false;
-  if (swap.surface && is_eventless_swap(swap)) {
-    const auto held_layer = std::find_if(swap.layers.begin(), swap.layers.end(),
-                                         [&](const SwapLayer& l) { return l.surface == swap.surface && l.held; });
-    if (held_layer != swap.layers.end()) {
-      // A layer's reference moves with the swap and outlives presentation. Only pin the
-      // surface again for a short state without layers or if its layer hold failed.
-      presentable_surface = held_layer->presentable;
-    } else {
-      iosurface::Props lay;
-      void* base = nullptr;
-      swap.held = iosurface::hold(swap.surface, &lay, &base);
-      presentable_surface = swap.held && valid_picture_layout(lay);
-    }
+  if (swap.surface && swap.waits.empty() && swap.signals.empty()) {
+    iosurface::Props lay;
+    void* base = nullptr;
+    swap.held = iosurface::hold(swap.surface, &lay, &base);
   }
+  const uint64_t pace_start_ns = frames_now_ns();
+  bool pace_wait = false;
+  if (SWAP_PACE_EXPERIMENT) {
+    if (swap.waits.empty() && swap.signals.empty()) {
+      pace_wait = true;
+      // SukiDroid experiment, phase 1: an eventless SwapEnd waits (bounded) until the previous
+      // eventless swap has been shown, then counts itself unshown. The lock is released while
+      // waiting; the show thread only takes it after present() returns and never holds it while
+      // presenting, so producer and consumer do not wait on each other's lock.
+      g_swaps_shown.wait_for(hold, std::chrono::milliseconds(kSwapPaceMs),
+                             [] { return g_swaps_unshown == 0; });
+      swap.paced = true;
+      ++g_swaps_unshown;
+    }
+  } else {
+    (void)pace_wait;
+  }
+  const uint64_t pace_ms = (frames_now_ns() - pace_start_ns) / 1000000;
   swap.queued_ns = frames_now_ns();
-  // Eventless swaps return immediately from SwapEnd; drop superseded older ones
-  // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
-  // Only coalesce when the incoming swap is also eventless so an evented swap's
-  // waits cannot overtake an earlier swap that was about to release previous signals,
-  // and only displace a queued frame with a valid presentable replacement.
-  std::vector<Swap> dropped;
-  if (is_eventless_swap(swap)) {
-    const bool replaces_frame = presentable_surface || Composer::composes(swap);
-    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
-           (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
-      dropped.push_back(std::move(g_swaps.back()));
-      g_swaps.pop_back();
+  {
+    ++g_swapdiag_total;
+    const bool ev = !swap.waits.empty() || !swap.signals.empty();
+    ev ? ++g_swapdiag_events : ++g_swapdiag_noevent;
+    if (swapdiag_on()) {
+      g_swapdiag_lines.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t w0 = swap.waits.empty() ? 0 : swap.waits[0].name;
+      const uint64_t wv = swap.waits.empty() ? 0 : swap.waits[0].value;
+      const uint64_t s0 = swap.signals.empty() ? 0 : swap.signals[0].name;
+      const uint64_t sv = swap.signals.empty() ? 0 : swap.signals[0].value;
+      logf("DIAG swap_end id=%u surf=%u waits=%zu signals=%zu w0=%llx:%llu s0=%llx:%llu q_ns=%llu ret_ns=%llu queued=%zu paced=%d unshown=%u pace_ms=%llu total=%u noevent=%u",
+           swap.id, swap.surface, swap.waits.size(), swap.signals.size(),
+           (unsigned long long)w0, (unsigned long long)wv, (unsigned long long)s0, (unsigned long long)sv,
+           (unsigned long long)swap.queued_ns, (unsigned long long)frames_now_ns(),
+           (unsigned long long)g_swaps.size(), swap.paced ? 1 : 0, g_swaps_unshown,
+           (unsigned long long)(pace_wait ? pace_ms : 0),
+           g_swapdiag_total.load(), g_swapdiag_noevent.load());
     }
   }
   g_swaps.push_back(std::move(swap));
-  hold.unlock();
   g_swaps_changed.notify_all();
-  release_swaps(dropped);
 }
 
 }  // namespace
 
-uint64_t g_cursor_hash = 0;
-uint32_t g_cursor_hash_w = 0;
-uint32_t g_cursor_hash_h = 0;
-
-void update_cursor_layer(const std::string& inband, uint32_t sid) {
-  const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
-  const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
-  int32_t dst[4] = {};
-  const size_t delta = (inband.size() >= 0x830) ? 0x40 : 0;
-  if (inband.size() >= 0x11c + delta + sizeof dst)
-    memcpy(dst, inband.data() + 0x11c + delta, sizeof dst);
-  if (!sid || dst[2] <= 0 || dst[3] <= 0) {
-    hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
-    return;
-  }
-  iosurface::Props lay{};
-  void* base = nullptr;
-  if (!iosurface::hold(sid, &lay, &base)) return;
-  const uint32_t w = static_cast<uint32_t>(lay.width);
-  const uint32_t h = static_cast<uint32_t>(lay.height);
-  const size_t min_bytes =
-      lay.offset + (h ? (static_cast<size_t>(h - 1) * lay.bytes_per_row + static_cast<size_t>(w) * 4) : 0);
-  if (base && w > 0 && h > 0 && w <= 1024 && h <= 1024 &&
-      lay.bytes_per_row >= static_cast<uint64_t>(w) * 4 && lay.alloc_size >= min_bytes) {
-    iosurface::cpu_reads(sid);
-    const uint8_t* pixels = static_cast<const uint8_t*>(base) + lay.offset;
-    uint64_t hash = 14695981039346656037ULL;
-    for (uint32_t y = 0; y < h; ++y) {
-      const uint8_t* row = pixels + static_cast<size_t>(y) * lay.bytes_per_row;
-      for (uint32_t x = 0; x < w; ++x) {
-        uint32_t px;
-        memcpy(&px, row + static_cast<size_t>(x) * 4, sizeof px);
-        hash ^= px;
-        hash *= 1099511628211ULL;
-      }
-    }
-    if (hash != g_cursor_hash || w != g_cursor_hash_w || h != g_cursor_hash_h) {
-      std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
-      const bool bgra = lay.pixel_format != 0x52474241u;
-      for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* src = pixels + static_cast<size_t>(y) * lay.bytes_per_row;
-        uint8_t* out = rgba.data() + static_cast<size_t>(y) * w * 4;
-        for (uint32_t x = 0; x < w; ++x) {
-          if (bgra) {
-            out[x * 4 + 0] = src[x * 4 + 2];
-            out[x * 4 + 1] = src[x * 4 + 1];
-            out[x * 4 + 2] = src[x * 4 + 0];
-            out[x * 4 + 3] = src[x * 4 + 3];
-          } else {
-            memcpy(out + x * 4, src + x * 4, 4);
-          }
-        }
-      }
-      hostlink::cursor_image(w, h, rgba.data());
-      g_cursor_hash = hash;
-      g_cursor_hash_w = w;
-      g_cursor_hash_h = h;
-    }
-    hostlink::cursor_pos(dst[0], dst[1], static_cast<uint32_t>(dst[2]), static_cast<uint32_t>(dst[3]),
-                         panel_w, panel_h, true);
-  }
-  iosurface::unhold(sid);
-}
-
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
-  // A child has none of its parent's connections (its ports are not the child's): what it
-  // would send to a package's daemon would mix with the parent's.
-  for (std::mutex& m : g_package_locks) new (&m) std::mutex();
-  for (uint64_t i = 0; Connection* c = g_conns.at(i); ++i) close_package(*c);
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
     new (&g_nodes) std::vector<Node>();
-    new (&g_default_serial) std::string();
     g_dt_root = g_battery = -1;
   }
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_swaps_changed) std::condition_variable();
-  // (Left, not cleared: the references their layers hold are the parent's to give back.)
-  new (&g_swaps) std::deque<Swap>();
+  new (&g_swaps_shown) std::condition_variable();
+  g_swaps_unshown = 0;
+  g_swaps.clear();
   g_swaps_pid = 0;
-  g_cursor_hash = 0;
-  g_cursor_hash_w = 0;
-  g_cursor_hash_h = 0;
-  // (Its surfaces are the parent's: the child makes its own, should it show swaps.)
-  new (&g_composer) Composer();
 }
 
 namespace {
@@ -2163,8 +1714,7 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
 constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsagePageKeyboard = 0x07, kUsagePageConsumer = 0x0C,
                    kUsagePageDigitizer = 0x0D;
-constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerControl = 0x01,
-                   kUsageTouchScreen = 0x04, kUsageStylus = 0x20;
+constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04;
 // The motion sensors, as the DeviceTree describes them (device-usage-page and device-usage
 // of accel, gyro and compass under the AOP): Apple's vendor page. Device motion and which
 // way up the phone is held, which the AOP works out itself, as locationd looks them up:
@@ -2188,8 +1738,12 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
-struct { bool in_range, touching; int source; float x, y; } g_stylus;
+// Touch state of the digitizer: the contact state the event packer reads, and the hostlink
+// connection that owns each finger.
+hidfmt::TouchFinger g_touch_state[5];
+int g_finger_source[5];
+// Guest HID event serialization format (see hid_format.h), fixed once at startup in init().
+bool g_hid_ios18 = false;
 struct {
   bool down[2];
   bool moved, two_finger, dragging;
@@ -2311,18 +1865,6 @@ struct HidEventHeader {
   uint32_t options, attribute_length, event_count;
 } __attribute__((packed));
 
-struct HidDigitizerEventData {  // IOHIDDigitizerEventData, 160 bytes
-  uint32_t size, type, options;
-  uint8_t depth, reserved[3];
-  double x, y, z;  // 0..1 across the surface
-  uint32_t transducer_index, transducer_type, identity, event_mask, child_event_mask, button_mask;
-  double tip_pressure, barrel_pressure, twist;
-  uint32_t orientation_type, pad;
-  double quality, density, irregularity, major_radius, minor_radius, accuracy;
-  uint32_t generation, will_update_mask, did_update_mask, pad2;
-};
-static_assert(sizeof(HidDigitizerEventData) == 160);
-
 struct HidKeyboardEventData {  // IOHIDKeyboardEventData, 32 bytes
   uint32_t size, type, options;
   uint8_t depth, reserved[3];
@@ -2339,7 +1881,7 @@ struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
 };
 static_assert(sizeof(HidPointerEventData) == 48);
 
-// IOHIDEventCreateButtonEvent serialized by IOHIDEventCreateData on macOS 26B131.
+// IOHIDEventCreateButtonEvent as IOHIDEventCreateData serializes it.
 struct HidButtonEventData {
   uint32_t size, type, options;
   uint8_t depth, reserved[3];
@@ -2354,189 +1896,24 @@ constexpr uint32_t kHidOptAbsolute = 1;
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= 5 || phase > 3) return;
-  auto& f = g_fingers[finger];
-  if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
-  f.x = x < 0 ? 0 : x > 1 ? 1 : x;
-  f.y = y < 0 ? 0 : y > 1 ? 1 : y;
-  f.down = phase < 2;
-  enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
-  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
-  constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
-  uint32_t change = phase == 1 ? kPosition : (kRange | kTouch);
-  // A contact that begins at the rim of the sensor is a finger coming in over the edge
-  // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
-  // only recognized for touches that began that way. 2 mm of the panel count as the rim.
+  // 2 mm of the panel count as the rim of the glass for edge swipe detection.
   const float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
-  // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
-  // recognizers read the flag from each sample, and one that needs some travel before it
-  // begins (the Home gesture from the bottom edge) fails on moves without it.
-  if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
-  if (phase == 3) change |= kCancel;
-  if (f.from_edge) change |= kFromEdgeTip;
-  const bool mac = identity::mac();
-
-  struct Element {
-    HidEventHeader h;
-    HidDigitizerEventData e;
-  } __attribute__((packed));
-  Element q[6] = {};
-  HidEventHeader head{};
+  // A contact that begins at the rim of the sensor is a finger coming in over the edge;
+  // edge swipes (Home, Control Center, back) are only recognized for touches that began
+  // that way. The state keeps the flag for every report of that contact, to its lift.
+  if (!hidfmt::touch_state_update(g_touch_state, finger, phase, x, y, kRimX, kRimY)) return;
   const bool trace_move = phase == 1 && log_on(Log::kFrames);
   const uint64_t arrived = trace_move ? commpage::absolute_time() : 0;
-  head.timestamp = mach_time_of(d.input_time, time_ns);
-  if (trace_move) touches_note(arrived, head.timestamp);
-  head.sender = g_nodes[d.node].id;
-  HidDigitizerEventData hand{};
-  hand.size = sizeof hand;
-  hand.type = kDigitizer;
-  // IOHIDEventOptionIsCollection (IOHIDFamily's IOHIDEventTypes.h, also observed
-  // by setting DigitizerCollection in macOS 26B131). Without it, macOS uses the
-  // parent as a single contact and ignores the identities of its finger children.
-  constexpr uint32_t kOptCollection = 1u << 1;
-  hand.transducer_type = kHand;
-  hand.event_mask = change & ~kFromEdgeTip;
-  unsigned active = 0;
-  double sum_x = 0, sum_y = 0;
-  uint32_t n = 1;
-  for (uint32_t k = 0; k < 5; ++k) {
-    auto& g = g_fingers[k];
-    bool changed = k == finger;
-    if (!g.down && !changed) continue;
-    if (g.down) {
-      ++active;
-      if (mac) {
-        sum_x += g.x;
-        sum_y += g.y;
-      }
-    }
-    HidDigitizerEventData e{};
-    e.size = sizeof e;
-    e.type = kDigitizer;
-    e.options = kHidOptAbsolute | (g.down ? kOptRange | kOptTouch : 0);
-    e.depth = 1;
-    e.x = g.x;
-    e.y = g.y;
-    e.transducer_index = k + 1;
-    e.transducer_type = kFinger;
-    e.identity = k + 2;
-    e.event_mask = changed ? change : 0;
-    e.orientation_type = 2;  // quality: the values the firmware gives a finger event
-    e.quality = e.density = e.irregularity = 1.0;
-    e.major_radius = e.minor_radius = 5.0;
-    hand.child_event_mask |= e.event_mask;
-    q[n].h = head;
-    q[n].h.options = e.options;
-    q[n++].e = e;
-  }
-  head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
-  hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
-  hand.x = mac && active ? sum_x / active : f.x;
-  hand.y = mac && active ? sum_y / active : f.y;
-  q[0].h = head;
-  q[0].e = hand;
-  for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
-  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
-}
-
-// Apple Pencil stylus digitizer event (transducer_type = 0, orientation_type = 1 Polar).
-// Verified against IOHIDEventCreateDigitizerStylusEventWithPolarOrientation in IOKit and
-// UITouch in UIKitCore (iOS 27.2.1):
-// - tip_pressure (+0x40, 0xb000a): raw force units divided by 120.0 in -[UITouch force]
-//   (120.0 -> force 1.0 nominal; 500.0 -> force 4.1667 Apple Pencil max).
-// - quality (+0x60, 0xb000f): polar tilt from vertical in radians [0, pi/2]; UIKitCore
-//   computes UITouch.altitudeAngle = (pi/2) - quality.
-// - density (+0x68, 0xb0010): polar azimuth in radians [0, 2*pi); UIKitCore stores it
-//   directly as UITouch._azimuthAngleInWindow.
-void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, float y,
-                      float pressure, float altitude, float azimuth, uint64_t time_ns) {
-  const float cx = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
-  const float cy = y < 0.f ? 0.f : y > 1.f ? 1.f : y;
-  const bool in_range = (flags & 1u) != 0 && phase != 2 && phase != 6;
-  const bool touch = in_range && ((flags & 2u) != 0) && phase != 0 && phase != 1 && phase != 5;
-  const bool eraser = (flags & 4u) != 0;
-  const bool barrel = (flags & 8u) != 0;
-
-  enum : uint32_t {
-    kRange = 1u,
-    kTouch = 2u,
-    kPosition = 4u,
-    kAttribute = 1u << 6,
-    kCancel = 1u << 7,
-  };
-  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptInvert = 1u << 18,
-                     kOptDisplayIntegrated = 1u << 19;
-  constexpr uint32_t kDigitizer = 11, kStylus = 0;
-
-  uint32_t change = 0;
-  if (in_range != g_stylus.in_range) change |= kRange;
-  if (touch != g_stylus.touching) change |= kTouch;
-  if (phase == 1 || phase == 4 || (in_range && (cx != g_stylus.x || cy != g_stylus.y)))
-    change |= kPosition | kAttribute;
-  if (phase == 6) change |= kCancel;
-  if (!change) change = kPosition | kAttribute;
-
-  g_stylus.in_range = in_range;
-  g_stylus.touching = touch;
-  g_stylus.x = cx;
-  g_stylus.y = cy;
-
-  struct Element {
-    HidEventHeader h;
-    HidDigitizerEventData e;
-  } __attribute__((packed));
-  Element q[2] = {};
-
-  HidEventHeader head{};
-  head.timestamp = mach_time_of(d.input_time, time_ns);
-  head.sender = g_nodes[d.node].id;
-  head.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
-  head.event_count = 2;
-
-  HidDigitizerEventData parent{};
-  parent.size = sizeof parent;
-  parent.type = kDigitizer;
-  parent.options = head.options | kOptDisplayIntegrated;
-  parent.x = cx;
-  parent.y = cy;
-  parent.transducer_type = kStylus;
-  parent.event_mask = change;
-  parent.child_event_mask = change;
-
-  HidDigitizerEventData tip{};
-  tip.size = sizeof tip;
-  tip.type = kDigitizer;
-  tip.options = head.options | (eraser ? kOptInvert : 0);
-  tip.depth = 1;
-  tip.x = cx;
-  tip.y = cy;
-  tip.transducer_index = 1;
-  tip.transducer_type = kStylus;
-  tip.identity = 1;
-  tip.event_mask = change;
-  tip.button_mask = (touch ? 1u : 0u) | (barrel ? 2u : 0u);
-  constexpr double kMaxPencilPressure = 500.0;      // 500 / 120 = 4.1667 UITouch.force
-  constexpr double kNominalPencilPressure = 120.0;  // 120 / 120 = 1.0 UITouch.force
-  constexpr double kHalfPi = 1.5707963267948966;
-  constexpr double kTwoPi = 6.2831853071795865;
-  tip.tip_pressure =
-      touch ? (pressure > 0.f ? (pressure > 1.f ? kMaxPencilPressure
-                                                : static_cast<double>(pressure) * kMaxPencilPressure)
-                              : kNominalPencilPressure)
-            : 0.0;
-  tip.barrel_pressure = barrel ? 1.0 : 0.0;
-  tip.orientation_type = 1;  // kIOHIDDigitizerOrientationTypePolar
-  tip.quality = altitude < 0.f ? 0.0 : altitude > kHalfPi ? kHalfPi : static_cast<double>(altitude);
-  tip.density = azimuth < 0.f ? 0.0 : azimuth >= kTwoPi ? 0.0 : static_cast<double>(azimuth);
-  tip.irregularity = 1.0;  // +0x70: quality
-  tip.major_radius = tip.minor_radius = 0.5;
-
-  q[0].h = head;
-  q[0].e = parent;
-  q[1].h = head;
-  q[1].h.options = tip.options;
-  q[1].e = tip;
-  hid_enqueue(d, q, sizeof q);
+  const uint64_t timestamp = mach_time_of(d.input_time, time_ns);
+  if (trace_move) touches_note(arrived, timestamp);
+  const uint64_t sender = g_nodes[d.node].id;
+  // iOS 18 queues one header with the events' data laid out after it; iOS 27 (and every
+  // other system) gives every event its own header. Both carry the same changes and masks.
+  uint8_t entry[hidfmt::kTouchEntryMax > hidfmt::kTouchEntryMax27 ? hidfmt::kTouchEntryMax : hidfmt::kTouchEntryMax27];
+  const size_t size = g_hid_ios18
+                          ? hidfmt::touch_entry18(g_touch_state, finger, phase, timestamp, sender, entry, sizeof entry)
+                          : hidfmt::touch_entry27(g_touch_state, finger, phase, timestamp, sender, entry, sizeof entry);
+  if (size) hid_enqueue(d, entry, static_cast<uint32_t>(size));
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -2560,8 +1937,7 @@ void enqueue_key(HidService& d, uint32_t usage_page, uint32_t usage, bool down, 
   hid_enqueue(d, &q, sizeof q);
 }
 
-// A wheel's turn is a scroll event along y (a watch's Digital Crown: UIKit makes its wheel
-// event of one). The event's data is an axis event's: the three axes as 16.16 fixed point,
+// A wheel's turn is a scroll event along y: the three axes as 16.16 fixed point,
 // as IOHIDEventCreateScrollEvent of this firmware stores them.
 struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
   uint32_t size, type, options;
@@ -2615,47 +1991,20 @@ void motion_from_host(HidService& d, uint32_t type, double x, double y, double z
   hid_enqueue(d, &q, sizeof q);
 }
 
-struct HidOrientationEventData {  // IOHIDOrientationEventData, 36 bytes (tests/guest/hidmotion.c)
-  uint32_t size, type, options;
-  uint8_t depth, reserved[3];
-  uint32_t usage, unused[3];  // orientation_type 1: the device orientation, as a usage
-  uint32_t orientation_type;
-};
-static_assert(sizeof(HidOrientationEventData) == 36);
-
 // Which way up the phone is held, as UIDeviceOrientation numbers it (1 portrait .. 6 face
 // down): locationd takes usage 100 + it. The AOP's time of the sample comes in a child, a
 // vendor-defined event (Apple's page 0xFF15, usage 2, a u64): locationd skips an orientation
-// whose time is not after the last one's. Each event of a queue entry has its own header.
+// whose time is not after the last one's. iOS 18 lays the entry's events out after one header;
+// iOS 27 gives each its own (hid_format.h).
 void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns) {
   if (orientation < 1 || orientation > 6) return;
-  struct {
-    HidEventHeader h;
-    HidOrientationEventData e;
-    HidEventHeader child_h;
-    uint32_t size, type, options;
-    uint8_t depth, reserved[3];
-    uint16_t usage_page, usage;
-    uint32_t version, length;
-    uint64_t time;
-  } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, time_ns);
-  q.h.sender = g_nodes[d.node].id;
-  q.h.event_count = 2;
-  q.e.size = sizeof q.e;
-  q.e.type = 10;  // kIOHIDEventTypeOrientation
-  q.e.usage = 100 + orientation;
-  q.e.orientation_type = 1;
-  q.child_h = q.h;
-  q.child_h.event_count = 1;
-  q.size = sizeof q - offsetof(decltype(q), size);
-  q.type = 1;  // kIOHIDEventTypeVendorDefined
-  q.depth = 1;
-  q.usage_page = 0xFF15;
-  q.usage = 2;
-  q.length = sizeof q.time;
-  q.time = q.h.timestamp;
-  hid_enqueue(d, &q, sizeof q);
+  const uint64_t timestamp = mach_time_of(d.input_time, time_ns);
+  const uint64_t sender = g_nodes[d.node].id;
+  uint8_t entry[hidfmt::kOrientationEntrySize27];
+  const size_t size = g_hid_ios18
+                          ? hidfmt::orientation_entry18(orientation, timestamp, sender, entry, sizeof entry)
+                          : hidfmt::orientation_entry27(orientation, timestamp, sender, entry, sizeof entry);
+  if (size) hid_enqueue(d, entry, static_cast<uint32_t>(size));
 }
 
 // Device motion as the AOP reports it: CoreMotion's report, version 3, in a vendor-defined
@@ -2747,12 +2096,12 @@ const MotionSensor* motion_sensor_of(int node) {
   return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
 }
 
-// Properties set on a HID or backlight service (io_registry_entry_set_properties or
+// Properties the HID event system sets on a service (io_registry_entry_set_properties or
 // io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
-void service_properties(int node, const Request& rq) {
+void motion_properties(int node, const Request& rq) {
   uint32_t count = 0;
   if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
   if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
@@ -2763,13 +2112,6 @@ void service_properties(int node, const Request& rq) {
   Value v;
   if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
     return;
-  if (g_nodes[node].cls == "AppleARMBacklight") {
-    // CoreBrightness writes a 16.16 slider position independently of physical nits.
-    const Value* level = v.get("DisplayBrightnessSliderPosition");
-    if (level && level->t == Value::kNumber && !level->is_float() && level->num <= 65536)
-      hostlink::brightness(static_cast<uint32_t>(level->num));
-    return;
-  }
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
@@ -2841,53 +2183,13 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
 }
 
-// User devices and the event system live in different guest processes. Deliver reports
-// in order to the process that owns the consumer service's IODataQueue and Mach port.
-struct ButtonReport { uint64_t timestamp; bool down; };
-struct ButtonReports {
-  shm::Lock lock;
-  std::atomic<uint32_t> changed;
-  std::atomic<uint32_t> orientation;  // latest UIDeviceOrientation (1..6, 0=unset -> 1)
-  uint32_t head, count;
-  ButtonReport pending[32];
-};
-ButtonReports* g_buttons;
-pid_t g_button_reader;
-
-// Under g_hid_lock. The ringer is a persistent switch, handled separately.
-std::map<uint32_t, std::set<int>> g_key_sources;
-
-void panel_key(uint32_t key, bool down) {
-  const uint32_t page = key >> 16, usage = key & 0xffff;
-  HidService* d = (page == kUsagePageKeyboard)
-                      ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
-                      : nullptr;
-  if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-  if (d) enqueue_key(*d, page, usage, down);
-}
-
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kDisconnected) {
-    for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
-      it->second.erase(in.source);
-      if (it->second.empty()) {
-        panel_key(it->first, false);
-        it = g_key_sources.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
-      HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
-      if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-      if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
-      else g_stylus = {};
-    }
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       for (uint32_t i = 0; i < 5; ++i) {
-        auto& f = g_fingers[i];
-        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+        const auto& f = g_touch_state[i];
+        if (f.down && g_finger_source[i] == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
       }
     }
     bool release = false;
@@ -2901,37 +2203,17 @@ void input_from_host(const hostlink::Input& in) {
     }
     return;
   }
-  if (in.kind == hostlink::Input::kStylus) {
-    HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
-    if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-    if (!s || !s->queue || !s->notify_port) return;
-    if (in.a == 3) {  // STYLUS_DOWN
-      if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
-        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
-      }
-      g_stylus.source = in.source;
-    } else if (in.a == 0) {  // STYLUS_HOVER_ENTER
-      if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source != in.source) {
-        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
-      }
-      g_stylus.source = in.source;
-    } else if (g_stylus.source != in.source) {
-      return;
-    }
-    stylus_from_host(*s, in.a, in.b, in.x, in.y, in.pressure, in.altitude, in.azimuth, in.time_ns);
-    return;
-  }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
     if (d) {
       if (!d->queue || !d->notify_port || in.a >= 5) return;
-      auto& f = g_fingers[in.a];
+      const auto& f = g_touch_state[in.a];
       if (in.b == 0) {
         // A new panel may already be taking input while the old connection is closing.
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
-        f.source = in.source;
-      } else if (f.source != in.source) return;
+        g_finger_source[in.a] = in.source;
+      } else if (g_finger_source[in.a] != in.source) return;
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else {
       if (in.kind == hostlink::Input::kTouch) {
@@ -3040,19 +2322,11 @@ void input_from_host(const hostlink::Input& in) {
     }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
-    // Track the keyboard and consumer ranges sent by panel clients. Keep repeated
-    // downs, but don't release a key still held on another connection.
-    if ((page == kUsagePageKeyboard && usage <= 0xff) ||
-        (page == kUsagePageConsumer && usage <= 0x3ff)) {
-      if (in.b) {
-        g_key_sources[in.a].insert(in.source);
-      } else if (auto it = g_key_sources.find(in.a); it != g_key_sources.end()) {
-        it->second.erase(in.source);
-        if (!it->second.empty()) return;
-        g_key_sources.erase(it);
-      }
-    }
-    panel_key(in.a, in.b != 0);
+    HidService* d = (page == kUsagePageKeyboard)
+                        ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
+                        : nullptr;
+    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+    if (d) enqueue_key(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
     if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       set_pointer_buttons(in.source, in.a & kPointerButtonMask);
@@ -3065,20 +2339,12 @@ void input_from_host(const hostlink::Input& in) {
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
-      if (m.sensor == hostlink::kOrientation) {
-        uint32_t orient = static_cast<uint32_t>(in.x);
-        const bool synthetic = in.y != 0.f;
-        const bool seed_only = in.z != 0.f;
-        if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
-          g_buttons->orientation.store(orient, std::memory_order_release);
-        if (!seed_only) {
-          if (HidService* d = hid_service_for(m.page, m.usage))
-            orientation_from_host(*d, orient, in.time_ns);
-        }
-        return;
-      }
       HidService* d = hid_service_for(m.page, m.usage);
       if (!d) return;
+      if (m.sensor == hostlink::kOrientation) {
+        orientation_from_host(*d, static_cast<uint32_t>(in.x), in.time_ns);
+        return;
+      }
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }
@@ -3087,6 +2353,18 @@ void input_from_host(const hostlink::Input& in) {
     if (node >= 0) device_motion_from_host(node, in.motion, in.time_ns);
   }
 }
+
+// User devices and the event system live in different guest processes. Deliver reports
+// in order to the process that owns the consumer service's IODataQueue and Mach port.
+struct ButtonReport { uint64_t timestamp; bool down; };
+struct ButtonReports {
+  shm::Lock lock;
+  std::atomic<uint32_t> changed;
+  uint32_t head, count;
+  ButtonReport pending[32];
+};
+ButtonReports* g_buttons;
+pid_t g_button_reader;
 
 int32_t submit_button(ButtonReport report) {
   shm::Hold hold(g_buttons->lock);
@@ -3163,29 +2441,6 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
-// Plane extended-pixel counts are non-negative 32-bit values; reject negative or out-of-range
-// numbers before narrowing so upper bits are never silently truncated.
-bool ext_pixels_of(const Value& d, const char* key, uint32_t* out) {
-  const Value* v = d.get(key);
-  if (!v || v->t != Value::kNumber) return true;
-  if (v->is_float()) {
-    double r = v->real();
-    if (!(r >= 0.0) || r > static_cast<double>(INT32_MAX)) return false;
-    *out = static_cast<uint32_t>(r);
-    return true;
-  }
-  if (v->num > static_cast<uint64_t>(INT32_MAX)) return false;
-  *out = static_cast<uint32_t>(v->num);
-  return true;
-}
-
-bool extended_pixels(const Value& d, iosurface::Plane& plane) {
-  return ext_pixels_of(d, "IOSurfacePlaneExtendedPixelsOnLeft", &plane.ext_left) &&
-         ext_pixels_of(d, "IOSurfacePlaneExtendedPixelsOnRight", &plane.ext_right) &&
-         ext_pixels_of(d, "IOSurfacePlaneExtendedPixelsOnTop", &plane.ext_top) &&
-         ext_pixels_of(d, "IOSurfacePlaneExtendedPixelsOnBottom", &plane.ext_bottom);
-}
-
 bool surface_props(const std::string& ser, iosurface::Props* p) {
   Value d;
   if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
@@ -3210,19 +2465,15 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
         o.base = bv->integer();
         o.has_base = true;
       }
-      if (const Value* ov = pl.get("IOSurfacePlaneOffset"); ov && ov->t == Value::kNumber) {
-        o.offset = ov->integer();
-        o.has_offset = true;
-      }
+      o.offset = num_of(pl, "IOSurfacePlaneOffset");
       o.bytes_per_row = num_of(pl, "IOSurfacePlaneBytesPerRow");
       o.size = num_of(pl, "IOSurfacePlaneSize");
       o.bytes_per_element = static_cast<uint16_t>(num_of(pl, "IOSurfacePlaneBytesPerElement"));
       o.element_width = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementWidth"));
       o.element_height = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementHeight"));
-      if (!extended_pixels(pl, o)) return false;
     }
   }
-  return p->plane_count || extended_pixels(d, p->planes[0]);
+  return true;
 }
 
 }  // namespace
@@ -3246,6 +2497,27 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
     return true;
   }
   return false;
+}
+
+uint32_t device_tree_u32(const char* node, const char* prop, uint32_t fallback) {
+  load();
+  const Node* found = nullptr;
+  for (const Node& n : g_nodes) {
+    if ((n.planes & 2) == 0 || n.name != node) continue;
+    if (found) {
+      // More than one IODeviceTree node with this name: do not guess which one is meant.
+      ILOG(kMissing, "IODeviceTree node %s: more than one match; %s not read", node, prop);
+      return fallback;
+    }
+    found = &n;
+  }
+  if (!found) return fallback;
+  const Value* v = found->props.get(prop);
+  if (!v) return fallback;
+  uint32_t out = 0;
+  if (v->t == Value::kData && idroid::device_tree::u32_from_data(reinterpret_cast<const uint8_t*>(v->s.data()), v->s.size(), &out)) return out;
+  if (v->t == Value::kNumber && idroid::device_tree::u32_from_number(v->num, v->is_float(), &out)) return out;
+  return fallback;
 }
 
 uint64_t user_client_trap(const uint64_t* a) {
@@ -3357,7 +2629,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
         battery::Report rep{};
         int64_t fc = 0;
-        if (battery::enabled() || battery::current(&rep, &fc)) {
+        if (battery::current(&rep, &fc)) {
           uint64_t notifier = battery::add_interest(rq.ports[0], refs, static_cast<uint64_t>(node));
           if (!notifier) {
             out.ret = kIOReturnBadArgument;
@@ -3475,32 +2747,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const Value* v = nullptr;
       Value snapshot;
-      if (options & 2) {
-        for (int c = node; c >= 0 && !v; c = g_nodes[c].parent)
-          v = node_properties(c, snapshot).get(nm.c_str());
-      } else if (options & 1) {
-        v = node_properties(node, snapshot).get(nm.c_str());
-        const int bit = registered_plane_bit(plane);
-        if (!v && bit && (g_nodes[node].planes & bit)) {
-          std::vector<uint8_t> visited(g_nodes.size(), 0);
-          std::deque<int> q;
-          q.push_back(node);
-          visited[static_cast<size_t>(node)] = 1;
-          while (!q.empty() && !v) {
-            int c = q.front();
-            q.pop_front();
-            for (int ch : children_in(c, bit)) {
-              if (visited[static_cast<size_t>(ch)]) continue;
-              visited[static_cast<size_t>(ch)] = 1;
-              v = node_properties(ch, snapshot).get(nm.c_str());
-              if (v) break;
-              q.push_back(ch);
-            }
-          }
+      Value keys;
+      if (nm == "IORegistryEntryPropertyKeys") {
+        // XNU's IORegistryEntry::copyProperty answers this virtual name with the entry's own
+        // property names (copyPropertyKeys -> an array of strings), even though it is not a
+        // stored property. Ordinary registry introspection (e.g. MobileGestalt) lists an
+        // entry's keys this way before reading each property. Scope: this entry's own
+        // properties only; parent/child keys and node metadata do not belong in the list.
+        keys.t = Value::kArray;
+        for (const auto& kv : node_properties(node, snapshot).dict) {
+          Value k;
+          k.t = Value::kString;
+          k.s = kv.first;
+          keys.arr.push_back(std::move(k));
         }
-      } else {
-        v = node_properties(node, snapshot).get(nm.c_str());
+        v = &keys;
       }
+      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
+        v = node_properties(c, snapshot).get(nm.c_str());
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -3659,15 +2923,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2816 && conn) {
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
         release_fast_path(*conn);
-        if (!g_nodes[conn->node].socket.empty()) {
-          std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
-          close_package(*conn);  // which its daemon sees as the client's end
-        }
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
-        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService")))
-          service_properties(n, rq);
+        if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
         out.u32(0);  // result
       }
       return true;
@@ -3699,20 +2958,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      int package_fd = -1;
-      if (!g_nodes[node].socket.empty()) {
-        // The daemon may refuse the client, and is asked before there is a connection.
-        int32_t result = 0;
-        package_fd = iokit_package::open(g_nodes[node].socket.c_str(), g_nodes[node].cls,
-                                         static_cast<uint32_t>(proc::self_pid()), type, &result);
-        if (package_fd < 0) {
-          ILOG(kMissing, "IOServiceOpen %s: its package's daemon answers %#x", g_nodes[node].cls.c_str(), result);
-          out.ret = result;
-          return true;
-        }
-      }
       const uint64_t opened = g_conns.add(node, type);
-      g_conns.at(opened)->package_fd = package_fd;
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -3771,21 +3017,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint64_t> scalars = rd.scalars();
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
+      if (ool_in && ool_in_size && ool_in_size <= (64u << 20))
+        inband.assign(reinterpret_cast<const char*>(ool_in), ool_in_size);
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
-      auto method_reply = [&](const void* data, uint32_t size, const std::vector<uint64_t>& values) {
-        // Swaps and GPU calls take this path every frame. Reserve both counts, the padded
-        // in-band result, the scalars and the OOL size once, after the method sized its reply.
-        const size_t padded = (size_t{size} + 3) & ~size_t{3};
-        out.payload.reserve(4 + padded + 4 + 8 * scalar_out + 8);
-        out.inband(data, size);
-        out.u32(scalar_out);
-        if (scalar_out) out.append(values.data(), 8 * scalar_out);
-        out.u64(ool_written);
-      };
       if (event_port) {
         if (scalar_out > 16) scalar_out = 16;
         std::vector<uint64_t> oscal(scalar_out);
@@ -3796,20 +3034,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = r;
           return true;
         }
-        method_reply(nullptr, 0, oscal);
+        out.inband(nullptr, 0);
+        out.u32(scalar_out);
+        for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
+        out.u64(0);  // ool_output_size
         return true;
-      }
-      if (ool_in_size) {
-        // Validate the guest range before resizing inband (up to 64 MiB) on an invalid pointer.
-        if (!ool_in || ool_in_size > (64u << 20) || !vm::range_in_guest(ool_in, ool_in_size)) {
-          out.ret = kIOReturnBadArgument;
-          return true;
-        }
-        inband.resize(ool_in_size);
-        if (!trap::copy_in(inband.data(), ool_in, ool_in_size)) {
-          out.ret = kIOReturnBadArgument;
-          return true;
-        }
       }
       const Connection cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
@@ -3819,20 +3048,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
-      // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
-      // dump so keychain secrets never enter diagnostic logs.
-      // A request to the credential manager can carry a credential: its own branch below logs
-      // the command's id, and the body stays out of the log.
-      const bool redact_body = (cls == "AppleKeyStore" &&
-                                (selector == 10 || selector == 11 || selector == 43)) ||
-                               cls == "AppleCredentialManager";
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
-        if (!redact_body) {
-          char hex[400] = {};
-          uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
-          for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
-          logf("  io_connect_method body(%u): %s", rq.size, hex);
-        }
+        char hex[400] = {};
+        uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
+        for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
+        logf("  io_connect_method body(%u): %s", rq.size, hex);
         logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
              selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
@@ -3840,41 +3060,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (scalar_out > 16) scalar_out = 16;
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
-      if (!g_nodes[cn.node].socket.empty()) {
-        // A package's service: its daemon answers (iokit_package.h).
-        if (async) { out.ret = kIOReturnUnsupported; return true; }
-        const bool ool = ool_addr && ool_out;
-        std::vector<uint8_t> so;
-        {
-          std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
-          Connection* live = g_conns.at(rq.kobj_data);
-          if (!live || live->package_fd < 0) { out.ret = iokit_package::kNotAttached; return true; }
-          bool broken = false;
-          out.ret = iokit_package::exchange(live->package_fd, iokit_package::kMethod,
-                                            static_cast<uint32_t>(proc::self_pid()), selector, scalars, inband,
-                                            scalar_out, ool ? static_cast<uint32_t>(std::min<uint64_t>(ool_out, iokit_package::kMaxBytes)) : inband_out,
-                                            &oscal, &so, &broken);
-          if (broken) {
-            logf("ikernel: IOKit service %s of a package: its daemon did not answer selector %u (%#x)", cls.c_str(),
-                 selector, static_cast<uint32_t>(out.ret));
-            close_package(*live);
-          }
-        }
-        if (out.ret) return true;
-        oscal.resize(scalar_out);
-        if (ool) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
-            out.ret = kIOReturnBadArgument;
-            return true;
-          }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
-          ool_written = so.size();
-          inband_out = 0;
-        } else {
-          obytes = so;
-          inband_out = static_cast<uint32_t>(so.size());
-        }
-      } else if (cls == "IOHIDResource") {
+      if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
@@ -3919,42 +3105,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
         }
-      } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
-        // CPU scaler::transfer does not wait on or signal IOSurfaceSharedEvent ports carried in
-        // IOSurfaceAccelerator requests. Returning success without signaling leaves CARenderServer
-        // (backboardd virtualframebuffer / external displays) deadlocked in
-        // commitAndWaitUntilSubmitted on the unsignaled event while holding the render server
-        // mutex, freezing the display. Refuse calls that reference any GPU shared-event port, or
-        // come from backboardd when Metal is available to it (so it falls back to Metal GPU blit,
-        // while main-display YCbCr composition uses Composer::shown directly and --gpu-not
-        // backboardd retains CPU scaler transfers).
-        const char* exe_base = strrchr(g_exe_path, '/');
-        bool has_event_port = gpu::present() && !gpu::kept_from_here() &&
-                              strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0;
-        if (!has_event_port) {
-          for (uint64_t s : scalars) {
-            if (s && s <= 0xffffffffu && swap_event_name(static_cast<uint32_t>(s))) {
-              has_event_port = true;
-              break;
-            }
-          }
-        }
-        if (!has_event_port && selector == 1 && inband.size() >= 0x1b0) {
-          for (size_t o = 0x70; o + 4 <= inband.size(); o += 4) {
-            uint32_t w = 0;
-            memcpy(&w, inband.data() + o, 4);
-            if (w && swap_event_name(w)) {
-              has_event_port = true;
-              break;
-            }
-          }
-        }
-        if (has_event_port) {
-          out.ret = kIOReturnUnsupported;
-          return true;
-        }
-        out.ret = scaler::method(selector, inband);
-        if (out.ret) return true;
       } else if (cls == "IOSurfaceRoot" && async) {
         // Notification registrations (surface events for this client): accepted, never
         // fired.
@@ -3975,9 +3125,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             out.ret = kIOReturnNoSpace;
             return true;
           }
-          if (!so.empty() && !trap::copy_out(ool_addr, so.data(), so.size())) {
-            out.ret = kIOReturnBadArgument;
-            return true;
+          if (!so.empty()) {
+            if (!vm::range_in_guest(ool_addr, so.size())) {
+              out.ret = kIOReturnBadArgument;
+              return true;
+            }
+            memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
           }
           ool_written = so.size();
           inband_out = 0;
@@ -4000,19 +3153,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[1] = kPanelHeight;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
           oscal[0] = kPanelPpi;
-        } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: inches, {height, width}
-          const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
-          float area_in[2] = {static_cast<float>(kPanelHeight) / ppi,
-                              static_cast<float>(kPanelWidth) / ppi};
-          memcpy(obytes.data(), area_in, 8);
+        } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: mm, two floats
+          float mm[2] = {kPanelWidth * 25.4f / kPanelPpi, kPanelHeight * 25.4f / kPanelPpi};
+          memcpy(obytes.data(), mm, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           const bool on = scalars[0] != 0;
           g_panel_on->store(on, std::memory_order_release);
           hostlink::power(on);
-          if (!on) {
-            swaps_blank();
-            if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
-          }
+          if (!on) swaps_blank();
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
@@ -4038,32 +3186,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // Where it names events (its 5 slots of them: the value to wait for at 0x50 and
           // the value to signal at 0x78, 8 bytes each; the two events' ports at 0x2a8 and
           // 0x2bc, 4 bytes each), the swap is shown once those it waits on are there.
-          // On macOS 27.3 (sz >= 0x830), swap id / layer ids / rects / active_mask / event ports
-          // are shifted by +0x40 relative to 27.2.1 (sz < 0x830).
-          const size_t delta = (inband.size() >= 0x830) ? 0x40 : 0;
           uint32_t ids[5];
-          memcpy(ids, inband.data() + 0x98 + delta, sizeof ids);
-          const bool mac = identity::mac();
-          constexpr uint32_t kCursorLayer = 1u << 1;
-          uint32_t active_mask = 0;
-          if (mac && inband.size() >= 0x150 + delta) {
-            memcpy(&active_mask, inband.data() + 0x14c + delta, sizeof active_mask);
-          }
-          // A cursor-only update can still name the previous desktop surface. Leave it
-          // on screen instead of submitting another present for it. Keep the existing
-          // surface selection for other masks, including requests without a mask.
-          const bool cursor_only = active_mask == kCursorLayer;
+          memcpy(ids, inband.data() + 0x98, sizeof ids);
           Swap swap;
           swap.id = ids[0];
-          for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
+          for (int l = 1; l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
-            if (mac && l == 2) continue;
             if (l > 1) {
-              // Skip small overlay/cursor layers so they do not replace the primary scanout surface.
+              // Skip small overlay/cursor layers (e.g. 128x128 HW cursor on layer 2) on
+              // cursor-only swaps so they do not replace the primary scanout surface.
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= kPanelWidth / 2 && lay.height >= kPanelHeight / 2;
+              const bool full = lay.width >= g_panel_width / 2 && lay.height >= g_panel_height / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
@@ -4074,41 +3209,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
             swap.surface = ids[l];
           }
-          // Each layer's rectangles: the part of its surface shown at 0xac and where on the
-          // panel at 0x10c, 16 bytes a layer (x, y, width, height).
-          if (!cursor_only && inband.size() >= 0x14c + delta)
-            for (int l = 0; l < 4; ++l) {
-              if (!ids[l + 1]) continue;
-              if (mac && l == 1) continue;
-              SwapLayer layer{ids[l + 1], {}, {}, nullptr, false};
-              memcpy(layer.src, inband.data() + 0xac + delta + 0x10 * l, 16);
-              memcpy(layer.dst, inband.data() + 0x10c + delta + 0x10 * l, 16);
-              iosurface::Props lp;
-              void* base;
-              const uint32_t id = layer.surface;
-              if (iosurface::hold(id, &lp, &base)) {
-                layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
-                layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
-                layer.presentable = valid_picture_layout(lp);
-              }
-              swap.layers.push_back(layer);
-            }
-          if (inband.size() >= 0x2d0 + delta) {
+          if (inband.size() >= 0x2d0) {
             for (int slot = 0; slot < 5; ++slot) {
               uint32_t ports[2];
               uint64_t values[2];
-              memcpy(&ports[0], inband.data() + 0x2a8 + delta + 4 * slot, 4);
-              memcpy(&ports[1], inband.data() + 0x2bc + delta + 4 * slot, 4);
+              memcpy(&ports[0], inband.data() + 0x2a8 + 4 * slot, 4);
+              memcpy(&ports[1], inband.data() + 0x2bc + 4 * slot, 4);
               memcpy(&values[0], inband.data() + 0x50 + 8 * slot, 8);
               memcpy(&values[1], inband.data() + 0x78 + 8 * slot, 8);
               if (uint64_t name = swap_event_name(ports[0])) swap.waits.push_back({name, values[0]});
               if (uint64_t name = swap_event_name(ports[1])) swap.signals.push_back({name, values[1]});
             }
           }
-          if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2]);
-          if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
-            swap_end(std::move(swap));
-          }
+          swap_end(std::move(swap));
         }
       } else if (conforms(g_nodes[cn.node], "AppleSMC")) {
         // AppleSMCClient: 0 open, 1 close, 2 a command in libSMC's parameter block (0xa8
@@ -4155,11 +3268,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         inband_out = static_cast<uint32_t>(inband.size() - 8);
         obytes.assign(inband.begin() + 8, inband.end());
-      } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35)) {
-        // selector 35 (aks_get_extended_device_state) is read by SpringBoard's MobileKeyBag
-        // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17; zeros parse as
-        // sls 0, which SpringBoard takes for a device with a passcode, and cancelling Settings >
-        // General > Shut Down then shows the passcode keypad.
+      } else if (cls == "AppleKeyStore" && selector == 17) {
         // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
         // MobileKeyBag reads the integer "sls" as the device lock state. On a device
         // without a passcode that state is 3 (disabled), distinct from selector 7's flags.
@@ -4171,48 +3280,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
-      } else if (cls == "AppleKeyStore" && selector == 43) {
-        // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
-        // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
-        if (async) {
-          out.ret = kIOReturnUnsupported;
-          return true;
-        }
-        if (scalars.size() != 1 || inband.empty() || scalar_out != 0) {
-          out.ret = kIOReturnBadArgument;
-          return true;
-        }
-        std::vector<uint8_t> resp;
-        int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
-                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
-        if (r) {
-          ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
-          out.ret = r;
-          return true;
-        }
-        if (ool_out) {
-          if (!ool_addr) {
-            out.ret = kIOReturnBadArgument;
-            return true;
-          }
-          if (resp.size() > ool_out) {
-            out.ret = kIOReturnNoSpace;
-            return true;
-          }
-          if (!resp.empty() && !trap::copy_out(ool_addr, resp.data(), resp.size())) {
-            out.ret = kIOReturnBadArgument;
-            return true;
-          }
-          ool_written = resp.size();
-          inband_out = 0;
-        } else {
-          if (resp.size() > inband_out) {
-            out.ret = kIOReturnNoSpace;
-            return true;
-          }
-          obytes.assign(resp.begin(), resp.end());
-          inband_out = static_cast<uint32_t>(resp.size());
-        }
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
@@ -4225,146 +3292,45 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // the matching event) -> the event. Only the telephony device answers copyEvent,
         // with the ring/silent switch's position; nothing takes element values.
         if (selector == 2) {
+          struct {
+            HidEventHeader h;
+            HidKeyboardEventData e;
+          } __attribute__((packed)) q{};
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");
-          if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageDeviceOrientation &&
-              !scalars.empty() && scalars[0] == 10) {
-            struct {
-              HidEventHeader h;
-              HidOrientationEventData e;
-            } __attribute__((packed)) oq{};
-            oq.h.timestamp = commpage::absolute_time();
-            oq.h.sender = g_nodes[cn.node].id;
-            oq.h.options = kHidOptAbsolute;
-            oq.h.event_count = 1;
-            oq.e.size = sizeof oq.e;
-            oq.e.type = 10;  // kIOHIDEventTypeOrientation
-            oq.e.orientation_type = 1;
-            uint32_t cur_orient = g_buttons ? g_buttons->orientation.load(std::memory_order_acquire) : 1;
-            if (cur_orient < 1 || cur_orient > 6) cur_orient = 1;
-            oq.e.usage = 100 + cur_orient;
-            if (ool_addr && ool_out) {
-              if (ool_out < sizeof oq || !vm::range_in_guest(ool_addr, sizeof oq)) { out.ret = kIOReturnBadArgument; return true; }
-              memcpy(reinterpret_cast<void*>(ool_addr), &oq, sizeof oq);
-              ool_written = sizeof oq;
-              inband_out = 0;
-            } else {
-              if (inband_out < sizeof oq) { out.ret = kIOReturnBadArgument; return true; }
-              inband_out = sizeof oq;
-              memcpy(obytes.data(), &oq, sizeof oq);
-            }
+          HidKeyboardEventData match{};
+          if (inband.size() >= sizeof q) memcpy(&match, inband.data() + sizeof q.h, sizeof match);
+          if (!page || page->num != kUsagePageTelephony || !usage || usage->num != kUsageTelephonyPhone ||
+              scalars.empty() || scalars[0] != 3 || match.usage_page != kUsagePageTelephony ||
+              match.usage != kUsageRinger) {
+            out.ret = kIOReturnUnsupported;
+            return true;
+          }
+          q.h.timestamp = commpage::absolute_time();
+          q.h.sender = g_nodes[cn.node].id;
+          q.h.options = kHidOptAbsolute;
+          q.h.event_count = 1;
+          q.e.size = sizeof q.e;
+          q.e.type = 3;  // keyboard
+          q.e.options = kHidOptAbsolute;
+          q.e.usage_page = kUsagePageTelephony;
+          q.e.usage = kUsageRinger;
+          {
+            std::lock_guard<std::mutex> hold(g_hid_lock);
+            q.e.down = g_ringer_on;
+          }
+          if (ool_addr && ool_out) {
+            if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
+            memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+            ool_written = sizeof q;
+            inband_out = 0;
           } else {
-            struct {
-              HidEventHeader h;
-              HidKeyboardEventData e;
-            } __attribute__((packed)) q{};
-            HidKeyboardEventData match{};
-            if (inband.size() >= sizeof q) memcpy(&match, inband.data() + sizeof q.h, sizeof match);
-            if (!page || page->num != kUsagePageTelephony || !usage || usage->num != kUsageTelephonyPhone ||
-                scalars.empty() || scalars[0] != 3 || match.usage_page != kUsagePageTelephony ||
-                match.usage != kUsageRinger) {
-              out.ret = kIOReturnUnsupported;
-              return true;
-            }
-            q.h.timestamp = commpage::absolute_time();
-            q.h.sender = g_nodes[cn.node].id;
-            q.h.options = kHidOptAbsolute;
-            q.h.event_count = 1;
-            q.e.size = sizeof q.e;
-            q.e.type = 3;  // keyboard
-            q.e.options = kHidOptAbsolute;
-            q.e.usage_page = kUsagePageTelephony;
-            q.e.usage = kUsageRinger;
-            {
-              std::lock_guard<std::mutex> hold(g_hid_lock);
-              q.e.down = g_ringer_on;
-            }
-            if (ool_addr && ool_out) {
-              if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
-              memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
-              ool_written = sizeof q;
-              inband_out = 0;
-            } else {
-              if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
-              inband_out = sizeof q;
-              memcpy(obytes.data(), &q, sizeof q);
-            }
+            if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
+            inband_out = sizeof q;
+            memcpy(obytes.data(), &q, sizeof q);
           }
         } else if (selector > 1) {
-          out.ret = kIOReturnUnsupported;
-          return true;
-        }
-      } else if (cls == "AppleCredentialManager") {
-        // ACMKernelControl's one method: a command ('DRCS' magic, command id at +4, version
-        // 2 at +7, payload from +8) in, its answer out.
-        // The command's id only: what follows it can carry a credential.
-        ILOG(kMissing, "ACM command %#x, selector %u: %zu bytes in, %u out",
-             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector, inband.size(), inband_out);
-        if (selector == 2 && scalar_out >= 1) {
-          // The library's read of the kext's log level (updateLogLevelFromKext): 0.
-          oscal[0] = 0;
-        } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4) &&
-                   (static_cast<uint8_t>(inband[4]) == 0x24 || static_cast<uint8_t>(inband[4]) == 0x34)) {
-          // ACMContextCreate (0x24; 0x34 with the flags): a 21-byte answer, as the library
-          // reads it: the new context's 16-byte identifier, a flag byte, and 4 bytes it keeps
-          // in the context. Identifiers are only names: the kext's contexts hold no secret
-          // here (no passcode is set, and nothing is verified against one).
-          if (inband_out < 21) { out.ret = kIOReturnBadArgument; return true; }
-          inband_out = 21;
-          obytes.assign(21, 0);
-          if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
-        } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
-          // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
-          // library's own code says which reply it reads). No passcode is set, so no
-          // credential is held and no variable has a value.
-          //   0x02 ContextDelete(id), 0x05 ContextAddCredentialWithScope, 0x06 and 0x09
-          //   RemoveCredentialsBy..., no output: done;
-          //   0x19 GetEnvironmentVariable(id u32) -> its value, raw: 4 bytes, 0;
-          //   0x29 ContextGetData(id, type, ...) -> the data, raw: 4 bytes, 0;
-          //   0x33 SEPControl -> a length (u32) and that many bytes (below);
-          //   0x13 ContextGetExternalForm(id), no output: the external form is the
-          //   identifier itself, which the library copies once the call succeeds;
-          //   0x03 ContextVerifyPolicy(id, policy, ...) -> whether it is satisfied (u32)
-          //   and the requirement that would satisfy it (acm.h).
-          switch (static_cast<uint8_t>(inband[4])) {
-            case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
-              inband_out = 0;
-              break;
-            case 0x19: case 0x29:
-              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
-              inband_out = 4;
-              obytes.assign(4, 0);
-              break;
-            case 0x03: {
-              if (!acm::device_owner_policy(inband.data(), inband.size())) {
-                out.ret = kIOReturnUnsupported;
-                return true;
-              }
-              if (inband_out < sizeof acm::kUnsatisfiedPasscode) { out.ret = kIOReturnNoSpace; return true; }
-              inband_out = sizeof acm::kUnsatisfiedPasscode;
-              obytes.assign(inband_out, 0);
-              memcpy(obytes.data(), acm::kUnsatisfiedPasscode, inband_out);
-              break;
-            }
-            case 0x33: {
-              // SEPControl (acm.h): a length (u32) and that many bytes, all zero.
-              uint32_t length = 0;
-              if (!acm::sep_control(inband.data(), inband.size(), length)) {
-                out.ret = kIOReturnBadArgument;
-                return true;
-              }
-              if (inband_out < 4 + length) { out.ret = kIOReturnNoSpace; return true; }
-              inband_out = 4 + length;
-              obytes.assign(inband_out, 0);
-              memcpy(obytes.data(), &length, 4);
-              break;
-            }
-            default:
-              out.ret = kIOReturnUnsupported;
-              return true;
-          }
-        } else {
           out.ret = kIOReturnUnsupported;
           return true;
         }
@@ -4372,7 +3338,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      method_reply(obytes.data(), inband_out, oscal);
+      out.inband(obytes.data(), inband_out);
+      out.u32(scalar_out);
+      for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
+      out.u64(ool_written);  // ool_output_size
       return true;
     }
     default:
@@ -4383,16 +3352,50 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   (void)kIOReturnNoDevice;
 }
 
-void set_serial(const char* serial) {
-  Hold hold(g_load_lock);
-  if (!serial || !serial[0]) {
-    g_serial_override[0] = '\0';
-  } else {
-    snprintf(g_serial_override, sizeof g_serial_override, "%s", serial);
-  }
-  if (g_loaded.load(std::memory_order_acquire)) configure_platform();
+// ---- HID event serialization format of the guest ----
+// iOS 18.6.2 queues flat entries with 104-byte 16.16 digitizer data; iOS 27.2.1 keeps the
+// per-event headers and 160-byte double data this kernel has always emitted. The format is
+// chosen once at startup from the root's SystemVersion.plist; anything else stays on iOS 27.
+
+// The root's ProductVersion (e.g. "18.6.2"); false when it cannot be read or parsed.
+bool guest_os_version(char* version, size_t cap, int* major) {
+  char guest[path::kMax];
+  if (path::resolve("/System/Library/CoreServices/SystemVersion.plist", true, guest) != 0) return false;
+  int fd = open(guest, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[2048];
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  const char* k = strstr(buf, "<key>ProductVersion</key>");
+  const char* s = k ? strstr(k, "<string>") : nullptr;
+  const char* e = s ? strstr(s, "</string>") : nullptr;
+  if (!e) return false;
+  s += 8;
+  size_t len = static_cast<size_t>(e - s);
+  if (len >= cap) len = cap - 1;
+  memcpy(version, s, len);
+  version[len] = 0;
+  int m = 0;
+  for (const char* p = s; p < e && *p >= '0' && *p <= '9'; ++p) m = m * 10 + (*p - '0');
+  *major = m;
+  return true;
 }
 
-void init() { g_latest_motion = shm::make<LatestMotion>(); }
+void init() {
+  g_latest_motion = shm::make<LatestMotion>();
+  char version[32] = "";
+  int major = 0;
+  if (guest_os_version(version, sizeof version, &major)) {
+    g_hid_ios18 = major == 18;
+    logf("ikernel: HID: guest OS %s: %s event serialization", version,
+         g_hid_ios18 ? "iOS 18 (one header, 104-byte 16.16 digitizer data)"
+                     : "iOS 27 (per-event headers, 160-byte digitizer data)");
+  } else {
+    g_hid_ios18 = false;
+    logf("ikernel: HID: guest OS version not readable: iOS 27 event serialization (default)");
+  }
+}
 
 }  // namespace idroid::iokit

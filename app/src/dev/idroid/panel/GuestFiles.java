@@ -29,54 +29,71 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo) {
-        Device device = Device.current(c);
-        if (device == Device.MAC) {
-            copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-            copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
-            daemonJobs(c, root, false);
-            timeZone(root, device);
-            registry(c, root);
-            return;
-        }
-        if (!device.ios()) {  // the daemons and the driver are built for iOS
-            // fwprep's part of an update all the same: its daemon lists and the cache's code
-            // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root, false);
-            registry(c, root);
-            return;
-        }
-        if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
-        copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
-        // With the launch daemons of the bootstrap's packages where that setting is on: a
-        // boot without it (off, or a safe boot) runs none of them.
-        daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root));
+    /**
+     * The non-version files every boot puts in place: the speaker's driver, the daemons and
+     * their launchd jobs, the 8-bit framebuffer preference and the time zone. Best effort as
+     * before; the registry/version refresh and its verification are BootGuard's job.
+     */
+    static void prepareRoot(Context c, File root) {
+        copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+        copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        daemonJobs(c, root);
         shallowFramebuffer(root);
-        timeZone(root, device);
-        registry(c, root);
-        if (enableCamera) camera(c, root);
-        File downloads = SileoDownload.dir(root.getParentFile());
-        try {
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            SileoBootstrap.installOrRefresh(enableSileo ? SileoDownload.archive(fwprep, downloads) : null,
-                    root, enableSileo, GuestFiles::setGuestMode);
-            if (SileoBootstrap.isInstalled(root)) SileoDownload.clear(downloads);
-        } catch (IOException e) {
-            Log.w(TAG, "cannot prepare rootless bootstrap", e);
-            // Not to be tried again at every boot: Settings shows it off and downloads again.
-            if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
-        }
+        timeZone(root);
+    }
+
+    /** The libfwprep.so this build runs (the boot guard requires it to exist). */
+    static File fwprepBinary(Context c) {
+        return new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+    }
+
+    /** Display path of a diagnostic file, e.g. files/ios18/fwprep-registry.log. */
+    static String displayPath(Context c, File f) {
+        String base = c.getFilesDir().getPath();
+        String path = f.getPath();
+        if (path.equals(base)) return "files";
+        if (path.startsWith(base + File.separator)) return "files/" + path.substring(base.length() + 1);
+        return path;
+    }
+
+    static File registryLog(File home) { return new File(home, "fwprep-registry.log"); }
+
+    static File verifyLog(File home) { return new File(home, "fwprep-verify.log"); }
+
+    static File cameraLog(Context c) { return new File(c.getFilesDir(), "fwprep-camera.log"); }
+
+    private static File firmwareTree(Context c) {
+        return new File(FirmwareDownload.dir(c), Device.current(c).deviceTree());
+    }
+
+    /** `fwprep registry -root ROOT -device MODEL [TREE]`: refresh this root's registry. */
+    static java.util.List<String> registryCommand(Context c, File root) {
+        java.util.List<String> cmd = new java.util.ArrayList<>(Arrays.asList(
+                fwprepBinary(c).getPath(), "registry", "-root", root.getPath(), "-device", Device.current(c).model));
+        File tree = firmwareTree(c);
+        if (tree.exists()) cmd.add(tree.getPath());
+        return cmd;
+    }
+
+    /** `fwprep verify -root ROOT -device MODEL`: structural check of the root's version state. */
+    static java.util.List<String> verifyCommand(Context c, File root) {
+        return new java.util.ArrayList<>(Arrays.asList(
+                fwprepBinary(c).getPath(), "verify", "-root", root.getPath(), "-device", Device.current(c).model));
+    }
+
+    /** Camera preparation (best effort): may rewrite the registry's camera services. */
+    static void prepareCamera(Context c, File root) {
+        camera(c, root);
     }
 
     private static void camera(Context c, File root) {
         File staging = new File(c.getFilesDir(), "camera-provider");
-        if (copyCached(c, "assets/camera/", staging) == 0) return;
+        if (copy(c, "assets/camera/", staging) == 0) return;
+        File log = cameraLog(c);
+        String logPath = displayPath(c, log);
         try {
             // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
             org.json.JSONObject lenses = CameraLink.capabilities(c);
-            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
-                    .putBoolean(CameraLink.HAS_WIDE, lenses.has(CameraLink.ULTRA_WIDE)).apply();
             File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
             android.util.AtomicFile file = new android.util.AtomicFile(inventory);
             FileOutputStream out = file.startWrite();
@@ -88,19 +105,23 @@ final class GuestFiles {
                 throw e;
             }
             if (lenses.length() == 0) return;
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            File fwprep = fwprepBinary(c);
             Process p = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
                     new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
-            if (!BootWait.exited(p, 30)) {
-                p.destroyForcibly();
-                Log.w(TAG, "Camera preparation timed out");
-            } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (files/fwprep-camera.log)");
+                    .redirectOutput(log).start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                Log.w(TAG, "camera preparation timed out (see " + logPath + ")");
+                String term = BootGuard.terminate(p);
+                if (term == null) Log.w(TAG, "camera preparation child could not be confirmed exited (see " + logPath + ")");
+            } else if (p.exitValue() != 0) {
+                Log.w(TAG, "camera preparation failed (see " + logPath + ")");
+            }
         } catch (IOException | android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
-            Log.w(TAG, "Cannot prepare camera", e);
+            Log.w(TAG, "cannot prepare camera (see " + logPath + ")", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            Log.w(TAG, "camera preparation interrupted (see " + logPath + ")");
         }
     }
 
@@ -112,7 +133,7 @@ final class GuestFiles {
      * zone Android changed to while the guest was off holds at the next. A zone the firmware's data
      * does not have leaves the link as it is.
      */
-    private static void timeZone(File root, Device device) {
+    private static void timeZone(File root) {
         String zone = java.util.TimeZone.getDefault().getID();
         if (!zone.matches("[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*")) return;
         if (!new File(root, "usr/share/zoneinfo.default/" + zone).isFile()) {
@@ -121,9 +142,6 @@ final class GuestFiles {
         }
         String target = "/var/db/timezone/zoneinfo/" + zone;
         setTimeZoneLink(new File(root, "private/var/db/timezone/localtime"), target);
-        // macOS seeds /etc/localtime as a separate link directly to US/Pacific.
-        // The menu bar and date read that link even when the one above is current.
-        if (device == Device.MAC) setTimeZoneLink(new File(root, "private/etc/localtime"), target);
     }
 
     private static void setTimeZoneLink(File link, String target) {
@@ -140,32 +158,6 @@ final class GuestFiles {
             android.system.Os.rename(fresh.getPath(), link.getPath());
         } catch (android.system.ErrnoException e) {
             Log.w(TAG, "cannot set guest time zone at " + link, e);
-        }
-    }
-
-    /**
-     * The IOKit registry of this build's fwprep: `fwprep registry -root` makes it again when an
-     * older one made it, from the device tree the root keeps, or, in a root installed before
-     * it kept one, from the download's or by updating the existing registry in place.
-     */
-    private static void registry(Context c, File root) {
-        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        if (!fwprep.exists()) return;
-        File tree = new File(FirmwareDownload.dir(c), Device.current(c).deviceTree());
-        java.util.List<String> cmd = new java.util.ArrayList<>(
-                Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
-        if (tree.exists()) cmd.add(tree.getPath());
-        try {
-            Process p = new ProcessBuilder(cmd)
-                    .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
-                    .start();
-            if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
-        } catch (IOException e) {
-            Log.w(TAG, "cannot make the registry again", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
     }
 
@@ -203,54 +195,29 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static void daemonJobs(Context c, File root, boolean packages) {
+    private static void daemonJobs(Context c, File root) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
                 && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
         try {
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            File fwprep = fwprepBinary(c);
             if (!fwprep.exists()) {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
-            java.util.List<String> command = new java.util.ArrayList<>(
-                    java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
-            if (packages) command.add("-packages");
-            Process p = new ProcessBuilder(command)
+            File log = new File(root.getParentFile(), "fwprep-job.log");
+            String logPath = displayPath(c, log);
+            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
+                    .redirectOutput(log)
                     .start();
-            if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                Log.w(TAG, "fwprep job timed out (see " + logPath + ")");
+                p.destroy();
+            } else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (see " + logPath + ")");
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Applies host owner-writable permissions while persisting restrictive guest modes (e.g. 0440
-     * read-only configuration files) in user.idroid.mode, matching kernel/darwin.cpp.
-     */
-    static void setGuestMode(File f, int mode, boolean directory) throws IOException {
-        int guestPerms = mode & 07777;
-        int hostPerms = (guestPerms & 0777) | (directory ? 0700 : 0600);
-        chmod(f, hostPerms);
-        try {
-            if (guestPerms != hostPerms) {
-                byte[] raw = new byte[] {
-                    (byte) (guestPerms & 0xff),
-                    (byte) ((guestPerms >> 8) & 0xff),
-                };
-                android.system.Os.setxattr(f.getPath(), "user.idroid.mode", raw, 0);
-            } else {
-                try {
-                    android.system.Os.removexattr(f.getPath(), "user.idroid.mode");
-                } catch (android.system.ErrnoException ignored) {
-                }
-            }
-        } catch (android.system.ErrnoException e) {
-            throw new IOException("setxattr user.idroid.mode " + Integer.toOctalString(guestPerms) + " " + f, e);
         }
     }
 
@@ -266,24 +233,11 @@ final class GuestFiles {
     /**
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
-     * Does not write a persistent stamp so one-off staging destinations do not accumulate stamps.
      */
     static int copy(Context c, String prefix, File to) {
-        return copy(c, prefix, to, false);
-    }
-
-    /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */
-    private static int copyCached(Context c, String prefix, File to) {
-        return copy(c, prefix, to, true);
-    }
-
-    private static int copy(Context c, String prefix, File to, boolean useStamp) {
         try {
-            File stamp = useStamp
-                    ? BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), prefix, to)
-                    : null;
             return BundleAssets.install(
-                    new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod, stamp);
+                    new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod);
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);
             return 0;

@@ -1,13 +1,11 @@
-# New issues come only from the forms beside this file (bug.yml). Questions, requests for a
-# device and ideas go to Discussions, so the issues stay problems with their logs.
 blank_issues_enabled: false
 contact_links:
-  - name: Known issues and requirements
-    url: https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md
-    about: "A stuck first boot, an unsupported GPU, a processor or kernel below the requirements: look here first."
-  - name: Questions
-    url: https://github.com/tiann/iDroid/discussions/categories/q-a
-    about: How to use it, how long it takes, whether a phone can run it.
-  - name: Ideas and requests for a device
-    url: https://github.com/tiann/iDroid/discussions/categories/ideas
-    about: New features, a GPU or processor you would like supported.
+  - name: Known issues and verified limits
+    url: https://github.com/FollowVocal/F18droid/blob/main/KNOWN-ISSUES.md
+    about: Read verified scope and known limitations before opening an issue.
+  - name: Build guide
+    url: https://github.com/FollowVocal/F18droid/blob/main/BUILDING.md
+    about: Build instructions, source layout, dependency pins and component map.
+  - name: Third-party rights and licenses
+    url: https://github.com/FollowVocal/F18droid/blob/main/docs/THIRD-PARTY-RIGHTS.md
+    about: File-level rights notes and license information.

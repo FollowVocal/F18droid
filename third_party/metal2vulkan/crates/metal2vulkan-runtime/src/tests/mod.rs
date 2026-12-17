@@ -1,0 +1,368 @@
+mod ahead;
+mod alias;
+mod aliased_encoders;
+mod announced_overs;
+mod alpha_test;
+mod argument_sampling;
+mod argument_tier;
+mod arrays;
+mod attachment_views;
+mod barycentrics;
+mod bicubic;
+mod bicubic_draw;
+mod bicubic_line;
+mod bind_without_index;
+mod blit;
+mod blit_options;
+mod border;
+mod buffer_accesses;
+mod cache;
+mod choice;
+mod chroma_makes;
+mod chroma_pairs;
+mod chroma_time;
+mod coherence;
+mod coherent_texels;
+pub(crate) mod command;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod completion_orders;
+mod compute;
+mod copy_cause;
+mod copy_out;
+mod copy_over;
+mod cube_reads;
+mod cube_views;
+mod d3d11;
+mod d3d11_reads;
+mod deep_threadgroups;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod depth_planes;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod depth_stencil_copy;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod depth_stencil_route;
+mod device;
+mod dispatch_tiles;
+mod dma_bufs;
+pub(crate) mod draw;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod event_values;
+mod export;
+mod exported_overs;
+mod extended_range;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod failed_waits;
+mod fault;
+mod feature_enables;
+mod fence;
+mod fetch;
+mod filter_nest;
+mod first_use_sites;
+mod float_depth;
+mod floor;
+mod function_tables;
+mod gpu_span;
+mod half_simd_reductions;
+mod hazard;
+mod heap;
+mod heap_alias;
+mod held_loop_reads;
+mod host_in_place;
+mod image_reads;
+mod imageblock;
+mod import;
+mod import_overs;
+mod import_time;
+mod imported_aliases;
+mod in_place_reads;
+mod in_place_views;
+mod indirect;
+mod interpolation;
+mod interpolation_exact;
+mod kept;
+mod kept_libraries;
+mod kernel_map;
+mod kernel_variants;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod kernels;
+mod large;
+mod later_cells;
+mod layered;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) mod layouts;
+mod linear_planes;
+#[cfg(m2v_gpu)]
+mod locks;
+mod lost_writes;
+mod lowered;
+mod main_cells;
+mod make_parts;
+mod maker_yield;
+mod managed;
+mod memory;
+mod memoryless;
+mod mesh_draw;
+mod mesh_state;
+mod min_lod;
+mod mipmaps;
+mod mismatched_varyings;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod multisample_bytes;
+mod narrow;
+mod nil_slots;
+mod no_attachment;
+mod null_descriptor;
+mod one_path;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod opencl_barriers;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod opencl_data;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod opencl_kernels;
+mod opencl_lines;
+mod opencl_local;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod opencl_mode;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod opencl_shapes;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod opencl_swizzles;
+mod opengl_mode;
+mod over;
+mod over_aliases;
+mod over_causes;
+mod over_reads;
+mod pass;
+mod patch;
+mod pixel_format_info;
+mod pixel_interlock;
+mod places;
+mod plane_parts;
+mod point_size_note;
+mod pool_reach;
+mod present;
+mod private_arena;
+mod private_sinks;
+mod push_window;
+mod quad_control;
+mod query_only_textures;
+mod raster;
+mod read_write_tier;
+mod readback;
+pub(crate) mod real_size;
+mod real_size_overs;
+mod real_size_renders;
+mod recorders;
+mod reflection_answers;
+mod refusal_basis;
+mod releases_done;
+mod render;
+mod render_pass;
+mod resolve;
+mod restore_batch;
+mod restore_waits;
+mod ring;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod sample_interpolation;
+mod sample_positions;
+mod sampler;
+mod sampling;
+mod set_pools;
+mod shadow;
+mod signed_zeros;
+mod sites;
+mod slot_usage;
+mod small_levels;
+mod spill;
+mod srgb_twin;
+mod stage;
+mod staging;
+#[cfg(m2v_gpu)]
+mod stamps;
+mod state_answers;
+mod stencil_export;
+mod storage_element;
+mod storage_levels;
+mod stored_slot_pointers;
+mod subgroup_sizes;
+mod submit_infos;
+mod surface;
+mod suspend;
+mod swizzle;
+mod take_split;
+mod texture;
+mod texture_accesses;
+mod texture_buffer_views;
+mod texture_buffer_words;
+mod texture_buffers;
+mod times;
+mod translate;
+mod translator_fields;
+mod two_plane_targets;
+mod unattached_colors;
+mod upload;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod validation;
+mod view;
+mod view_loop_reads;
+mod viewports;
+mod visibility;
+mod wg_lattice;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod whole_copy_in;
+mod word_targets;
+mod ycbcr_planes;
+
+/// This crate's directory: the test process's `CARGO_MANIFEST_DIR` where it holds the crate's
+/// sources (cargo and nextest set it for each test, and an archive run elsewhere remaps it to the
+/// workspace it runs in), else the directory the tests were built in.
+pub(crate) fn crate_dir() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.join("src").join("lib.rs").is_file())
+        .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
+}
+
+/// Every product source file under `src/`, the tests excepted, with its path under `src/`, in
+/// path order.
+pub(crate) fn product_sources() -> Vec<(String, String)> {
+    use std::path::{Path, PathBuf};
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()))
+            .map(|entry| entry.expect("a directory entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name == "tests") {
+                    continue;
+                }
+                walk(&path, out);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = crate_dir().join("src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(!files.is_empty(), "no source under {}", root.display());
+    files
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+            let label = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            (label, text)
+        })
+        .collect()
+}
+
+/// The instructions of SPIR-V module `words` after its five-word header, each its words from the
+/// one that holds its word count and opcode; a count of 0 ends the walk.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) fn spirv_instructions(words: &[u32]) -> Vec<&[u32]> {
+    let mut out = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        if count == 0 || at + count > words.len() {
+            break;
+        }
+        out.push(&words[at..at + count]);
+        at += count;
+    }
+    out
+}
+
+/// The sampler indices of a test's states, whose kernels number no constexpr sampler: a read's
+/// or a write's sampler takes nothing at its index. A kernel that numbers a constexpr sampler is
+/// refused as one that reads what the test does not supply.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) fn no_constexpr_samplers(
+    samplers: &[crate::NumberedSampler],
+) -> Result<Vec<u32>, crate::Error> {
+    match samplers
+        .iter()
+        .any(|sampler| matches!(sampler, crate::NumberedSampler::Constexpr(_)))
+    {
+        true => Err(crate::Error::Unsupported(crate::Gap::KernelInput {
+            kind: crate::KernelInputKind::ConstexprSampler,
+        })),
+        false => Ok(vec![0; samplers.len()]),
+    }
+}
+
+/// Whether `device`'s pipeline cache keeps a blob, once the reaper has seeded it: none where its
+/// driver's data of an empty cache begins with no header (`cache::usable_header`), as lavapipe's
+/// does, which is printed.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) fn keeps_a_blob(name: &str, device: &crate::Device) -> bool {
+    let caches = &device.core().caches;
+    crate::tests::command::on_device::within("the seed", || caches.is_seeded());
+    let kept = caches.blob().is_some();
+    if !kept {
+        println!("{name}: its pipeline cache data begins with no header, so it keeps no blob");
+    }
+    kept
+}
+
+/// Whether the driver of `physical` keeps what a pipeline creation compiles in its pipeline
+/// cache: on a device on no cache directory, `make` makes a pipeline, and the cache's data grew.
+/// A driver may keep nothing there, its data staying the header alone, as lavapipe of Mesa 26.0
+/// does: then the runtime has nothing to write to a blob, a stage fill's cache data makes no
+/// pipeline, and this is printed.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) fn keeps_creations(
+    name: &str,
+    physical: &crate::PhysicalDevice,
+    make: impl FnOnce(&crate::Device),
+) -> bool {
+    let device = crate::Device::new(physical, crate::DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let core = device.core();
+    crate::tests::command::on_device::within("the seed", || core.caches.is_seeded());
+    let len = || {
+        // SAFETY: the device is the caches'.
+        unsafe { core.caches.data(&core.device) }.map_or(0, |data| data.len())
+    };
+    let before = len();
+    make(&device);
+    let after = len();
+    if after <= before {
+        println!(
+            "{name}: its pipeline cache keeps nothing of a creation ({before} bytes of data before \
+             it, {after} after), so it writes no blob"
+        );
+    }
+    after > before
+}
+
+/// Each physical device of the device cfg's kind the loader lists, with its name: CPU devices
+/// under `m2v_cpu_icd`, the others under `m2v_gpu`. The legs pick one with `VK_DRIVER_FILES` and
+/// `MESA_VK_DEVICE_SELECT`.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) fn devices_of_the_cfgs_kind(
+    instance: &crate::Instance,
+) -> Vec<(String, crate::PhysicalDevice)> {
+    let (_, vk_instance) = instance.raw();
+    let physicals = instance.physical_devices().expect("the physical devices");
+    physicals
+        .into_iter()
+        .filter_map(|physical| {
+            // SAFETY: `physical` is one of `instance`'s.
+            let properties = unsafe { vk_instance.get_physical_device_properties(physical.raw()) };
+            let cpu = properties.device_type == ash::vk::PhysicalDeviceType::CPU;
+            let name = properties
+                .device_name_as_c_str()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (cpu == cfg!(m2v_cpu_icd)).then_some((name, physical))
+        })
+        .collect()
+}

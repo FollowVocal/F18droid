@@ -34,8 +34,8 @@ final class FirmwareInstall {
      * the firmware's (Device.installWeights).
      */
     private static final String[] STEPS = {"system", "cryptex", "cache", "registry", "data"};
-    /** The weights of the install under way, or of the last: the Device's (a watch has no cryptex step). */
-    private static volatile long[] weights = Device.PHONE.installWeights;
+    /** The weights of the install under way, or of the last: the Device's. */
+    private static volatile long[] weights = Device.IOS18.installWeights;
 
     static long total() {
         long t = 0;
@@ -70,7 +70,7 @@ final class FirmwareInstall {
     }
 
     static File staging(Context c) {
-        return FirmwareStaging.dir(Kernel.home(c));
+        return new File(Kernel.home(c), "root.new");
     }
 
     /** The step under way, as its name in fwprep's terms, or null. */
@@ -158,7 +158,6 @@ final class FirmwareInstall {
                 return false;
             }
             if (exit != 0 || !finished) throw new IOException(lastError != null ? lastError : "fwprep exited with " + exit);
-            AndroidFolder.stop(device);
             if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
             if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
             status.done = total();

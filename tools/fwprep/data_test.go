@@ -175,8 +175,8 @@ func TestMarkMigrated(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := writePlist(filepath.Join(sysDir, "SystemVersion.plist"), map[string]any{
-		"ProductBuildVersion": "24B156",
-		"ProductVersion":      "27.2.1",
+		"ProductBuildVersion": "22G100",
+		"ProductVersion":      "18.6.2",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -193,11 +193,11 @@ func TestMarkMigrated(t *testing.T) {
 	if _, err := plist.Unmarshal(b, &got); err != nil {
 		t.Fatalf("unmarshal migration plist: %v", err)
 	}
-	if got["LastSystemVersion"] != "24B156" {
+	if got["LastSystemVersion"] != "22G100" {
 		t.Fatalf("LastSystemVersion = %v, want 24B156", got["LastSystemVersion"])
 	}
 	res, ok := got["DMLastMigrationResults"].(map[string]any)
-	if !ok || res["buildVersion"] != "24B156" || res["success"] != true {
+	if !ok || res["buildVersion"] != "22G100" || res["success"] != true {
 		t.Fatalf("DMLastMigrationResults = %#v", got["DMLastMigrationResults"])
 	}
 
@@ -356,11 +356,11 @@ func TestJobMigratesStagedSystemApps(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "System/Library/AppPlaceholders/Home.app"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	watchCache := filepath.Join(root, "private/var/containers/Data/System/UUID/Library/Caches/com.apple.LaunchServices-1-v2.csstore")
-	if err := os.MkdirAll(filepath.Dir(watchCache), 0o755); err != nil {
+	systemCache := filepath.Join(root, "private/var/containers/Data/System/UUID/Library/Caches/com.apple.LaunchServices-1-v2.csstore")
+	if err := os.MkdirAll(filepath.Dir(systemCache), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(watchCache, []byte("stale"), 0o644); err != nil {
+	if err := os.WriteFile(systemCache, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobCmd([]string{"-root", root}); err != nil {
@@ -373,8 +373,8 @@ func TestJobMigratesStagedSystemApps(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "Applications/Preferences.app")); err != nil {
 		t.Fatalf("built-in Preferences.app should stay in /Applications: %v", err)
 	}
-	if _, err := os.Stat(watchCache); !os.IsNotExist(err) {
-		t.Fatalf("stale watchOS LaunchServices cache was not cleared: %v", err)
+	if _, err := os.Stat(systemCache); !os.IsNotExist(err) {
+		t.Fatalf("stale LaunchServices cache was not cleared: %v", err)
 	}
 }
 

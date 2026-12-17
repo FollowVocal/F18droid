@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a source/build/alpha runtime issue (no private logs or signing keys)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before reporting:** read `KNOWN-ISSUES.md`. This repository provides source only; no public APK download or release is available. Do not include keystores, passwords, tokens, device serial numbers, local absolute paths or private logs.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I read KNOWN-ISSUES.md and searched existing issues.
+          required: true
+        - label: I am not attaching an APK, firmware, private log or signing credential.
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: F18droid version / baseline
+      placeholder: "v0.1.0-alpha.1 (R114/378 source)"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device, SoC/GPU, Android version (and Vulkan driver if known)
+      placeholder: "e.g. OPPO PMX110, Android 17, GPU/driver ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Build / dependency / source completeness
+        - Kernel / initialization
+        - GPU host / metal2vulkan / reims-vgpu
+        - Guest component (camera/audio/DNS/installer/clipboard)
+        - App UI / compatibility
+        - Documentation / license notice
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / build command
+      description: Include commands, branch/tag and configuration files (redact local paths/secrets).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or static evidence (optional)
+      description: Remove personal paths, serial numbers, account IDs and sensitive data. Do not attach Apple firmware or proprietary binaries.
+  - type: textarea
+    id: verified
+    attributes:
+      label: Verification scope
+      description: State whether this was observed on a real device or is a static/source check. Unverified device/feature claims must be labeled as such.

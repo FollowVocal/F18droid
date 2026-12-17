@@ -18,64 +18,41 @@ import (
 )
 
 // The IPSW and the members of it the app downloads, with their sizes unpacked: as in
-// FirmwareDownload.java, which changes with them (it has the device tree's packed size).
+// Device.java on the single iOS 18.6.2 / 22G100 target.
 const (
-	ipswSize       = 11435790353
-	systemImage    = "141-10327-223.dmg.aea"
-	systemSize     = 8388608000
-	cryptexImage   = "141-09773-235.dmg.aea"
-	cryptexSize    = 2415919104
-	deviceTree     = "DeviceTree.d27ap.im4p"
-	deviceTreeDir  = "Firmware/all_flash/" // in the IPSW; the download keeps the base name
-	deviceTreeSize = 51568
+	deviceTreeDir = "Firmware/all_flash/" // in the IPSW; the download keeps the base name
 )
 
-// A device's firmware: its IPSW and the members of it install reads. A watch has no OS
-// cryptex: its shared cache is on the System volume.
+// A device's firmware: its IPSW and the members of it install reads.
 type firmwareSet struct {
-	ipswSize        int64
-	systemImage     string
-	systemSize      uint64
-	cryptexImage    string // "" when the firmware has none
-	cryptexSize     uint64
-	appCryptexImage string // "" when the firmware has none (macOS Safari App cryptex)
-	appCryptexSize  uint64
-	deviceTree      string
-	deviceTreeSize  uint64
+	ipswSize       int64
+	systemImage    string
+	systemSize     uint64
+	cryptexImage   string // "" when the firmware has none
+	cryptexSize    uint64
+	deviceTree     string
+	deviceTreeSize uint64
 }
 
-const (
-	phoneDevice = "iPhone14,7"
-	macDevice   = "MacBookAir10,1"
-)
+const phoneDevice = "iPhone14,7"
 
-// The firmwares install knows, by device. Device.java lists the same IPSW members.
+// The single supported firmware: iPhone 14 with iOS 18.6.2 (22G100). The iOS 27
+// default firmware entry was removed in R61; Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
-	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, "", 0, deviceTree, deviceTreeSize},
-	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613},
-	// MacBook Air (M1): macOS 27.2.1 (26B131).
-	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j313ap.im4p", 43208},
-	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
-	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "", 0, "DeviceTree.j310ap.im4p", 40079},
+	"iPhone14,7-ios18": {9178153651, "043-19442-102.dmg.aea", 6979321856, "043-19195-102.dmg.aea", 1677721600, "DeviceTree.d27ap.im4p", 50862},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the
 // large AEA images are read in place, so they must be stored, not compressed.
 func (f firmwareSet) members() []ipswMember {
 	m := []ipswMember{{deviceTreeDir + f.deviceTree, f.deviceTreeSize, false}}
-	if f.appCryptexImage != "" {
-		m = append(m, ipswMember{f.appCryptexImage, f.appCryptexSize, false})
-	}
 	if f.cryptexImage != "" {
 		m = append(m, ipswMember{f.cryptexImage, f.cryptexSize, true})
 	}
 	return append(m, ipswMember{f.systemImage, f.systemSize, true})
 }
 
-const (
-	iosCacheDir = "System/Library/Caches/com.apple.dyld"
-	macCacheDir = "System/Library/dyld"
-)
+const iosCacheDir = "System/Library/Caches/com.apple.dyld"
 
 // Only filter the volume that holds the cache. On the phone, writing the symbols
 // just to remove them in prepareCache would cost another 1.25 GB.
@@ -129,7 +106,7 @@ func install(args []string) error {
 	local := fl.Bool("local-ipsw", false, "read a seekable IPSW on stdin or a passed descriptor")
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
-	device := fl.String("device", phoneDevice, "the device the firmware is for")
+	device := fl.String("device", "iPhone14,7-ios18", "the device the firmware is for (iPhone14,7-ios18 only)")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
@@ -225,53 +202,12 @@ func install(args []string) error {
 			return err
 		}
 		cryptexRoot := filepath.Join(*root, "private/preboot/Cryptexes/OS")
-		cryptexCache := iosCacheDir
-		if *device == macDevice {
-			cryptexRoot = filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/OS")
-			cryptexCache = macCacheDir
-		}
-		err = extract(im, "", cryptexRoot, installOptions(cryptexRoot, false, cryptexCache), progressBytes)
+		err = extract(im, "", cryptexRoot, installOptions(cryptexRoot, false, iosCacheDir), progressBytes)
 		im.Close()
 		if err != nil {
 			return fmt.Errorf("OS cryptex: %w", err)
 		}
-		cacheDir = filepath.Join(cryptexRoot, cryptexCache)
-		if *device == macDevice {
-			linkDir := filepath.Join(*root, "System/Cryptexes")
-			if err := os.MkdirAll(linkDir, 0o755); err != nil {
-				return err
-			}
-			link := filepath.Join(linkDir, "OS")
-			if _, lerr := os.Lstat(link); os.IsNotExist(lerr) {
-				if err := os.Symlink("../Volumes/Preboot/Cryptexes/OS", link); err != nil {
-					return err
-				}
-			}
-		}
-		if fw.appCryptexImage != "" {
-			im, err = open(fw.appCryptexImage)
-			if err != nil {
-				return err
-			}
-			appCryptexRoot := filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/App")
-			err = extract(im, "", appCryptexRoot, extractOptions{}, progressBytes)
-			im.Close()
-			if err != nil {
-				return fmt.Errorf("App cryptex: %w", err)
-			}
-			if *device == macDevice {
-				linkDir := filepath.Join(*root, "System/Cryptexes")
-				if err := os.MkdirAll(linkDir, 0o755); err != nil {
-					return err
-				}
-				link := filepath.Join(linkDir, "App")
-				if _, lerr := os.Lstat(link); os.IsNotExist(lerr) {
-					if err := os.Symlink("../Volumes/Preboot/Cryptexes/App", link); err != nil {
-						return err
-					}
-				}
-			}
-		}
+		cacheDir = filepath.Join(cryptexRoot, iosCacheDir)
 	}
 
 	step("cache")
@@ -284,19 +220,13 @@ func install(args []string) error {
 	if *local {
 		treePath += ".local"
 	}
-	if err := installRegistry(*root, treePath); err != nil {
+	if err := installRegistryFor(*root, treePath, *device); err != nil {
 		return fmt.Errorf("registry: %w", err)
 	}
 
 	step("data")
-	if *device == macDevice {
-		if err := prepareMacOSData(*root); err != nil {
-			return fmt.Errorf("macOS data volume: %w", err)
-		}
-	} else {
-		if err := prepareData(*root, *ikernel, false); err != nil {
-			return fmt.Errorf("data volume: %w", err)
-		}
+	if err := prepareData(*root, *ikernel, false); err != nil {
+		return fmt.Errorf("data volume: %w", err)
 	}
 
 	// What scripts/demo.sh marks a root it installed with.
@@ -306,7 +236,7 @@ func install(args []string) error {
 		}
 	}
 	if !*keep && !*local {
-		for _, name := range []string{fw.systemImage, fw.cryptexImage, fw.appCryptexImage} {
+		for _, name := range []string{fw.systemImage, fw.cryptexImage} {
 			if name == "" {
 				continue
 			}

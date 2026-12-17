@@ -7,12 +7,12 @@ import android.media.AudioFormat;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
-import android.os.Process;
 import android.util.Log;
 
 import java.io.DataInputStream;
-import java.io.File;
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -45,10 +45,9 @@ final class AudioLink {
 
     private volatile boolean running = true;
     private boolean started;
-    private File path;
-    private volatile HostSocket socket;
+    private int port = PanelLink.PORT + 1;
+    private volatile Socket socket;
     private Thread thread;
-    private android.content.Context app;
     private volatile int latencyMs;
 
     /**
@@ -59,29 +58,16 @@ final class AudioLink {
         return latencyMs;
     }
 
-    /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */
-    private boolean systemAudioEffects() {
-        return app != null && Device.current(app) == Device.PHONE
-                && app.getSharedPreferences("panel", 0)
-                .getBoolean(MainActivity.AUDIO_EFFECTS, false);
-    }
-
-    /** The socket a system serves the speaker on, beside the device's root (--audio-socket). */
-    static File socketPath(android.content.Context c) {
-        return new File(Kernel.home(c), "audio.sock");
-    }
-
-    synchronized void start(android.content.Context app, File path) {
-        if (!running || started || path == null) return;
-        this.app = app == null ? null : app.getApplicationContext();
-        this.path = path;
+    synchronized void start(int port) {
+        if (!running || started || port <= 0) return;
+        this.port = port;
         started = true;
         thread = new Thread(this::run, "audio-link");
         thread.start();
     }
 
     void stop() {
-        HostSocket s;
+        Socket s;
         Thread t;
         synchronized (this) {
             running = false;
@@ -95,25 +81,14 @@ final class AudioLink {
         if (t != null) t.interrupt();
     }
 
-    private static void raiseAudioPriority() {
-        try {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
-        } catch (SecurityException | IllegalArgumentException e) {
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
-            } catch (SecurityException | IllegalArgumentException ignored) {
-            }
-        }
-    }
-
     private void run() {
-        raiseAudioPriority();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
-        int attempt = 0;
         while (running) {
             AudioTrack track = null;
-            try (HostSocket s = HostSocket.connect(path)) {
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);  // the port after the panel's
+                s.setTcpNoDelay(true);
                 synchronized (this) {
                     if (!running) break;
                     socket = s;
@@ -130,10 +105,7 @@ final class AudioLink {
                 if (minBytes <= 0) throw new IOException("AudioTrack.getMinBufferSize: " + minBytes);
                 int bufBytes = Math.max(minBytes, rate * BUFFER_MS / 1000 * frame);
                 bufBytes += (frame - bufBytes % frame) % frame;
-                // Opt-in: normal mixer keeps OEM/system effects (Dolby, spatial audio)
-                // applied to this track, as on v0.7.1. Default stays low latency so the
-                // haptic-sync timing introduced in #1568/#741 is unchanged.
-                AudioTrack.Builder builder = new AudioTrack.Builder()
+                track = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_MEDIA)
                                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
@@ -141,18 +113,14 @@ final class AudioLink {
                                 .setSampleRate(rate).setChannelMask(mask)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                         .setBufferSizeInBytes(bufBytes)
-                        .setTransferMode(AudioTrack.MODE_STREAM);
-                if (!systemAudioEffects()) {
-                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-                }
-                track = builder.build();
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        .build();
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
                 int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
                 // Start as soon as the cushion is queued. A short alert may never fill the
                 // whole track, which is the default start threshold on streaming tracks.
                 if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
-                // Reset retry backoff only after format validation and AudioTrack init succeed.
-                attempt = 0;
                 int maxLagBytes = Math.max(bufBytes, rate * MAX_LAG_MS / 1000 * frame);
                 int keepBytes = (target + rate * 15 / 1000) * frame;
                 byte[] buf = new byte[Math.max(frame, rate / 100 * frame)];  // up to 10 ms per read
@@ -192,12 +160,7 @@ final class AudioLink {
                     try {
                         n = in.read(buf, carry, buf.length - carry);
                     } catch (SocketTimeoutException e) {
-                        n = 0;
-                    }
-                    // A clean speaker close can follow the final PCM write immediately.
-                    // Drain on EOF too, before release discards the queued frames.
-                    if (n <= 0) {
-                        if (trackActive && running) {
+                        if (trackActive) {
                             // Older releases wait for a full buffer before starting. Finish
                             // priming short clips with silence so their first frames play.
                             if (Build.VERSION.SDK_INT < 31 && written < bufFrames) {
@@ -216,16 +179,7 @@ final class AudioLink {
                             long remaining = written - played - Math.max(0, delta);
                             if (remaining > 0 && now < drainDeadline) {
                                 int waitMs = (int) Math.min(IDLE_MS, (remaining * 1000 + rate - 1) / rate);
-                                if (n < 0) {
-                                    // EOF reads return immediately. Wait for the head instead.
-                                    try {
-                                        Thread.sleep(waitMs);
-                                    } catch (InterruptedException stop) {
-                                        return;
-                                    }
-                                } else {
-                                    s.setSoTimeout(waitMs);
-                                }
+                                s.setSoTimeout(Math.max(1, waitMs));
                                 continue;
                             }
                             track.stop();
@@ -239,9 +193,9 @@ final class AudioLink {
                             played = 0;
                             s.setSoTimeout(0);
                         }
-                        if (n < 0) break;
                         continue;
                     }
+                    if (n < 0) break;
                     if (drainDeadline != 0) {
                         drainDeadline = 0;
                         if (trackActive) s.setSoTimeout(IDLE_MS);
@@ -324,7 +278,7 @@ final class AudioLink {
                 if (track != null) track.release();
             }
             try {
-                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
+                Thread.sleep(500);
             } catch (InterruptedException e) {
                 return;
             }

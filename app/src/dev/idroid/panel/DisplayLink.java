@@ -51,34 +51,14 @@ final class DisplayLink {
         setSurface(surface, parent != null && parent.isValid() ? parent : null);
     }
 
-    /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
-    static synchronized void panel(PanelView view, int left, int top, int width, int height,
-                                   int quarterTurns, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, quarterTurns, on);
+    /** The panel's rectangle on that surface, and whether the panel is on. */
+    static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
+        if (view == owner) setPanel(left, top, width, height, on);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
     static synchronized void alpha(PanelView view, float alpha) {
         if (view == owner) setAlpha(alpha);
-    }
-
-    /** Hardware cursor overlay pixels (RGBA8888). */
-    static synchronized void cursorImage(PanelView view, int width, int height, byte[] rgba) {
-        if (LOADED && view == owner) setCursorImage(width, height, rgba);
-    }
-
-    /** Hardware cursor overlay rectangle in panel pixels and whether it shows. */
-    static synchronized void cursorPos(
-            PanelView view, int x, int y, int w, int h, int panelW, int panelH, boolean visible) {
-        if (LOADED && view == owner) setCursorPos(x, y, w, h, panelW, panelH, visible);
-    }
-
-    /**
-     * Whether a system listens at the panel link's Unix socket at path (Kernel.panelAnswers),
-     * found without waiting. Only where the library is loaded.
-     */
-    static boolean listening(String path) {
-        return LOADED && listeningNative(path);
     }
 
     /** How many frames the layer has been given, all told (0 where there is no layer). */
@@ -98,11 +78,6 @@ final class DisplayLink {
     /** Whether the layer currently has a committed frame shown on SurfaceFlinger. */
     static synchronized boolean onScreen(PanelView view) {
         return LOADED && view == owner && onScreenNative();
-    }
-
-    /** The physical display's live presented refresh rate (bounded by its active mode), for ADPF targets. */
-    static void displayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped) {
-        if (LOADED && (modeHz > 0f || liveHz > 0f)) setDisplayRefreshRate(displayId, modeHz, liveHz, capped);
     }
 
     /**
@@ -156,16 +131,7 @@ final class DisplayLink {
 
     private static native boolean onScreenNative();
 
-    private static native boolean listeningNative(String path);
-
-    private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
-
-    private static native void setCursorImage(int width, int height, byte[] rgba);
-
-    private static native void setCursorPos(
-            int x, int y, int w, int h, int panelW, int panelH, boolean visible);
-
-    private static native void setDisplayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped);
+    private static native void setPanel(int left, int top, int width, int height, boolean on);
 
     private DisplayLink() {}
 }
