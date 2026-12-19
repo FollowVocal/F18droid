@@ -116,6 +116,7 @@
 @end
 
 @implementation TestHandle
+- (MTLPixelFormat)pixelFormat { return MTLPixelFormatBGRA8Unorm; }
 @end
 
 // MTLLibrarySPI's form of newFunctionWithName:constantValues:error:, which macOS 13's Maps
@@ -11876,6 +11877,12 @@ void test_command_graph()
 	CHECK(renc.device == nil);
 	[renc setRenderPipelineState:handle(7)];
 	[renc setVertexBuffer:handle(10) offset:16 atIndex:0];
+	SEL transform = NSSelectorFromString(@"setViewportTransformEnabled:");
+	CHECK([renc respondsToSelector:transform]);
+	auto setTransform = (void (*)(id, SEL, BOOL))objc_msgSend;
+	setTransform(renc, transform, NO);
+	CHECK(RgfxUnsupportedWasLogged([renc class], transform));
+	setTransform(renc, transform, YES);
 	[renc setViewport:(MTLViewport){ 0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0 }];
 	{
 		id<MTLBuffer> bufs[2] = { handle(10), handle(11) };
@@ -11945,6 +11952,7 @@ void test_command_graph()
 		RGFX_OP_ENCODER_BEGIN_RENDER,
 		RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
 		RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+		RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED,
 		RGFX_OP_RENDER_SET_VIEWPORT,
 		RGFX_OP_RENDER_SET_VERTEX_BUFFERS,
 		RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
@@ -11987,6 +11995,12 @@ void test_command_graph()
 		CHECK(walk.next(&tag, &len, &body, &body_len));
 		CHECK(i < want_n);
 		CHECK(tag == want[i]);
+		if (tag == RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED) {
+			RgfxOpSetViewportTransformEnabled op = {};
+			CHECK(body_len >= sizeof(op));
+			std::memcpy(&op, body, sizeof(op));
+			CHECK(op.enabled == 1);
+		}
 
 		if (opGroup(tag) == RGFX_OP_GROUP_FRAMING) {
 			if (tag == RGFX_OP_ENCODER_BEGIN_RENDER) {

@@ -25,14 +25,14 @@
 #                                 on the sources there, commit, then save and commit the patches)
 # Names after that are the sources it is about, all of them where there is none
 # (scripts/gpu-sources.sh reims-vgpu metal2vulkan: the two with patches, and no Mesa).
-# The R114 default GPU recipe in gpu/r114-series.conf selects the exact R114 patch subset,
-# historical extra patches that are not applied, worktree diffs and pinned Cargo.lock.
+# The R116.5 default GPU recipe in gpu/r116.5-series.conf selects the complete patch series
+# and pinned Cargo.lock for the frozen R116.5 / build 1171 source baseline.
 # IDROID_GPU_SRC names another directory than work/src. gpu/README.md, "The patches", says how
 # to change a patch, move to a newer upstream commit and send a patch upstream.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
-R114_SERIES_CONF=$REPO/gpu/r114-series.conf
-if [ -f "$R114_SERIES_CONF" ]; then . "$R114_SERIES_CONF"; fi
+R1165_SERIES_CONF=$REPO/gpu/r116.5-series.conf
+if [ -f "$R1165_SERIES_CONF" ]; then . "$R1165_SERIES_CONF"; fi
 SOURCES=$(grep -v -e '^#' -e '^$' "$REPO/gpu/sources.lock")
 save=
 if [ "${1:-}" = save ]; then save=1 && shift; fi
@@ -92,8 +92,8 @@ prepare_files() {
         if [ -f "$f" ] && [ "${f%.patch}" = "$f" ]; then cat "$f" || return 1; fi
     done
 }
-# r114_configured NAME: gpu/r114-series.conf supplies an explicit recipe for NAME.
-r114_configured() {
+# r1165_configured NAME: gpu/r116.5-series.conf supplies an explicit recipe for NAME.
+r1165_configured() {
     case "$1" in
         reims-vgpu) [ "${reims_vgpu_recipe:-0}" = 1 ] ;;
         metal2vulkan) [ "${metal2vulkan_recipe:-0}" = 1 ] ;;
@@ -340,13 +340,13 @@ apply() {
     if ! same_selected "$name" "$tmp/applied" "$dir"; then
         git -C "$dir" update-ref -d refs/idroid/applied
         echo "$name: gpu/patches/$name applied to ${rev:0:7} does not read as the selected series"
-        echo "  (the commit holds a patch already, one was edited by hand, or gpu/r114-series.conf changed):"
+        echo "  (the commit holds a patch already, one was edited by hand, or gpu/r116.5-series.conf changed):"
         echo "  gpu-sources.sh save writes it as applied"
         return 1
     fi
     if ! apply_extras "$name" "$dir" || ! install_lockfile "$name" "$dir" || ! worktree_finished "$name" "$dir"; then
         git -C "$dir" update-ref -d refs/idroid/applied
-        echo "$name: failed to finish the R114 recipe working tree in $dir"
+        echo "$name: failed to finish the R116.5 recipe working tree in $dir"
         return 1
     fi
     git -C "$dir" update-ref refs/idroid/applied HEAD
@@ -374,7 +374,7 @@ while read -r name url rev; do
             status=1
         else
             series "$dir" "$tmp/$name"
-            if r114_configured "$name"; then
+            if r1165_configured "$name"; then
                 # Map the working copy's commits back onto the selected historical patch files in
                 # order; keep unselected experiment patches and the original numeric prefixes.
                 sel_files=()
@@ -382,7 +382,7 @@ while read -r name url rev; do
                 while IFS= read -r f; do [ -n "$f" ] && sel_files+=("$f"); done < <(patch_files "$name")
                 while IFS= read -r f; do [ -n "$f" ] && new_files+=("$f"); done < <(ls "$tmp/$name"/*.patch 2>/dev/null | sort)
                 if [ "${#sel_files[@]}" -ne "${#new_files[@]}" ]; then
-                    echo "$name: the working copy has ${#new_files[@]} patches, but gpu/r114-series.conf selects ${#sel_files[@]}: nothing saved"
+                    echo "$name: the working copy has ${#new_files[@]} patches, but gpu/r116.5-series.conf selects ${#sel_files[@]}: nothing saved"
                     status=1
                 else
                     i=0
@@ -476,8 +476,8 @@ while read -r name url rev; do
     fi
     series "$dir" "$tmp/$name"
     if pinned "$name" "$dir" "$rev" && linear "$dir" && worktree_finished "$name" "$dir" && same_selected "$name" "$tmp/$name" "$dir"; then
-        if r114_configured "$name"; then
-            echo "$name: matches R114 recipe (gpu/r114-series.conf)"
+        if r1165_configured "$name"; then
+            echo "$name: matches R116.5 recipe (gpu/r116.5-series.conf)"
         else
             echo "$name: matches gpu/patches/$name"
         fi
@@ -493,12 +493,12 @@ while read -r name url rev; do
     else
         echo "$name: $dir differs from gpu/patches/$name (gpu-sources.sh save writes its commits there):"
         pinned "$name" "$dir" "$rev" || echo "  its series does not start at ${rev:0:7} as prepared"
-        clean "$dir" || worktree_finished "$name" "$dir" || echo "  it has changes no commit holds, or is missing the configured R114 extra diff/Cargo.lock"
+        clean "$dir" || worktree_finished "$name" "$dir" || echo "  it has changes no commit holds, or is missing the configured R116.5 recipe output"
         linear "$dir" || echo "  it is not a line of commits after refs/idroid/base (a merge, or HEAD elsewhere)"
         on_idroid "$dir" || echo "  the branch idroid is not the one checked out"
-        if r114_configured "$name"; then
-            same_selected "$name" "$tmp/$name" "$dir" || echo "  its patch commits do not match the selected series in gpu/r114-series.conf"
-            worktree_finished "$name" "$dir" || echo "  its finished worktree does not match the configured R114 recipe (extra diff or Cargo.lock)"
+        if r1165_configured "$name"; then
+            same_selected "$name" "$tmp/$name" "$dir" || echo "  its patch commits do not match the selected series in gpu/r116.5-series.conf"
+            worktree_finished "$name" "$dir" || echo "  its finished worktree does not match the configured R116.5 recipe (extra diff or Cargo.lock)"
         else
             diff -q <(cd "$tmp/$name" && ls) <(cd "$p" && ls | grep '\.patch$') > /dev/null ||
                 diff <(cd "$tmp/$name" && ls) <(cd "$p" && ls | grep '\.patch$') | sed -n 's/^</  only there:/p; s/^>/  only in gpu\/patches:/p'

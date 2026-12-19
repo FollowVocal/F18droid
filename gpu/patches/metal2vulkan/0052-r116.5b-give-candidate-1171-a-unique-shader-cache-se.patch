@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: F18droid <r116.5@local>
+Date: Sun, 20 Dec 2026 04:04:35 +0800
+Subject: [PATCH 4/4] r116.5b: give candidate 1171 a unique shader cache
+ semantics version
+
+The shader cache audit found divergent experimental lines reusing 2436, 2437 and 2438 for different translator outputs: r116.4c and r116.4s and r116.5a all use 2436; r116.4d and r116.4t/r116.4u all use 2437; r116.4e and r116.4f share 2438. Candidate 1171 keeps the 1170 #2413 semantics but moves SEMANTICS_VERSION from 2436 to 2470, above every known ref (maximum 2469), so keys and envelope identity cannot collide with any local experimental build. Conservative bump: invalidates caches, changes no translator output.
+---
+ crates/metal2vulkan/src/cache/mod.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 5dc6062fb52282b3385d6a45d54ae0652eae86d7..a70792dc6b0dc6e785bdf7a9c3538794ca0c6cdd 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2436;
++pub const SEMANTICS_VERSION: u32 = 2470;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

@@ -69,6 +69,9 @@ static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the su
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
+// Frames whose buffer was actually applied to the layer (not coalesced/superseded). Lock-free:
+// sampled at most once a second by the optional FPS overlay.
+static int64_t g_applied_frames;
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
@@ -571,6 +574,7 @@ static void serve(int fd) {
       if (b && g_layer) ++g_frames;
       if (b && g_layer && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
+        __atomic_fetch_add(&g_applied_frames, 1, __ATOMIC_RELAXED);
         resized = g_size_changed;
         g_size_changed = 0;
         pthread_mutex_unlock(&g_lock);
@@ -920,6 +924,13 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env
   int64_t n = g_frames;
   pthread_mutex_unlock(&g_lock);
   return n;
+}
+
+// Frames whose buffer was applied to the layer: the FPS overlay's Android Display applied count.
+JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_appliedFrameCount(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  return (jlong)__atomic_load_n(&g_applied_frames, __ATOMIC_RELAXED);
 }
 
 // The size of the picture the host's frames carry, as the last one said it, in one read: width

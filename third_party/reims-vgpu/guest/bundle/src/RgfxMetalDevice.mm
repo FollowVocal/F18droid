@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <stdlib.h>
 #include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -1190,6 +1191,13 @@ RGFX_LOG_UNRECOGNIZED
 		             "this process's device has no video codec",
 		             (unsigned)blob.video.version, (unsigned)RGFX_VIDEO_CAPS_VERSION);
 	}
+#if TARGET_OS_IOS
+	// Limit this to Mercury: applications reading individual samples or
+	// programming sample positions need exactly the count they requested.
+	if (!_caps.supportsSampleCount(2) && _caps.supportsSampleCount(4) &&
+	    strcmp(getprogname(), "MercuryPosterExtension") == 0)
+		rgfxPromotePosterSamples.store(true, std::memory_order_relaxed);
+#endif
 	// Where the host orders command buffers of different queues over the surfaces they share,
 	// this process names each one's order (rgfxIOSurfaceNameOrder).
 	rgfxIOSurfaceSetOrder((_caps.features() & RGFX_FEATURE_SURFACE_ORDER) != 0);
@@ -2207,7 +2215,7 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
 {
-	return _caps.valid() && _caps.supportsSampleCount(static_cast<uint32_t>(sampleCount));
+	return _caps.valid() && _caps.supportsSampleCount(rgfxRasterSamples(static_cast<uint32_t>(sampleCount)));
 }
 
 // --- MTLDeviceSPI (overridden; forward-declared in RgfxMetalPrivate.h) --------

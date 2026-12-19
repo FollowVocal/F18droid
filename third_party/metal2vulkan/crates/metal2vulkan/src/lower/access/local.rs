@@ -487,6 +487,9 @@ pub struct LocalPlan {
     /// a null initializer, so the function's threadgroup memory reads zero until it writes it
     /// ([`zero_threadgroup`]).
     pub zeroed: bool,
+    /// Each threadgroup global address constant a pointer phi selection copies, with its byte
+    /// offset in the threadgroup arena (`access::phis`).
+    pub phi_offsets: BTreeMap<ConstId, u32>,
 }
 
 impl LocalPlan {
@@ -1065,6 +1068,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, 
     };
     if let Some(i) = super::phis::incoming(cx, v)? {
         let null_only = match home {
+            Home::Arena(Arena::Threadgroup) => i.tg_globals_only,
             Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
             _ => false,
         };

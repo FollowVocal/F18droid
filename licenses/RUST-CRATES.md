@@ -7,7 +7,7 @@ Generated from the two tracked `Cargo.lock` files (`third_party/metal2vulkan/Car
 | `ash` | 0.38.0+1.3.281 | MIT OR Apache-2.0 |
 | `base64` | 0.22.1 | MIT OR Apache-2.0 |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
-| `block-buffer` | 0.12.2 | MIT OR Apache-2.0 |
+| `block-buffer` | 0.12.3 | MIT OR Apache-2.0 |
 | `block2` | 0.6.2 | MIT |
 | `bumpalo` | 3.20.4 | MIT OR Apache-2.0 |
 | `cc` | 1.14.0 | MIT OR Apache-2.0 |

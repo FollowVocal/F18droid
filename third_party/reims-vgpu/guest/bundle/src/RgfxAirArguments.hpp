@@ -5,7 +5,8 @@
 // signature, from which the device builds the reflection Metal answers for the function.
 //
 // A .metallib holds one LLVM bitcode module per function (its function list's OFFT tag places it
-// in the bitcode section, its MDSZ tag gives its size). The module lists its entry points in the
+// in the bitcode section, its MDSZ tag gives its size, or the LLVM wrapper header the bitcode
+// starts with where an older toolchain left the tag out). The module lists its entry points in the
 // named metadata `air.kernel`, `air.vertex` and `air.fragment`: one node per entry point, of the
 // function, a node of its outputs and a node of its arguments, one node per argument. A binding
 // argument's node starts with its position and its kind (`air.buffer`, `air.indirect_buffer` for
@@ -607,12 +608,15 @@ public:
 	// rgfxMetallibBitcode(bytes, size, name, ...), for `bytes` whose function list is the one the
 	// index walked: the same bytes, or bytes of the same content key (RgfxLibraryKey.hpp), whose
 	// function list and header are those bytes'. Bytes of another length or header are walked.
+	// A function without an MDSZ tag has its size read from the wrapper in the bytes given, as
+	// the content key leaves the bitcode section out.
 	bool find(const uint8_t *bytes, size_t size, const std::string &name, const uint8_t **bitcode,
 	          size_t *bitcodeSize) const;
 
 private:
 	struct Range {
 		bool valid;
+		bool wrapped; // no MDSZ: the size is the wrapper's, read from the bytes find is given
 		uint64_t offset, size;
 	};
 	bool read_ = false; // the header read: the section lies inside the bytes

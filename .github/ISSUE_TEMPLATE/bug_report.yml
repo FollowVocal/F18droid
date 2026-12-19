@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Before reporting:** read `KNOWN-ISSUES.md`. This repository provides source only; no public APK download or release is available. Do not include keystores, passwords, tokens, device serial numbers, local absolute paths or private logs.
+        **Before reporting:** read `KNOWN-ISSUES.md` and `docs/GPU-SUPPORT-MATRIX.md`. This repository provides source only; no public APK download or release is available. Do not include keystores, passwords, tokens, device serial numbers, local absolute paths or private logs.
   - type: checkboxes
     id: checks
     attributes:
@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: F18droid version / baseline
-      placeholder: "v0.1.0-alpha.1 (R114/378 source)"
+      placeholder: "R116.5 / build 1171 (public source tag r116.5)"
     validations:
       required: true
   - type: input
@@ -27,6 +27,18 @@ body:
     attributes:
       label: Device, SoC/GPU, Android version (and Vulkan driver if known)
       placeholder: "e.g. OPPO PMX110, Android 17, GPU/driver ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: install_path
+    attributes:
+      label: Install / upgrade path
+      options:
+        - Fresh install on a clean device
+        - In-place upgrade from R116.2-B / 386
+        - In-place upgrade from R115.3 / 380
+        - In-place upgrade from an earlier version (specify below)
+        - Built from public source (not a distributed APK)
     validations:
       required: true
   - type: dropdown
@@ -38,11 +50,23 @@ body:
         - Kernel / initialization
         - GPU host / metal2vulkan / reims-vgpu
         - Guest component (camera/audio/DNS/installer/clipboard)
-        - App UI / compatibility
+        - App UI / FPS overlay / settings shortcut
         - Documentation / license notice
         - Other
     validations:
       required: true
+  - type: checkboxes
+    id: gpu_focus
+    attributes:
+      label: Relevant R116.5 GPU change (if known)
+      options:
+        - label: "#1989 Surface Block release"
+        - label: "#2413 Threadgroup Pointer PHI"
+        - label: "#2495 Command Waiter"
+        - label: "#2768 Metallib Wrapper"
+        - label: "#2840 Viewport Transform Selector"
+        - label: "Shader cache 2470 / first launch after upgrade"
+        - label: Not sure / not GPU related
   - type: textarea
     id: steps
     attributes:

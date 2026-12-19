@@ -895,130 +895,6 @@ fn carried_layout(
     }
 }
 
-/// The refreshes of the host's screen (DIAG): how many there were, and how many drew the scanout.
-pub(crate) fn refresh_present(drew: bool) {
-    struct Refreshes {
-        since: std::time::Instant,
-        all: u64,
-        drew: u64,
-    }
-    static REFRESHES: OnceLock<std::sync::Mutex<Refreshes>> = OnceLock::new();
-    let refreshes = REFRESHES.get_or_init(|| {
-        std::sync::Mutex::new(Refreshes {
-            since: std::time::Instant::now(),
-            all: 0,
-            drew: 0,
-        })
-    });
-    let mut refreshes = refreshes.lock().unwrap_or_else(|e| e.into_inner());
-    refreshes.all += 1;
-    if drew {
-        refreshes.drew += 1;
-    }
-    if refreshes.since.elapsed() < std::time::Duration::from_secs(2) {
-        return;
-    }
-    log::warn!(
-        target: "reims_vgpu::graphics",
-        "DIAGR refreshes={} drew={}",
-        refreshes.all,
-        refreshes.drew
-    );
-    refreshes.since = std::time::Instant::now();
-    refreshes.all = 0;
-    refreshes.drew = 0;
-}
-
-/// The presents the guest made, by the display and the IOSurface they name (DIAG).
-pub(crate) fn present_called(display: u32, surface: u32) {
-    struct Calls {
-        since: std::time::Instant,
-        calls: u64,
-        by: std::collections::BTreeMap<(u32, u32), u64>,
-    }
-    static CALLS: OnceLock<std::sync::Mutex<Calls>> = OnceLock::new();
-    let calls = CALLS.get_or_init(|| {
-        std::sync::Mutex::new(Calls {
-            since: std::time::Instant::now(),
-            calls: 0,
-            by: Default::default(),
-        })
-    });
-    let mut calls = calls.lock().unwrap_or_else(|e| e.into_inner());
-    calls.calls += 1;
-    *calls.by.entry((display, surface)).or_default() += 1;
-    if calls.since.elapsed() < std::time::Duration::from_secs(2) {
-        return;
-    }
-    log::warn!(target: "reims_vgpu::graphics", "DIAGC presents={} by={:?}", calls.calls, calls.by);
-    let now = std::time::Instant::now();
-    calls.since = now;
-    calls.calls = 0;
-    calls.by.clear();
-}
-
-/// The presents of an IOSurface the decoder could not show, by display and surface (DIAG).
-pub(crate) fn present_missed(display: u32, surface: u32) {
-    log::warn!(target: "reims_vgpu::graphics", "DIAGM present not shown display={display} surface={surface}");
-}
-
-/// What the presents' writer lists held (DIAG): how many presents there were, how many named no
-/// writer at all (a present shown without waiting for any command buffer), and which lists they
-/// named. Logged every [`PRESENT_DIAG_EVERY`], so that the flash's frame can be found by shape
-/// where the recording's clock and the log's cannot be tied together.
-fn present_writers_seen(surface: u32, named: bool, writers: &[RgfxSurfaceWriter]) {
-    struct Seen {
-        since: std::time::Instant,
-        presents: u64,
-        empty: u64,
-        unnamed: u64,
-        lists: std::collections::BTreeMap<Vec<(u64, u64)>, u64>,
-        surfaces: std::collections::BTreeMap<u32, u64>,
-    }
-    const PRESENT_DIAG_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-    static SEEN: OnceLock<std::sync::Mutex<Seen>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| {
-        std::sync::Mutex::new(Seen {
-            since: std::time::Instant::now(),
-            presents: 0,
-            empty: 0,
-            unnamed: 0,
-            lists: Default::default(),
-            surfaces: Default::default(),
-        })
-    });
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    seen.presents += 1;
-    if writers.is_empty() {
-        seen.empty += 1;
-    }
-    if !named {
-        seen.unnamed += 1;
-    }
-    *seen.surfaces.entry(surface).or_default() += 1;
-    let list: Vec<(u64, u64)> = writers.iter().map(|w| (w.queue_obj_id, w.seqno)).collect();
-    *seen.lists.entry(list).or_default() += 1;
-    if seen.since.elapsed() < PRESENT_DIAG_EVERY {
-        return;
-    }
-    log::warn!(
-        target: "reims_vgpu::graphics",
-        "DIAGW presents={} empty={} unnamed={} surfaces={:?} lists={:?}",
-        seen.presents,
-        seen.empty,
-        seen.unnamed,
-        seen.surfaces,
-        seen.lists
-    );
-    let now = std::time::Instant::now();
-    seen.since = now;
-    seen.presents = 0;
-    seen.empty = 0;
-    seen.unnamed = 0;
-    seen.lists.clear();
-    seen.surfaces.clear();
-}
-
 /// Whether a `SURFACE_PAGES` logs what the surface views did at `now`, the last log having been
 /// at `last`: the first [`VIEWS_LOGGED_AFTER`] or more after the last log.
 fn views_log_due(now: MonoTime, last: MonoTime) -> bool {
@@ -4727,11 +4603,10 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// the device caches' copies are staged ([`surface_cache::Caches::count_present`]).
     pub(crate) fn surface_present(&self, iosurface_id: u32) -> Option<SurfacePresent<P>> {
         self.surface_caches.count_present();
-        let (obj_id, writers_at, names_all) = {
+        let (obj_id, writers_at) = {
             let names = self.shared.surfaces.lock();
-            let list = names.by_surface.get(&iosurface_id).cloned().unwrap_or_default();
-            let obj_id = *list.last()?;
-            (obj_id, names.writers.get(&obj_id).copied(), list)
+            let obj_id = *names.by_surface.get(&iosurface_id)?.last()?;
+            (obj_id, names.writers.get(&obj_id).copied())
         };
         let (texture, view, span, over_cache) = self
             .context_state(context_of(obj_id))?
@@ -4768,19 +4643,6 @@ impl<P: Platform> GraphicsDecoder<P> {
             let now = self.shared.platform.clock().now_mono();
             writers.extend(kept.present_writers(block, &writers, now));
         }
-        present_writers_seen(iosurface_id, writers_at.is_some(), &writers);
-        log::debug!(
-            target: "reims_vgpu::graphics::present_src",
-            "present: IOSurface {iosurface_id} tex_obj {obj_id:#x} names {names_all:x?} \
-             span {span:x?} over_cache {over_cache} queued {queued} writers {} view {:p} \
-             view_made {} tex {}x{} fmt {}",
-            writers.len(),
-            Arc::as_ptr(&view),
-            view.is_made(),
-            texture.width(),
-            texture.height(),
-            texture.pixel_format()
-        );
         Some(SurfacePresent {
             texture,
             view,
@@ -4794,25 +4656,11 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// Forgets texture `obj_id` as a name of the surfaces it lies over.
     fn forget_surface_texture(&self, obj_id: u64) {
         let mut names = self.shared.surfaces.lock();
-        let mut removed = Vec::new();
-        names.by_surface.retain(|surface, textures| {
-            textures.retain(|t| {
-                if *t == obj_id {
-                    removed.push(*surface);
-                    false
-                } else {
-                    true
-                }
-            });
+        names.by_surface.retain(|_, textures| {
+            textures.retain(|t| *t != obj_id);
             !textures.is_empty()
         });
         names.writers.remove(&obj_id);
-        if !removed.is_empty() {
-            log::debug!(
-                target: "reims_vgpu::graphics::present_src",
-                "name-: tex_obj {obj_id:#x} was on IOSurfaces {removed:?}"
-            );
-        }
     }
 
     /// Forgets the surface names of context `context`'s textures: at its close, so a later object
@@ -6171,7 +6019,6 @@ impl<P: Platform> GraphicsDecoder<P> {
                         // A present shows the texture over plane 0: the display's view of it
                         // lives with its entry (`ShownView`).
                         entry.shown_view = (m.plane == 0).then(Arc::default);
-                        let (log_over_cache, log_shaped) = (entry.over_cache, entry.shape.is_some());
                         self.store(m.obj_id, entry);
                         if m.plane == 0 {
                             let mut names = self.shared.surfaces.lock();
@@ -6180,19 +6027,6 @@ impl<P: Platform> GraphicsDecoder<P> {
                                 .entry(m.iosurface_id)
                                 .or_default()
                                 .push(m.obj_id);
-                            let list = names.by_surface.get(&m.iosurface_id).cloned().unwrap_or_default();
-                            log::debug!(
-                                target: "reims_vgpu::graphics::present_src",
-                                "name+: IOSurface {} tex_obj {:#x} names {list:x?} span {span:x?} \
-                                 over_cache {} shape {} size {}x{} fmt {}",
-                                m.iosurface_id,
-                                m.obj_id,
-                                log_over_cache,
-                                log_shaped,
-                                m.desc.width,
-                                m.desc.height,
-                                m.desc.pixel_format,
-                            );
                             if let Some(at) = writers {
                                 names.writers.insert(m.obj_id, at);
                             }

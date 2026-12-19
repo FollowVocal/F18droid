@@ -124,6 +124,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // seen and when, and when the first after it came (0: none yet).
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
+    private long linkPresentedFrames;  // guarded by lock: link frames copied into the panel bitmap
+    private int connectionChanges;     // guarded by lock: changes on every connection transition
     // The host pictures' size the rectangle was made for (0 where it is not made for them: the
     // link's frames, no link). Main thread's; the link's reads it and posts back.
     private volatile long laidOutSize;
@@ -639,6 +641,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             frame.copyPixelsFromBuffer(pixels);
             ++linkFrames;
+            ++linkPresentedFrames;
         }
         if (resized) {
             int lw = getWidth(), lh = getHeight();
@@ -749,6 +752,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
             connectedAt = now;
+            ++connectionChanges;
             if (wasUp) downSince = now;
         }
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
@@ -986,6 +990,34 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             return connected && splashStart == 0;
         }
+    }
+
+    /** Whether the guest's panel link is connected. */
+    boolean isConnected() {
+        synchronized (lock) {
+            return connected;
+        }
+    }
+
+    /** Changes whenever the guest's panel link connects or disconnects. */
+    int connectionSerial() {
+        synchronized (lock) {
+            return connectionChanges;
+        }
+    }
+
+    /**
+     * Android Display applied frame count for the FPS overlay: GPU-layer frames actually applied
+     * to the SurfaceControl layer, or (where the GPU layer is unavailable) link frames copied
+     * into the panel bitmap. These two display paths are mutually exclusive; Guest-submitted
+     * frame counts and GPU Host present counts are deliberately not added here.
+     */
+    long displayAppliedFrames() {
+        long link;
+        synchronized (lock) {
+            link = linkPresentedFrames;
+        }
+        return DisplayLink.appliedFrames() + link;
     }
 
     /** The back swipe holds its slot still (a lost link frees every slot). */

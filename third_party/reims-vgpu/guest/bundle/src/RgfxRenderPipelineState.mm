@@ -390,7 +390,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		p.label = label.c_str();
 	}
 
-	p.raster_sample_count = static_cast<uint32_t>(descriptor.rasterSampleCount);
+	p.raster_sample_count = rgfxRasterSamples(static_cast<uint32_t>(descriptor.rasterSampleCount));
 
 	p.color_attachment_count = fillColors(descriptor.colorAttachments, p.colors);
 
@@ -633,7 +633,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		p.label = label.c_str();
 	}
 
-	p.raster_sample_count = static_cast<uint32_t>(descriptor.rasterSampleCount);
+	p.raster_sample_count = rgfxRasterSamples(static_cast<uint32_t>(descriptor.rasterSampleCount));
 	p.color_attachment_count = fillColors(descriptor.colorAttachments, p.colors);
 	p.depth_pixel_format = static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat);
 	p.stencil_pixel_format = static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat);

@@ -17,7 +17,7 @@ project.
 | Go standard library and Go module dependencies (`libfwprep.so`) | Go BSD-3-Clause; module-specific licenses | versions pinned in `tools/fwprep/go.mod` / `go.sum`; notices in `licenses/GO-NOTICES.txt` |
 | Rust crate dependencies (metal2vulkan, reims-vgpu) | per-crate SPDX licenses (mostly MIT/Apache-2.0 family) | versions pinned in the two `Cargo.lock` files; inventory in `licenses/RUST-CRATES.md`; full texts come with crate sources fetched by `cargo fetch` |
 | Android NDK / clang / CMake / Xcode / Rust / Go / Python toolchains | their own licenses | build tools only; not redistributed in source |
-| Mesa Turnip / libadrenotools | their own upstream licenses | **not bundled** in the R114 APK; optional pins only in `gpu/sources.lock`; if built/distributed later, include corresponding source and license texts |
+| Mesa Turnip / libadrenotools | their own upstream licenses | **not bundled** in the R116.5 APK; optional pins only in `gpu/sources.lock`; if built/distributed later, include corresponding source and license texts |
 
 ## Graphics, artwork and third-party rights
 
@@ -39,7 +39,7 @@ project.
   to the upstream trademark terms.
 - **Historical activation/compatibility code:** inherited upstream source files (for
   example references in `tools/fwprep/registry.go`, `kernel/net_policy.h` and related
-  tests/docs) are retained as part of the R114 baseline and were not modified for this
+  tests/docs) are retained as part of the current baseline and were not modified for this
   public source release. GPL-3.0-or-later covers copyright interests in the inherited
   code only; it does not automatically clear separate third-party software terms,
   Apple-related legal restrictions, or trademark issues. See

@@ -82,4 +82,7 @@ pub trait RenderPassDescriptor<P: Platform>: Handle {
     fn depth_attachment_state(&self) -> AttachmentState;
     /// The stencil attachment's load and store actions as Metal reads them (zeros for nil).
     fn stencil_attachment_state(&self) -> AttachmentState;
+    /// Vulkan hint: every draw in this pass is clipped to `[x, y, width, height]`, so a Vulkan
+    /// backend may narrow its render area when load/store semantics preserve pixels outside it.
+    fn set_render_area_hint(&self, _hint: [u32; 4]) {}
 }

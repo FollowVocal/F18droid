@@ -878,14 +878,25 @@ exit:
     }
 }
 
-/// A `select` between two threadgroup globals' addresses selects their arena offsets.
+/// Both forms of a join must preserve the second global's nonzero offset.
 #[test]
-fn a_select_of_threadgroup_globals_selects_their_offsets() {
+fn threadgroup_global_joins_preserve_their_offsets() {
     let globals = "@g1 = internal addrspace(3) global [16 x i32] undef, align 4\n\
                    @g2 = internal addrspace(3) global [16 x i32] undef, align 4";
-    let body = r#"  %odd = trunc i32 %t to i1
-  %s1 = select i1 %odd, ptr addrspace(3) @g1, ptr addrspace(3) @g2
-  %s2 = select i1 %odd, ptr addrspace(3) @g2, ptr addrspace(3) @g1
+    let select = "  %s1 = select i1 %odd, ptr addrspace(3) @g1, ptr addrspace(3) @g2
+  %s2 = select i1 %odd, ptr addrspace(3) @g2, ptr addrspace(3) @g1";
+    let phi = "  br i1 %odd, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %s1 = phi ptr addrspace(3) [ @g1, %left ], [ @g2, %right ]
+  %s2 = phi ptr addrspace(3) [ @g2, %left ], [ @g1, %right ]";
+    for (name, join) in [("tg_select", select), ("tg_phi", phi)] {
+        let body = format!(
+            "  %odd = trunc i32 %t to i1
+{join}
   %q1 = getelementptr inbounds [16 x i32], ptr addrspace(3) %s1, i32 0, i32 %t
   %a = add i32 %t, 100
   store i32 %a, ptr addrspace(3) %q1, align 4
@@ -895,25 +906,147 @@ fn a_select_of_threadgroup_globals_selects_their_offsets() {
   %r1 = getelementptr inbounds [16 x i32], ptr addrspace(3) @g1, i32 0, i32 %t
   %v0 = load i32, ptr addrspace(3) %r1, align 4
   %r2 = getelementptr inbounds [16 x i32], ptr addrspace(3) @g2, i32 0, i32 %t
-  %v1 = load i32, ptr addrspace(3) %r2, align 4"#;
-    let Some(bc) = assemble("tg_select", &two_word_kernel("tg_select", globals, body)) else {
-        return;
-    };
-    for stem in PROFILES {
-        let prof = p(stem);
-        l3(&bc, "tg_select", &prof, stem);
-        let (plan, m) = typed_module(&bc, "tg_select", &prof).expect("module");
-        let res = resources(&plan, 0, 32, 16, &[]);
-        let want: Vec<u32> = (0..16u32)
-            .flat_map(|t| {
-                if t % 2 == 1 {
-                    [t + 100, t + 200]
-                } else {
-                    [t + 200, t + 100]
-                }
-            })
-            .collect();
-        assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
+  %v1 = load i32, ptr addrspace(3) %r2, align 4"
+        );
+        let Some(bc) = assemble(name, &two_word_kernel(name, globals, &body)) else {
+            return;
+        };
+        for stem in PROFILES {
+            let prof = p(stem);
+            l3(&bc, name, &prof, stem);
+            let (plan, m) = typed_module(&bc, name, &prof).expect("module");
+            let res = resources(&plan, 0, 32, 16, &[]);
+            let want: Vec<u32> = (0..16u32)
+                .flat_map(|t| {
+                    if t % 2 == 1 {
+                        [t + 100, t + 200]
+                    } else {
+                        [t + 200, t + 100]
+                    }
+                })
+                .collect();
+            assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
+        }
+    }
+}
+
+/// Extended pointer-phi coverage: a three-predecessor phi with dynamic offsets, a loop-carried
+/// pointer phi that walks threadgroup memory, and a pointer phi fed by another pointer phi. Every
+/// case compiles through the real translator (L3) and runs on every profile; the chosen global's
+/// nonzero arena offset must survive each join.
+#[test]
+fn threadgroup_global_pointer_phi_variants_preserve_offsets() {
+    let globals = "@g1 = internal addrspace(3) global [64 x i32] undef, align 4\n\
+                   @g2 = internal addrspace(3) global [64 x i32] undef, align 4\n\
+                   @g3 = internal addrspace(3) global [64 x i32] undef, align 4";
+
+    // A three-way branch join (multi-predecessor phi), a member/array dynamic offset, and a
+    // threadgroup store/load through the joined pointer.
+    let multi = r#"  %m = urem i32 %t, 3
+  %c0 = icmp eq i32 %m, 0
+  %c1 = icmp eq i32 %m, 1
+  br i1 %c0, label %left, label %ctest
+ctest:
+  br i1 %c1, label %mid, label %right
+left:
+  br label %join
+mid:
+  br label %join
+right:
+  br label %join
+join:
+  %sel = phi ptr addrspace(3) [ @g1, %left ], [ @g2, %mid ], [ @g3, %right ]
+  %base = mul i32 %t, 4
+  %p0 = getelementptr inbounds [64 x i32], ptr addrspace(3) %sel, i32 0, i32 %base
+  %a = add i32 %t, 100
+  store i32 %a, ptr addrspace(3) %p0, align 4
+  %v0 = load i32, ptr addrspace(3) %p0, align 4
+  %di = add i32 %base, %m
+  %p1 = getelementptr inbounds [64 x i32], ptr addrspace(3) %sel, i32 0, i32 %di
+  %b = add i32 %t, 200
+  store i32 %b, ptr addrspace(3) %p1, align 4
+  %v1 = load i32, ptr addrspace(3) %p1, align 4"#;
+
+    // A loop-carried pointer phi walking two slots of the selected threadgroup global.
+    let loop_body = r#"  %odd = trunc i32 %t to i1
+  br i1 %odd, label %lft, label %rgt
+lft:
+  br label %pick
+rgt:
+  br label %pick
+pick:
+  %sel = phi ptr addrspace(3) [ @g1, %lft ], [ @g2, %rgt ]
+  %base = shl i32 %t, 1
+  %p0 = getelementptr inbounds [64 x i32], ptr addrspace(3) %sel, i32 0, i32 %base
+  %a = add i32 %t, 10
+  store i32 %a, ptr addrspace(3) %p0, align 4
+  %p1 = getelementptr inbounds i32, ptr addrspace(3) %p0, i32 1
+  %b = add i32 %t, 20
+  store i32 %b, ptr addrspace(3) %p1, align 4
+  br label %walk
+walk:
+  %cur = phi ptr addrspace(3) [ %p0, %pick ], [ %next, %walk ]
+  %k = phi i32 [ 0, %pick ], [ %k1, %walk ]
+  %x = load i32, ptr addrspace(3) %cur, align 4
+  %y = add i32 %x, 1
+  store i32 %y, ptr addrspace(3) %cur, align 4
+  %next = getelementptr inbounds i32, ptr addrspace(3) %cur, i32 1
+  %k1 = add i32 %k, 1
+  %done = icmp eq i32 %k1, 2
+  br i1 %done, label %after, label %walk
+after:
+  %q0 = getelementptr inbounds [64 x i32], ptr addrspace(3) %sel, i32 0, i32 %base
+  %q1 = getelementptr inbounds i32, ptr addrspace(3) %q0, i32 1
+  %v0 = load i32, ptr addrspace(3) %q0, align 4
+  %v1 = load i32, ptr addrspace(3) %q1, align 4"#;
+
+    // A pointer phi whose operand is another pointer phi (multi-level join).
+    let nested = r#"  %odd = trunc i32 %t to i1
+  br i1 %odd, label %a1, label %a2
+a1:
+  br label %j1
+a2:
+  br label %j1
+j1:
+  %p1 = phi ptr addrspace(3) [ @g1, %a1 ], [ @g2, %a2 ]
+  %c = icmp eq i32 %t, 5
+  br i1 %c, label %b1, label %b2
+b1:
+  br label %j2
+b2:
+  br label %j2
+j2:
+  %p2 = phi ptr addrspace(3) [ %p1, %b1 ], [ @g3, %b2 ]
+  %base = shl i32 %t, 1
+  %p0 = getelementptr inbounds [64 x i32], ptr addrspace(3) %p2, i32 0, i32 %base
+  %a = add i32 %t, 300
+  store i32 %a, ptr addrspace(3) %p0, align 4
+  %v0 = load i32, ptr addrspace(3) %p0, align 4
+  %pn = getelementptr inbounds i32, ptr addrspace(3) %p0, i32 1
+  %b = add i32 %t, 400
+  store i32 %b, ptr addrspace(3) %pn, align 4
+  %v1 = load i32, ptr addrspace(3) %pn, align 4"#;
+
+    for (name, body, want) in [
+        (
+            "tg_multi_phi",
+            multi,
+            (|t| [t + 100, t + 200]) as fn(u32) -> [u32; 2],
+        ),
+        ("tg_loop_phi", loop_body, (|t| [t + 11, t + 21]) as fn(u32) -> [u32; 2]),
+        ("tg_nested_phi", nested, (|t| [t + 300, t + 400]) as fn(u32) -> [u32; 2]),
+    ] {
+        let Some(bc) = assemble(name, &two_word_kernel(name, globals, body)) else {
+            return;
+        };
+        for stem in PROFILES {
+            let prof = p(stem);
+            l3(&bc, name, &prof, stem);
+            let (plan, m) = typed_module(&bc, name, &prof).expect("module");
+            let res = resources(&plan, 0, 32, 16, &[]);
+            let expected: Vec<u32> = (0..16u32).flat_map(|t| want(t)).collect();
+            assert_eq!(run_both(&m, &res).expect("run"), expected, "{name}/{stem}");
+        }
     }
 }
 

@@ -600,9 +600,6 @@ const TRIANGLE_STRIP: u64 = 4;
 /// frame's log reads, 4 bytes a pixel in BGRA order.
 const BGRA8_FORMATS: [u64; 2] = [80, 81];
 
-/// `MTLPixelFormatRGBA8Unorm` and its sRGB form: the same, 4 bytes a pixel in RGBA order.
-const RGBA8_FORMATS: [u64; 2] = [70, 71];
-
 /// The target of the shown frame's middle-row lines, at debug, which the filter names to turn
 /// them on (the module doc, "The shown frame's middle row").
 pub(crate) const SHOWN_PIXELS: &str = "reims_vgpu::graphics::shown_pixels";
@@ -630,10 +627,9 @@ static SHOWN_PIXELS_FORCED: AtomicBool = AtomicBool::new(false);
 /// hex: 0 black (no channel over 64), 1 white (none under 192), 2 green (green at least 64 and 48
 /// over red and over blue), 3 any other, tested in that order. A last byte of fewer than four
 /// pixels is padded with 0.
-fn row_classes(row: &[u8], rgba: bool) -> String {
+fn row_classes(row: &[u8]) -> String {
     use std::fmt::Write as _;
-    let class = |&[p0, p1, p2, _]: &[u8; 4]| -> u8 {
-        let (b, g, r) = if rgba { (p2, p1, p0) } else { (p0, p1, p2) };
+    let class = |&[b, g, r, _]: &[u8; 4]| -> u8 {
         if r.max(g).max(b) <= 64 {
             0
         } else if r.min(g).min(b) >= 192 {
@@ -963,21 +959,15 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
                     // Nothing of the display's: the overlay over black (the module doc).
                     let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
                     fold(&mut recorded, self.clear(&command_buffer, texture));
-                    (command_buffer, None, None)
+                    (command_buffer, None)
                 }
                 None => return None,
             };
-            let (command_buffer, hold, source) = shown;
+            let (command_buffer, hold) = shown;
             if hold.is_some() && shown_pixels_on() {
                 // Before the cursor's pass and the overlay's (the module doc, "The shown frame's
                 // middle row").
-                self.encode_shown_row(
-                    &command_buffer,
-                    texture,
-                    region,
-                    presents.latest(),
-                    source.as_ref(),
-                );
+                self.encode_shown_row(&command_buffer, texture, region, presents.latest());
             }
             if let Some(hold) = hold {
                 // The surface's block stays until the draw has read it.
@@ -1010,7 +1000,6 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         texture: &P::Texture,
         region: PixelRect,
         (latest, took): (Option<u64>, u64),
-        source: Option<&(P::Texture, usize)>,
     ) {
         let (texture_width, texture_height) = (texture.width(), texture.height());
         let x = region.x.min(texture_width);
@@ -1026,8 +1015,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         );
         let not_read = |why: &str| log::debug!(target: SHOWN_PIXELS, "{head}: not read, {why}");
         let format = texture.pixel_format();
-        let bgra = BGRA8_FORMATS.contains(&format);
-        if !bgra && !RGBA8_FORMATS.contains(&format) {
+        if !BGRA8_FORMATS.contains(&format) {
             not_read(&format!("the drawable's pixel format is {format}"));
             return;
         }
@@ -1065,59 +1053,6 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
             },
         ))
         .recorded();
-        // The presented surface's own texture (the decoder's, over the IOSurface), the one the
-        // pass sampled: its middle row copied too, to tell a frame the guest wrote from one the
-        // draw of it differs from.
-        let mut src_copy: Option<(P::Buffer, String, usize, bool)> = None;
-        let mut src_note = String::new();
-        match source {
-            None => src_note = "no presented surface's texture".to_owned(),
-            Some((src_tex, view_ptr)) => {
-                let (sw, sh) = (src_tex.width(), src_tex.height());
-                let sfmt = src_tex.pixel_format();
-                let srgba = RGBA8_FORMATS.contains(&sfmt);
-                if !srgba && !BGRA8_FORMATS.contains(&sfmt) {
-                    src_note = format!("source format {sfmt} is not 8-bit");
-                } else if sw == 0 || sh == 0 {
-                    src_note = "source is empty".to_owned();
-                } else {
-                    let srow = sh / 2;
-                    let slen = sw.saturating_mul(4);
-                    match (
-                        usize::try_from(slen),
-                        no_catch(self.device.new_buffer_of_length(OnFault::Die, slen, 0)),
-                    ) {
-                        (Ok(sbytes), Some(sbuf)) => {
-                            let sc = no_catch(blit.get().encode(
-                                OnFault::Die,
-                                BlitCmd::CopyTextureToBuffer {
-                                    source_texture: src_tex,
-                                    source_slice: 0,
-                                    source_level: 0,
-                                    source_origin: MtlOrigin::new(0, srow, 0),
-                                    source_size: MtlSize::new(sw, 1, 1),
-                                    destination_buffer: &sbuf,
-                                    destination_offset: 0,
-                                    destination_bytes_per_row: slen,
-                                    destination_bytes_per_image: slen,
-                                },
-                            ))
-                            .recorded();
-                            if sc {
-                                let shead = format!(
-                                    "present {latest} ({took} taken), source {sw}x{sh} fmt \
-                                     {sfmt} view {view_ptr:x}, row {srow} from x 0, {sw} wide"
-                                );
-                                src_copy = Some((sbuf, shead, sbytes, srgba));
-                            } else {
-                                src_note = "the platform refused its copy".to_owned();
-                            }
-                        }
-                        _ => src_note = "the platform refused its buffer".to_owned(),
-                    }
-                }
-            }
-        }
         blit.end();
         if !copied {
             not_read("the platform refused its copy");
@@ -1139,29 +1074,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
             // SAFETY: the buffer is `bytes` bytes of shared memory, its contents mapped while it
             // lives, and the draw that wrote them has finished.
             let pixels = unsafe { std::slice::from_raw_parts(contents, bytes) };
-            log::debug!(target: SHOWN_PIXELS, "{head}: middle {}", row_classes(pixels, !bgra));
-            match &src_copy {
-                Some((sbuf, shead, sbytes, srgba)) => {
-                    let sptr: *const u8 = sbuf.contents().as_ptr();
-                    if sptr.is_null() {
-                        log::debug!(
-                            target: SHOWN_PIXELS,
-                            "{shead}: not read, its buffer has no contents"
-                        );
-                    } else {
-                        // SAFETY: as `pixels` above, for the source's buffer.
-                        let spix = unsafe { std::slice::from_raw_parts(sptr, *sbytes) };
-                        log::debug!(
-                            target: SHOWN_PIXELS,
-                            "{shead}: middle {}", row_classes(spix, *srgba)
-                        );
-                    }
-                }
-                None => log::debug!(
-                    target: SHOWN_PIXELS,
-                    "{head}: source not read, {src_note}"
-                ),
-            }
+            log::debug!(target: SHOWN_PIXELS, "{head}: middle {}", row_classes(pixels));
         };
         no_catch(command_buffer.add_completed_handler(OnFault::Die, Box::new(read)));
     }
@@ -1335,17 +1248,13 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         texture: &P::Texture,
         region: PixelRect,
         recorded: &mut Encoded,
-    ) -> Option<(
-        P::CommandBuffer,
-        Option<Arc<DisplayHold>>,
-        Option<(P::Texture, usize)>,
-    )> {
+    ) -> Option<(P::CommandBuffer, Option<Arc<DisplayHold>>)> {
         self.forget_if_recovered();
         if self.shown.asleep() {
             // The display's panel is off: black, whatever the guest shows.
             let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
             fold(recorded, self.clear(&command_buffer, texture));
-            return Some((command_buffer, None, None));
+            return Some((command_buffer, None));
         }
         let (changes, color) = self.presented.color();
         let color = (!color.is_identity()).then_some((changes, color));
@@ -1373,15 +1282,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
                 None => self.encode_converted(read, texture, region, recorded),
             };
             if let Some(drawn) = drawn {
-                let view_ptr = Arc::as_ptr(&view) as usize;
-                let source = (surface, view_ptr);
-                log::debug!(
-                    target: "reims_vgpu::graphics::present_src",
-                    "draw: surface {from} {}x{} view {view_ptr:x}",
-                    source.0.width(),
-                    source.0.height()
-                );
-                return Some((drawn, Some(hold), Some(source)));
+                return Some((drawn, Some(hold)));
             }
             self.presented.refuse_format(from, to);
         }
@@ -1389,7 +1290,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
             // A display the guest does not drive: black (the module doc).
             let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
             fold(recorded, self.clear(&command_buffer, texture));
-            return Some((command_buffer, None, None));
+            return Some((command_buffer, None));
         }
         let scanout = (*self.shown.scanout.lock())?;
         let frame = (u64::from(scanout.width), u64::from(scanout.height));
@@ -1414,7 +1315,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
                 }
             }
         }?;
-        Some((command_buffer, None, None))
+        Some((command_buffer, None))
     }
 
     /// A command buffer of the sink's queue for a draw of a presented surface.
@@ -2227,7 +2128,6 @@ mod tests {
         let mut recorded = Encoded::RECORDED;
         let shown = draw.encode_shown(texture, region, &mut recorded);
         assert!(recorded.recorded(), "a pass or a command refused");
-        let shown = shown.map(|(command_buffer, hold, _source)| (command_buffer, hold));
         shown
     }
 
@@ -2500,13 +2400,13 @@ mod tests {
         .into_iter()
         .flatten()
         .collect();
-        assert_eq!(row_classes(&row, false), "1bc0");
+        assert_eq!(row_classes(&row), "1bc0");
         let zeros: Vec<u8> = [[0, 77, 0, 0], [0, 87, 0, 0], [0, 135, 0, 0], [0, 64, 0, 0]]
             .into_iter()
             .flatten()
             .collect();
-        assert_eq!(row_classes(&zeros, false), "a8");
-        assert_eq!(row_classes(&[], false), "");
+        assert_eq!(row_classes(&zeros), "a8");
+        assert_eq!(row_classes(&[]), "");
     }
 
     /// A cursor of a 4 × 4 glyph, its hot spot at (1, 1), at (10, 20) in a 64 × 32 mode.

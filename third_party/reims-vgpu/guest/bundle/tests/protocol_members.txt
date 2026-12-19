@@ -1811,7 +1811,7 @@ setTransformFeedbackState: absent %spi-neither
 setTriangleFrontFillMode:backFillMode: absent %spi-neither
 setVertexAmplificationMode:value: unsupported a vertex amplification mode
 setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex: absent %spi-neither
-setViewportTransformEnabled: absent %spi-neither
+setViewportTransformEnabled: partial disabling the viewport transform
 useResidencySet: partial %x86-residency
 useResidencySets:count: partial %x86-residency
 useResourceGroup:usage:stages: absent %spi-neither

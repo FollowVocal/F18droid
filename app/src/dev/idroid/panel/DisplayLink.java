@@ -66,6 +66,11 @@ final class DisplayLink {
         return LOADED ? frameCount() : 0;
     }
 
+    /** Android Display applied frames: GPU-layer buffers actually applied (coalesced/superseded excluded). */
+    static long appliedFrames() {
+        return LOADED ? appliedFrameCount() : 0;
+    }
+
     /**
      * The size of the picture the host's frames carry, as the last one said it: width in the
      * high half of the long, height in the low, 0 where none has come. Under hardware rendering
@@ -126,6 +131,8 @@ final class DisplayLink {
     private static native void setAlpha(float alpha);
 
     private static native long frameCount();
+
+    private static native long appliedFrameCount();
 
     private static native long frameSizeNative();
 

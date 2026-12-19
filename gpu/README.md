@@ -34,7 +34,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/r114-series.conf` | the default R114 preparation recipe: exact patch selection, worktree diffs and pinned `Cargo.lock` copy for `scripts/gpu-sources.sh` |
+| `gpu/r116.5-series.conf` | the default R116.5 preparation recipe: exact patch selection and pinned `Cargo.lock` copy for `scripts/gpu-sources.sh` |
 | `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
@@ -44,10 +44,10 @@ same thing as adb's shell user, for development.
 | `docs/gpu/` | GPU engineering notes, root-cause investigations, and driver workaround references |
 | `scripts/gpu-sources.sh`, `build-gpu.sh`, `boot-gpu.sh`, `test-gpu.sh`, `panel.sh` | below |
 
-The exact R114 source snapshots are also vendored under `third_party/`. For rebuilding
+The exact R116.5 source snapshots are also vendored under `third_party/`. For rebuilding
 from upstream pins, `scripts/gpu-sources.sh` clones them into `work/src` (ignored) at the
 commits the patches are against, applies the selected patches, and finishes the working
-tree according to `gpu/r114-series.conf` (diagnostic delta and pinned `Cargo.lock`).
+tree according to `gpu/r116.5-series.conf` (complete patch series and pinned `Cargo.lock`).
 Work on them there, in commits; `scripts/gpu-sources.sh save` writes the commits back to
 `gpu/patches`, which is what gets committed ([The patches](#the-patches)).
 
@@ -400,12 +400,10 @@ has them).
 `NNNN-subject.patch`, each one change with its reason (`git format-patch`'s, applied in order by
 `git am`). In `work/src/NAME` the series is the branch `idroid`: the pinned commit, then what
 `prepare.sh` does to it where there is one, then a commit for each patch.
-`refs/idroid/base` names the commit the series starts after. The default R114 recipe in
-`gpu/r114-series.conf` selects the patches actually applied in R114: for reims-vgpu,
-`0001`–`0023` + `0028` plus the five-file `gpu/patches/reims-vgpu-r114-diag.diff` (the
-historical `0024`–`0027` stay in `gpu/patches/reims-vgpu/` but are not applied by
-default), and for metal2vulkan all 48 patches plus the pinned
-`third_party/metal2vulkan/Cargo.lock`. Sources without a recipe apply all `*.patch`.
+`refs/idroid/base` names the commit the series starts after. The default R116.5 recipe in
+`gpu/r116.5-series.conf` selects the complete frozen series: reims-vgpu patches
+`0001`–`0030` and metal2vulkan patches `0001`–`0052`, with both pinned `Cargo.lock`
+files copied into the working copies. Sources without a recipe apply all `*.patch`.
 
 ```sh
 scripts/gpu-sources.sh          # says whether each working copy matches its patches; applies them

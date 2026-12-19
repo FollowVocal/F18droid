@@ -41,6 +41,7 @@ final class Ui {
     static final String PREFS = "panel";
     static final String THEME_LIGHT_GREEN = "theme_light_green";
     static final String ANIME_ICON = "anime_icon";
+    static final String SHOW_IOS_FPS = "show_ios_fps";
     final boolean lightTheme;
     private final int glassTop, glassBottom, glassLine;
 
@@ -59,17 +60,40 @@ final class Ui {
         return a.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).getBoolean(ANIME_ICON, true);
     }
 
-    /** Enables the chosen launcher alias and disables the other, keeping this process alive. */
+    /** Whether the iOS FPS overlay is on; off by default. */
+    static boolean showIosFps(android.content.Context c) {
+        return c.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).getBoolean(SHOW_IOS_FPS, false);
+    }
+
+    /**
+     * Enables the chosen launcher alias first, then disables the other, so there is never a
+     * moment at which both launcher components are disabled. Keeps this process alive.
+     */
     static void applyIcon(Activity a) {
         boolean anime = animeIcon(a);
         android.content.pm.PackageManager pm = a.getPackageManager();
-        pm.setComponentEnabledSetting(new android.content.ComponentName(a.getPackageName(), "dev.idroid.panel.LauncherAnime"),
-                anime ? android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        android.content.ComponentName animeName =
+                new android.content.ComponentName(a.getPackageName(), "dev.idroid.panel.LauncherAnime");
+        android.content.ComponentName classicName =
+                new android.content.ComponentName(a.getPackageName(), "dev.idroid.panel.LauncherClassic");
+        if (anime) {
+            setAliasEnabled(pm, animeName, true, true);
+            setAliasEnabled(pm, classicName, false, false);
+        } else {
+            setAliasEnabled(pm, classicName, true, false);
+            setAliasEnabled(pm, animeName, false, true);
+        }
+    }
+
+    private static void setAliasEnabled(android.content.pm.PackageManager pm,
+                                        android.content.ComponentName name, boolean enabled, boolean defaultEnabled) {
+        int state = pm.getComponentEnabledSetting(name);
+        boolean now = state == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                || (state == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && defaultEnabled);
+        if (now == enabled) return;
+        pm.setComponentEnabledSetting(name,
+                enabled ? android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
                         : android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                android.content.pm.PackageManager.DONT_KILL_APP);
-        pm.setComponentEnabledSetting(new android.content.ComponentName(a.getPackageName(), "dev.idroid.panel.LauncherClassic"),
-                anime ? android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-                        : android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                 android.content.pm.PackageManager.DONT_KILL_APP);
     }
 

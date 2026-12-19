@@ -33,8 +33,8 @@
  * conditionals and loops (encodeStartIf/While/Else/DoWhile), its compressed-texture flush and
  * computeDispatchThreadsIndirect, and the blit fill-texture, fill-buffer-pattern4 and
  * invalidate-compressed ops each have an RgfxEncoder op, which the host decodes. These classes
- * send three of them: line width, provoking vertex and primitive restart. They send none of the
- * rest: the depth/stencil "cleared" hints do nothing, as Metal's base encoders do; tile
+ * send line width, provoking vertex, primitive restart and the enabled viewport transform.
+ * For the rest, the depth/stencil "cleared" hints do nothing, as Metal's base encoders do; tile
  * dispatches over a region, vertex-amplification modes and GPU-side control flow are refused and
  * logged (RgfxUnsupported.h); the blit fills and the invalidations raise an unrecognized
  * selector, as Metal's x86 encoders do; and the others are absent, as from the x86 Macs'
@@ -4303,6 +4303,16 @@ RGFX_LOG_UNRECOGNIZED
 {
 	_enc->renderSetDepthStencilState(rgfxNamed(_enc, depthStencilState));
 }
+// cameracaptured sends this SPI on iOS (#2825). The Vulkan host accepts the
+// normal transform only. Sending NO would refuse the entire command buffer.
+- (void)setViewportTransformEnabled:(BOOL)enabled
+{
+	if (enabled)
+		_enc->renderSetViewportTransformEnabled(true);
+	else
+		RGFX_UNSUPPORTED("disabling the viewport transform");
+}
+
 - (void)setViewport:(MTLViewport)viewport
 {
 	_enc->renderSetViewport(viewport.originX, viewport.originY, viewport.width, viewport.height,

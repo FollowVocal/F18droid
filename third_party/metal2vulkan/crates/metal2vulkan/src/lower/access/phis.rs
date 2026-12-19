@@ -14,10 +14,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::air::ir::{InstId, InstKind, Type, Value};
+use crate::air::ir::{Const, ConstId, InstId, InstKind, Type, Value};
 use crate::budget::{tree_bytes, Meter};
 use crate::error::{AccessCause, Error};
 use crate::lower::select::SelectCx;
+use crate::memory::plan::ArenaObject;
 
 use super::{blob, dynamic, pointer};
 
@@ -43,6 +44,9 @@ pub(super) struct Incoming {
     /// Some incoming value is neither the null constant nor a wide pointer (a constant, or a
     /// pointer that is not wide).
     pub(super) not_wide: bool,
+    /// Every constant incoming value is a threadgroup global address selection placed in the
+    /// threadgroup arena, so its copy stores that global's arena offset.
+    pub(super) tg_globals_only: bool,
 }
 
 /// What a static fat pointer phi meets first among its incoming values.
@@ -63,8 +67,10 @@ impl PhiFacts {
     }
 }
 
-/// Read every pointer phi's incoming values in the entry function, once each.
-pub fn plan(cx: &SelectCx<'_>, m: &mut Meter) -> Result<PhiFacts, Error> {
+/// Read every pointer phi's incoming values in the entry function, once each. A threadgroup
+/// global address selection takes into its incoming block is recorded in the local plan by its
+/// constant, so the phi's copy stores the global's arena offset.
+pub fn plan(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<PhiFacts, Error> {
     let mut facts = PhiFacts::default();
     let result = fill(cx, &mut facts, m);
     match result {
@@ -76,7 +82,7 @@ pub fn plan(cx: &SelectCx<'_>, m: &mut Meter) -> Result<PhiFacts, Error> {
     }
 }
 
-fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Error> {
+fn fill(cx: &mut SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Error> {
     let entry = std::mem::size_of::<(InstId, Incoming)>();
     for (id, inst) in cx.body.insts.iter() {
         let InstKind::Phi { incoming, .. } = &inst.kind else {
@@ -90,8 +96,32 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
         let mut not_null = false;
         let mut fat = None;
         let mut not_wide = false;
+        let mut tg_globals_only = true;
         for (x, _) in incoming.iter() {
             m.tick(1)?;
+            if let Value::Const(c) = *x {
+                let offset = match cx.entry.module.consts().get(c).map(|k| &k.value) {
+                    Some(Const::GlobalAddr(g)) => cx
+                        .memory
+                        .tg_arena
+                        .entry(ArenaObject::Global(*g))
+                        .and_then(|e| u32::try_from(e.offset).ok()),
+                    _ => None,
+                };
+                match offset {
+                    Some(off) => {
+                        // Offset 0 is a valid global (and a null pointer), so the map records
+                        // every global address a phi copies, not only nonzero ones.
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            cx.families.access.local.phi_offsets.entry(c)
+                        {
+                            m.charge(tree_bytes(1, std::mem::size_of::<(ConstId, u32)>()))?;
+                            slot.insert(off);
+                        }
+                    }
+                    None => tg_globals_only = false,
+                }
+            }
             let is_const = matches!(x, Value::Const(_));
             let null = pointer::null_constant(cx, *x);
             constant |= is_const;
@@ -119,6 +149,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
                 not_null,
                 fat: fat.unwrap_or(Fat::Plain),
                 not_wide,
+                tg_globals_only,
             },
         );
     }

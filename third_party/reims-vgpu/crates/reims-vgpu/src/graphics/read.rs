@@ -189,7 +189,7 @@ impl<P: ApiPlatform> DisplayRead<P> {
                 if !recorded.recorded() {
                     return None;
                 }
-                let Some((command_buffer, hold, _source)) = shown else {
+                let Some((command_buffer, hold)) = shown else {
                     return Some(None);
                 };
                 no_catch(command_buffer.commit(OnFault::Die));

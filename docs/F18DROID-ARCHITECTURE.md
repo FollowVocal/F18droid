@@ -3,8 +3,9 @@
 F18droid builds on the upstream `tiann/iDroid` architecture: an Android application runs
 an iOS-compatible user-space system by providing a Darwin/Mach/BSD/IOKit compatibility
 kernel (`ikernel`), guest-side services and an optional GPU acceleration path. F18droid
-keeps the existing architecture and R114/378 baseline while adding an independent app
-identity, GPU source/patch pinning and public source packaging. The upstream detailed
+keeps the existing architecture while tracking the R116.5 / build 1171 source baseline
+(public source tag `r116.5`) and adding an independent app identity, GPU source/patch
+pinning and public source packaging. The upstream detailed
 architecture document is retained at [`docs/architecture.md`](architecture.md).
 
 ## High-level components
@@ -46,17 +47,17 @@ The GPU path has three layers:
 
 F18droid's changes are maintained as patch series under `gpu/patches/`:
 
-- `gpu/patches/metal2vulkan/`: 48 patches on upstream `ea3ae5c`, producing R114
-  `9eefd45`.
-- `gpu/patches/reims-vgpu/`: `prepare.sh` + `android-as-linux.py` + 28 numbered patches
-  maintained against upstream `abc5591f`. The exact R114 snapshot applies patches
-  `0001`–`0023` and `0028` plus the five-file diagnostic delta in
-  `gpu/patches/reims-vgpu-r114-diag.diff`; patches `0024`–`0027` are retained in the
-  series but not applied in the R114 snapshot (see `SOURCE-MAPPING.md`).
-  `gpu/r114-series.conf` encodes this default R114 recipe for `scripts/gpu-sources.sh`
-  (including the metal2vulkan pinned `Cargo.lock`; unselected patches remain on disk).
+- `gpu/patches/metal2vulkan/`: 52 patches on upstream `ea3ae5c`, producing R116.5
+  `a1ab39e5d` (including #2413 threadgroup pointer PHI, #2495 command waiter and
+  shader cache semantics version 2470).
+- `gpu/patches/reims-vgpu/`: `prepare.sh` + `android-as-linux.py` + 30 numbered patches
+  maintained against upstream `abc5591f`, producing R116.5 `f009ca7` (including #2768
+  metallib wrapper and #2840 viewport transform selector). The vendored `vendor/qemu`
+  content stays at submodule commit `cb715e98`.
+- `gpu/r116.5-series.conf` encodes the default R116.5 recipe for
+  `scripts/gpu-sources.sh` (all selected patches and pinned `Cargo.lock` files).
 - `gpu/patches/mesa/`: optional Mesa Turnip patches for the alternate driver target
-  (not used by the R114 APK).
+  (not used by the R116.5 APK).
 
 The full source snapshots are vendored under `third_party/` for corresponding-source
 completeness. See `gpu/README.md` and `docs/gpu/` for deeper upstream engineering notes.
@@ -66,10 +67,10 @@ completeness. See `gpu/README.md` and `docs/gpu/` for deeper upstream engineerin
 - F18droid does not include Apple firmware, IPSW, system images or Apple binaries.
 - `tools/fwprep/` prepares user-supplied Apple firmware and metadata on the Android side;
   `kernel/` and `guest/` provide the runtime compatibility layer.
-- The R114 baseline retains upstream initialization, network policy, kernel, swap
-  synchronization and authentication/security code unchanged. Public source changes are
-  limited to documentation, sanitization, repository hygiene and the installer icon
-  vector path (see `MODIFICATIONS.md`).
+- The R116.5 baseline retains upstream initialization, network policy, kernel, swap
+  synchronization and authentication/security boundaries. The public sync adds the
+  R116.2 app/display fixes, the listed GPU fixes and the sanitized public packaging
+  changes (see `MODIFICATIONS.md`).
 
 ## Source layout and build flow
 
@@ -86,7 +87,7 @@ See `BUILDING.md` for commands, toolchains and the component-to-source map.
 ## F18droid public identity
 
 - App name: **F18droid**.
-- Stable package ID template: `org.f18droid.panel`; R114 internal preview identity:
+- Stable package ID template: `org.f18droid.panel`; R116.5 internal preview identity:
   `org.f18droid.panel.preview` (retained in `app/preview.properties` for correspondence).
 - Internal Java/JNI namespace remains `dev.idroid.panel` for compatibility with native
   libraries and guest daemon names; the Android `applicationId` is substituted at build

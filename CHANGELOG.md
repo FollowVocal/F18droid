@@ -1,5 +1,57 @@
 # Changelog
 
+## R116.5 / build 1171 — public source synchronization
+
+Public `main` (tag `r116.5`) is synchronised to the frozen R116.5 / build 1171 source
+baseline. This is the first public source update since the R114 / 378 import.
+
+### App and display
+
+- Added the FPS overlay (`FpsOverlay.java`, `MainActivity.java`, `PanelView.java`,
+  `DisplayLink.java`, `Ui.java`) and string resources.
+- Fixed the desktop settings shortcut entry (`shortcuts_classic.xml` substitution in
+  `scripts/build-apk.sh` and related app changes), including the legacy launcher path.
+
+### GPU host and GPU libraries
+
+- **#1989 Surface Block release**: `gpu/host/gpu-host.cpp` retries previously refused
+  surface-block releases when a context closes.
+- **#2413 Threadgroup Pointer PHI**: `metal2vulkan` lowers threadgroup global addresses
+  on pointer PHI edges and extends regression coverage.
+- **#2495 Command Waiter**: `metal2vulkan-runtime` wakes command-buffer waiters at their
+  requested milestone instead of conflating scheduled and completed states.
+- **#2768 Metallib Wrapper**: `reims-vgpu` sizes metallib bitcode from the wrapper when
+  `MDSZ` metadata is absent.
+- **#2840 Viewport Transform Selector**: `reims-vgpu` accepts the camera viewport
+  transform selector in the guest bundle.
+- **Shader Cache semantics version 2470** (`metal2vulkan` `a1ab39e5d`): avoids cache
+  collisions with older experimental branches; the first launch after upgrading may
+  recompile some shaders.
+
+### Source and build
+
+- `third_party/metal2vulkan/` updated to `a1ab39e5d` (upstream `ea3ae5c` + patches
+  `0001`–`0052`, with pinned `Cargo.lock`).
+- `third_party/reims-vgpu/` updated to `f009ca7` (upstream `abc5591f` + prepare +
+  patches `0001`–`0030`; vendored `vendor/qemu` content remains at submodule commit
+  `cb715e98`).
+- Added patches `metal2vulkan/0049`–`0052` and `reims-vgpu/0029`–`0030`; the R116.5
+  snapshot now applies the complete reims-vgpu series instead of the R114 subset.
+- Replaced `gpu/r114-series.conf` with `gpu/r116.5-series.conf` and updated
+  `scripts/gpu-sources.sh` to use it; removed the R114 worktree-local diagnostic delta
+  from the default public recipe.
+- Updated build, source-mapping, GPU support matrix, known-issues, third-party and issue
+  template documentation for R116.5 / build 1171.
+
+### Not included in this update
+
+- R116.1 wallpaper and splash experiments.
+- Historical Swap Pace and Deferred Release experiments.
+- The 1169 First-Alpha experimental implementation and unmerged GPU experimental
+  patches.
+- No APK, GitHub Release or `alpha.2` tag is created by this update. The public source
+  tag is `r116.5`; `v0.1.0-alpha.1` remains unchanged.
+
 ## R115.1 — public repository build consistency
 
 - Added `gpu/r114-series.conf` and updated `scripts/gpu-sources.sh` so the default R114
@@ -33,7 +85,7 @@
 ## 0.367-research (versionCode 367, internal F18droid candidate)
 
 - Project and Android app unified under the F18droid name and applicationId
-  `org.f18droid.panel`; centralized identity config introduced.
+  `org.f18droid.panel`; centralized identity configuration introduced.
 - F18droid branding in UI, onboarding, about page, errors and zh/ja/en strings; upstream
   tiann/iDroid attribution and GPL license retained.
 - Internal Intent actions made packageName-relative to avoid identity conflicts.

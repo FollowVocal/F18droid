@@ -245,11 +245,21 @@ id RgfxRenderPipelineReflectionOf(id<MTLFunction> vertex, MTLVertexDescriptor *v
 {
 	if (!RgfxPipelineOptionsReflect(options) || vertex == nil)
 		return nil;
+	// Each stage on its own: an app reads the bindings of the stage it binds (TikTok's video shaders
+	// bind fragment buffers only for the entries of fragmentBindings), so a stage whose AIR was not
+	// read leaves its bindings out and the other's stay. A stage that did not reflect is never given
+	// to the maker (its struct may hold a partial answer). Only where neither reflects is there none.
 	RgfxStageReflection v, f;
-	NSString *why = nil;
-	bool ok = RgfxStageReflectionOf(vertex, @"vertexBuffer", RgfxVertexDescriptorBuffers(vertexDescriptor), v, &why);
-	ok = ok && (fragment == nil || RgfxStageReflectionOf(fragment, @"fragmentBuffer", {}, f, &why));
-	id r = ok ? RgfxRenderPipelineReflectionMake(&v, fragment != nil ? &f : nullptr, nullptr, nullptr, &why) : nil;
+	NSString *why = nil, *fragmentWhy = nil;
+	const bool vertexOk =
+	    RgfxStageReflectionOf(vertex, @"vertexBuffer", RgfxVertexDescriptorBuffers(vertexDescriptor), v, &why);
+	const bool fragmentOk = fragment != nil && RgfxStageReflectionOf(fragment, @"fragmentBuffer", {}, f, &fragmentWhy);
+	if (why == nil)
+		why = fragmentWhy;
+	id r = vertexOk || fragmentOk
+	           ? RgfxRenderPipelineReflectionMake(vertexOk ? &v : nullptr, fragmentOk ? &f : nullptr, nullptr, nullptr,
+	                                              &why)
+	           : nil;
 	if (r == nil)
 		logOnce([NSString stringWithFormat:@"render pipeline of %@", vertex.name], why);
 	return r;

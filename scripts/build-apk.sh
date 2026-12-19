@@ -38,6 +38,7 @@ cp -R app/res/. "$O/res-src/"
 subst() { sed -e "s|\${APPLICATION_ID}|$APPLICATION_ID|g" -e "s|\${APP_NAME}|$APP_NAME|g" -e "s|\${APP_ICON}|$APP_ICON|g" "$1" > "$2"; }
 subst app/AndroidManifest.xml "$O/AndroidManifest.xml"
 subst app/res/xml/shortcuts.xml "$O/res-src/xml/shortcuts.xml"
+subst app/res/xml/shortcuts_classic.xml "$O/res-src/xml/shortcuts_classic.xml"
 "$BT/aapt2" compile --dir "$O/res-src" -o "$O/res.zip"
 "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$O/AndroidManifest.xml" --java "$O/gen" \
   --rename-manifest-package "$APPLICATION_ID" \

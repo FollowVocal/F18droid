@@ -82,6 +82,11 @@
 //   - a binding, member, built-in or type of a kind no x86 Mac's answer was measured for, a
 //     kernel's imageblock among them on an x86 Mac's device (neither x86 Mac makes a pipeline of
 //     one), and on an Apple GPU's one of an implicit layout (the M3 Max makes no pipeline of it).
+// A render pipeline reflects each stage on its own: a stage left out by the above is omitted from
+// the reflection (its bindings, built-ins and return data are not set) and the other's stay, so an
+// app that reads the bindings of the stage it binds (a fragment's `fragmentBindings`) still finds
+// them where the other stage's function was not read. The omission is not logged; the reflection is
+// nil, logged once, only where no stage reflects.
 // Where the module's code is not one the reader follows, an argument the AIR marks used whose only
 // reads are in code the function's constants remove is answered used, where Metal answers it
 // unused (it reflects the specialised code).
@@ -225,8 +230,10 @@ NSArray *_Nullable RgfxStageAttributesMake(const std::vector<RgfxStageAttributeD
                                            NSString *__strong _Nullable *_Nonnull why);
 
 // Metal's render pipeline reflection of its stages' answers, null for a stage the pipeline does not
-// have: a vertex pipeline's (`vertex`, `fragment`), or a mesh pipeline's (`object`, `mesh`,
-// `fragment`, with `mesh` not null). nil, with `*why`, as RgfxComputePipelineReflectionMake.
+// have or whose answer the caller leaves out (a vertex pipeline whose fragment function did not
+// reflect, for one): a vertex pipeline's (`vertex`, `fragment`), or a mesh pipeline's (`object`,
+// `mesh`, `fragment`, with `mesh` not null). A null stage sets none of its bindings, built-ins or
+// return data. nil, with `*why`, as RgfxComputePipelineReflectionMake.
 id _Nullable RgfxRenderPipelineReflectionMake(const RgfxStageReflection *_Nullable vertex,
                                               const RgfxStageReflection *_Nullable fragment,
                                               const RgfxStageReflection *_Nullable object,

@@ -430,6 +430,83 @@ std::vector<std::string> namesOf(const std::vector<uint8_t> &lib)
 	return names;
 }
 
+// A minimal .metallib of functions fn0, fn1, ...: `payloads[i]` bytes of bitcode behind an LLVM
+// wrapper header (magic 0x0B17C0DE, version, offset 20, size, cputype), each at its own offset of
+// a bitcode section of `sectionSize` bytes. Its function groups hold NAME and OFFT, and MDSZ (the
+// wrapper's 20 bytes and the payload) only where `withMdsz`.
+std::vector<uint8_t> wrappedLibrary(const std::vector<uint32_t> &payloads, size_t sectionSize, bool withMdsz)
+{
+	std::vector<uint8_t> out(0x58, 0);
+	auto put = [&](std::vector<uint8_t> &v, uint64_t x, int bytes) {
+		for (int i = 0; i < bytes; i++)
+			v.push_back(static_cast<uint8_t>(x >> (8 * i)));
+	};
+	auto putAt = [&](size_t at, uint64_t x, int bytes) {
+		for (int i = 0; i < bytes; i++)
+			out[at + i] = static_cast<uint8_t>(x >> (8 * i));
+	};
+	std::memcpy(out.data(), "MTLB", 4);
+	const uint64_t list = out.size();
+	putAt(0x18, list, 8);
+	put(out, payloads.size(), 4);
+	std::vector<uint8_t> section(sectionSize, 0);
+	uint64_t offset = 0;
+	for (size_t i = 0; i < payloads.size(); i++) {
+		const std::string name = "fn" + std::to_string(i);
+		std::vector<uint8_t> group;
+		auto tag = [&](const char *id, const std::vector<uint8_t> &data) {
+			group.insert(group.end(), id, id + 4);
+			put(group, data.size(), 2);
+			group.insert(group.end(), data.begin(), data.end());
+		};
+		std::vector<uint8_t> nameData(name.begin(), name.end());
+		nameData.push_back(0);
+		tag("NAME", nameData);
+		std::vector<uint8_t> offt;
+		put(offt, 0, 8);
+		put(offt, 0, 8);
+		put(offt, offset, 8);
+		tag("OFFT", offt);
+		if (withMdsz) {
+			std::vector<uint8_t> mdsz;
+			put(mdsz, 20 + payloads[i], 8);
+			tag("MDSZ", mdsz);
+		}
+		tag("ENDT", {});
+		put(out, 4 + group.size(), 4);
+		out.insert(out.end(), group.begin(), group.end());
+		// The wrapper, then the payload (all of it inside the section: the callers size it so).
+		std::vector<uint8_t> w;
+		put(w, 0x0B17C0DEu, 4);
+		put(w, 0, 4);
+		put(w, 20, 4);
+		put(w, payloads[i], 4);
+		put(w, 7, 4);
+		for (size_t k = 0; k < w.size() && offset + k < sectionSize; k++)
+			section[offset + k] = w[k];
+		offset += 20 + payloads[i];
+	}
+	putAt(0x48, out.size(), 8);
+	putAt(0x50, sectionSize, 8);
+	out.insert(out.end(), section.begin(), section.end());
+	return out;
+}
+
+// The index (built over `walked`) and the walk, asked of `bytes` for `name`: the same answer, and
+// the one expected (`size` 0 for none).
+void indexedAsWalkedOver(const std::vector<uint8_t> &walked, const std::vector<uint8_t> &bytes,
+                         const std::string &name, size_t size, const std::string &what)
+{
+	const RgfxMetallibBitcodeIndex index(walked.data(), walked.size());
+	const uint8_t *walkedAt = nullptr, *indexedAt = nullptr;
+	size_t walkedSize = 0, indexedSize = 0;
+	const bool w = rgfxMetallibBitcode(bytes.data(), bytes.size(), name, &walkedAt, &walkedSize);
+	const bool i = index.find(bytes.data(), bytes.size(), name, &indexedAt, &indexedSize);
+	check(w == i && (!w || (walkedAt == indexedAt && walkedSize == indexedSize)),
+	      what + ": the index answers as the walk");
+	check(w == (size != 0) && (!w || walkedSize == size), what + ": the answer expected");
+}
+
 // The .metallib files of the directory `dir`, by name.
 std::vector<std::string> metallibsIn(const std::string &dir)
 {
@@ -2060,6 +2137,47 @@ int main()
 			answered += indexAsWalk(spoilt, names, "spoilt round " + std::to_string(round));
 		}
 		check(answered > 0, "2000 spoilt libraries' indices answer as the walk (" + std::to_string(answered) + " found)");
+	}
+
+	// A function without an MDSZ tag is sized by its LLVM wrapper header, and the index reads that
+	// size from the bytes it is asked of: bytes of one content key may differ in the bitcode section.
+	{
+		const std::vector<uint8_t> noTag = wrappedLibrary({64, 100}, 512, false);
+		const std::vector<uint8_t> tagged = wrappedLibrary({64, 100}, 512, true);
+		indexedAsWalkedOver(noTag, noTag, "fn0", 84, "no MDSZ, first function");
+		indexedAsWalkedOver(noTag, noTag, "fn1", 120, "no MDSZ, second function");
+		indexedAsWalkedOver(noTag, tagged, "fn1", 120, "no MDSZ index over a tagged library");
+		indexedAsWalkedOver(tagged, noTag, "fn1", 120, "MDSZ index over an untagged library");
+		indexedAsWalkedOver(noTag, noTag, "no_such_function", 0, "no MDSZ, no such function");
+
+		// Same size, same function list (so the same content key), other wrapper lengths.
+		const std::vector<uint8_t> shorter = wrappedLibrary({64, 100}, 512, false);
+		std::vector<uint8_t> longer = shorter;
+		const size_t base = longer.size() - 512;
+		longer[base + 12] = 200; // fn0's wrapper size, 64 -> 200
+		check(longer.size() == shorter.size(), "the two libraries are of one size");
+		indexedAsWalkedOver(shorter, longer, "fn0", 220, "index of the shorter, the longer asked");
+		indexedAsWalkedOver(longer, shorter, "fn0", 84, "index of the longer, the shorter asked");
+		indexedAsWalkedOver(shorter, shorter, "fn0", 84, "index of the shorter, itself asked");
+
+		// A wrapper that does not read: no bitcode, as the walk, and a good one beside it reads.
+		auto spoilt = [&](size_t field, uint32_t value) {
+			std::vector<uint8_t> bad = noTag;
+			for (int k = 0; k < 4; k++)
+				bad[base + field + k] = static_cast<uint8_t>(value >> (8 * k));
+			return bad;
+		};
+		const std::vector<uint8_t> noMagic = spoilt(0, 0x12345678u), tooLong = spoilt(12, 100000),
+		                           shortOffset = spoilt(8, 8), pastEnd = spoilt(8, 1000);
+		for (const auto *bad : {&noMagic, &tooLong, &shortOffset, &pastEnd}) {
+			indexedAsWalkedOver(*bad, *bad, "fn0", 0, "a wrapper that does not read");
+			indexedAsWalkedOver(noTag, *bad, "fn0", 0, "a good index, a wrapper that does not read");
+			indexedAsWalkedOver(*bad, noTag, "fn0", 84, "an index over a bad wrapper, a good one asked");
+			indexedAsWalkedOver(*bad, *bad, "fn1", 120, "the other function of a library with one bad wrapper");
+		}
+		// A section with no room for a wrapper header.
+		const std::vector<uint8_t> tiny = wrappedLibrary({0}, 10, false);
+		indexedAsWalkedOver(tiny, tiny, "fn0", 0, "a section too small for a wrapper");
 	}
 
 	// The cache: equal bytes, at any address, are read once and share their read; it keeps the

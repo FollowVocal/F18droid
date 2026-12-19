@@ -3503,6 +3503,26 @@ void rgfxMetallibAirSlice(const uint8_t *&bytes, size_t &size)
 	}
 }
 
+// The size of a function's bitcode where its group of tags has no MDSZ (measured: libraries of an
+// older metal toolchain, their header's version word 0x00000002 and their groups NAME TYPE HASH OFFT
+// VERS, among them a TikTok library of 45 functions and one of 132): the module is in LLVM's wrapper
+// header (magic 0x0B17C0DE, version, the bitcode's offset and size, cputype), and MDSZ counts the
+// wrapper too (a library with the tag: 20 + 2764 = 2784). False where the bitcode is not so wrapped.
+static bool bitcodeSizeFromWrapper(const uint8_t *p, uint64_t section, uint64_t sectionSize, uint64_t offset,
+                                   uint64_t &length)
+{
+	if (offset > sectionSize || sectionSize - offset < 20)
+		return false;
+	const uint8_t *w = p + section + offset;
+	if (le32(w) != 0x0B17C0DEu)
+		return false;
+	const uint64_t at = le32(w + 8), n = le32(w + 12);
+	if (at < 20 || at > sectionSize - offset || n > sectionSize - offset - at)
+		return false;
+	length = at + n;
+	return true;
+}
+
 bool rgfxMetallibBitcode(const uint8_t *p, size_t n, const std::string &name,
                          const uint8_t **bitcode, size_t *bitcodeSize)
 {
@@ -3544,6 +3564,8 @@ bool rgfxMetallibBitcode(const uint8_t *p, size_t n, const std::string &name,
 			t += 6 + static_cast<uint64_t>(tagSize);
 		}
 		if (fnName == name) {
+			if (haveOffset && !haveLength)
+				haveLength = bitcodeSizeFromWrapper(p, section, sectionSize, offset, length);
 			if (!haveOffset || !haveLength || offset > sectionSize || length > sectionSize - offset)
 				return false;
 			*bitcode = p + section + offset;
@@ -3596,8 +3618,13 @@ RgfxMetallibBitcodeIndex::RgfxMetallibBitcodeIndex(const uint8_t *p, size_t n)
 			}
 			t += 6 + static_cast<uint64_t>(tagSize);
 		}
-		const bool valid = haveOffset && haveLength && offset <= sectionSize_ && length <= sectionSize_ - offset;
-		byName_.emplace(std::move(fnName), Range{valid, offset, length}); // the first of a name answers
+		// Where the group has no MDSZ the size comes from the wrapper at the offset, and the bitcode
+		// section is outside the content key (RgfxLibraryKey.cpp): bytes sharing this index may
+		// have other wrappers, so the size is read from the bytes find is given, not kept here.
+		const bool wrapped = haveOffset && !haveLength;
+		const bool valid = wrapped ? offset <= sectionSize_
+		                           : haveOffset && haveLength && offset <= sectionSize_ && length <= sectionSize_ - offset;
+		byName_.emplace(std::move(fnName), Range{valid, wrapped, offset, wrapped ? 0 : length}); // the first of a name answers
 		q = end;
 	}
 }
@@ -3613,8 +3640,14 @@ bool RgfxMetallibBitcodeIndex::find(const uint8_t *p, size_t n, const std::strin
 	auto found = byName_.find(name);
 	if (found == byName_.end() || !found->second.valid)
 		return false;
-	*bitcode = p + section_ + found->second.offset;
-	*bitcodeSize = static_cast<size_t>(found->second.size);
+	const Range &range = found->second;
+	uint64_t length = range.size;
+	if (range.wrapped && !bitcodeSizeFromWrapper(p, section_, sectionSize_, range.offset, length))
+		return false; // as the walk: this wrapper does not read
+	if (length > sectionSize_ - range.offset)
+		return false;
+	*bitcode = p + section_ + range.offset;
+	*bitcodeSize = static_cast<size_t>(length);
 	return true;
 }
 

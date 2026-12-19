@@ -4442,6 +4442,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                     }
                     built => built?,
                 };
+                if let Some(hint) = render_scissor_bounds(rest) {
+                    pass.set_render_area_hint(hint);
+                }
                 // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
                 *encoder = Some(match cb.render_encoder(ON, &pass)? {
                     Some(enc) => {
@@ -4809,6 +4812,59 @@ fn no_encoder(tag: u16, group: &str) -> Raise {
 /// A fault: an op the host does not decode.
 fn unknown_op(tag: u16) -> Raise {
     op_fault(format_args!("unknown op {tag:#06x}"))
+}
+
+/// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) and
+/// returns `[x, y, width, height]` covering the union of every draw's explicit scissor rect(s)
+/// up to `ENCODER_END`. Skips framing metadata ops accepted by `framing_op` while an encoder is
+/// open, and returns `None` if any draw uses the default (unset) scissor, if the pass has no
+/// draws with a non-empty scissor, if any tile dispatch, ICB, deferred resolve/store-action
+/// change, unexpected non-render op, or malformed/unterminated stream is encountered.
+fn render_scissor_bounds(mut ops: &[u8]) -> Option<[u32; 4]> {
+    let mut current: Option<Option<[u32; 4]>> = None;
+    let mut bounds: Option<[u32; 4]> = None;
+    while !ops.is_empty() {
+        let (tag, body, len) = next_op(ops)?;
+        if tag == RGFX_OP_ENCODER_END {
+            return bounds.and_then(|[x0, y0, x1, y1]| {
+                (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+            });
+        }
+        if matches!(
+            tag,
+            RGFX_OP_SURFACE_USE
+                | RGFX_OP_SUBMITTED
+                | RGFX_OP_SURFACE_ORDER
+                | RGFX_OP_COMMIT_ORDER
+                | RGFX_OP_GUEST_TIMES
+                | RGFX_OP_UPLOADS_WRITTEN
+        ) {
+            ops = &ops[len..];
+            continue;
+        }
+        if op_group(tag) != RGFX_OP_GROUP_RENDER {
+            return None;
+        }
+        match render::classify_scissor_op(tag, body) {
+            render::ScissorOp::Set(rect) => current = Some(rect),
+            render::ScissorOp::Draw => match current {
+                None => return None,
+                Some(None) => {}
+                Some(Some([x0, y0, x1, y1])) => {
+                    bounds = Some(match bounds {
+                        None => [x0, y0, x1, y1],
+                        Some([bx0, by0, bx1, by1]) => {
+                            [bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1)]
+                        }
+                    });
+                }
+            },
+            render::ScissorOp::Unbounded => return None,
+            render::ScissorOp::Other => {}
+        }
+        ops = &ops[len..];
+    }
+    None
 }
 
 /// The op at the start of `ops`: its tag, its body and its whole length, or `None` where its
@@ -15752,6 +15808,157 @@ mod tests {
             let ops = [begin.clone(), op(tag, body), end.clone()].concat();
             let taken = take(&ops);
             assert!(taken.work && taken.predicates, "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn render_scissor_bounds_computes_union_and_bails_when_unbounded() {
+        use reims_vgpu_graphics::ops::render::{
+            RgfxOpDrawPrimitives, RgfxOpSetScissorRect, RgfxOpSetScissorRects, RgfxScissorRectElem,
+            RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE, RGFX_OP_RENDER_DRAW_PRIMITIVES,
+            RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER, RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE,
+            RGFX_OP_RENDER_SET_COLOR_STORE_ACTION, RGFX_OP_RENDER_SET_SCISSOR_RECT,
+            RGFX_OP_RENDER_SET_SCISSOR_RECTS,
+        };
+        let scissor = |x, y, width, height| {
+            op(
+                RGFX_OP_RENDER_SET_SCISSOR_RECT,
+                RgfxOpSetScissorRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+                .as_bytes(),
+            )
+        };
+        let draw = || {
+            op(
+                RGFX_OP_RENDER_DRAW_PRIMITIVES,
+                RgfxOpDrawPrimitives {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                }
+                .as_bytes(),
+            )
+        };
+        let end = op(RGFX_OP_ENCODER_END, &[]);
+
+        // Single explicit scissor + draw.
+        let single = [scissor(100, 200, 50, 60), draw(), end.clone()].concat();
+        assert_eq!(render_scissor_bounds(&single), Some([100, 200, 50, 60]));
+
+        // Union across multiple draws with different scissors.
+        let multi = [
+            scissor(100, 200, 50, 60),
+            draw(),
+            scissor(120, 180, 80, 40),
+            draw(),
+            end.clone(),
+        ]
+        .concat();
+        assert_eq!(render_scissor_bounds(&multi), Some([100, 180, 100, 80]));
+
+        // Single-rect SET_SCISSOR_RECTS works; multi-viewport (>1) bails conservatively.
+        let mut one_rect = Vec::new();
+        one_rect.extend_from_slice(RgfxOpSetScissorRects { count: 1 }.as_bytes());
+        one_rect.extend_from_slice(
+            RgfxScissorRectElem {
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            }
+            .as_bytes(),
+        );
+        let single_vp = [
+            op(RGFX_OP_RENDER_SET_SCISSOR_RECTS, &one_rect),
+            draw(),
+            end.clone(),
+        ]
+        .concat();
+        assert_eq!(render_scissor_bounds(&single_vp), Some([10, 20, 30, 40]));
+
+        let mut two_rects = Vec::new();
+        two_rects.extend_from_slice(RgfxOpSetScissorRects { count: 2 }.as_bytes());
+        two_rects.extend_from_slice(
+            RgfxScissorRectElem {
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            }
+            .as_bytes(),
+        );
+        two_rects.extend_from_slice(
+            RgfxScissorRectElem {
+                x: 50,
+                y: 10,
+                width: 20,
+                height: 80,
+            }
+            .as_bytes(),
+        );
+        let multi_vp = [
+            op(RGFX_OP_RENDER_SET_SCISSOR_RECTS, &two_rects),
+            draw(),
+            end.clone(),
+        ]
+        .concat();
+        assert_eq!(render_scissor_bounds(&multi_vp), None);
+
+        // Draw before any scissor uses default full pass -> None.
+        let default_draw = [draw(), scissor(10, 10, 20, 20), draw(), end.clone()].concat();
+        assert_eq!(render_scissor_bounds(&default_draw), None);
+
+        // Empty scissor or no draws -> None.
+        let empty = [scissor(10, 10, 0, 20), draw(), end.clone()].concat();
+        assert_eq!(render_scissor_bounds(&empty), None);
+        let no_draw = [scissor(10, 10, 20, 20), end.clone()].concat();
+        assert_eq!(render_scissor_bounds(&no_draw), None);
+
+        // Framing metadata accepted by framing_op between disjoint scissored draws must not stop
+        // the scan early; missing ENCODER_END or unexpected non-render ops bail conservatively.
+        let with_meta = [
+            scissor(10, 20, 30, 40),
+            draw(),
+            op(RGFX_OP_SURFACE_USE, &[0; 16]),
+            op(RGFX_OP_SUBMITTED, &[0; 8]),
+            scissor(200, 100, 50, 60),
+            draw(),
+            end.clone(),
+        ]
+        .concat();
+        assert_eq!(render_scissor_bounds(&with_meta), Some([10, 20, 240, 140]));
+
+        let unterminated = [scissor(10, 20, 30, 40), draw()].concat();
+        assert_eq!(render_scissor_bounds(&unterminated), None);
+
+        let unexpected_non_render = [
+            scissor(10, 20, 30, 40),
+            draw(),
+            op(RGFX_OP_SIGNAL_EVENT, &[0; 16]),
+            end.clone(),
+        ]
+        .concat();
+        assert_eq!(render_scissor_bounds(&unexpected_non_render), None);
+
+        // Unbounded ops (tile dispatch, ICB, deferred store/resolve) -> None.
+        for tag in [
+            RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE,
+            RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
+            RGFX_OP_RENDER_SET_COLOR_STORE_ACTION,
+            RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE,
+        ] {
+            let ops = [
+                scissor(10, 10, 20, 20),
+                draw(),
+                op(tag, &[0; 24]),
+                end.clone(),
+            ]
+            .concat();
+            assert_eq!(render_scissor_bounds(&ops), None, "tag {tag:#x}");
         }
     }
 }

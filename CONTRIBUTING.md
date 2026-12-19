@@ -25,8 +25,8 @@ please respect the license, upstream attribution and the security/privacy rules 
 
 ## Branch policy
 
-- `main`: aligned with an owner-accepted stable source baseline (currently R114 / 378
-  public source import). No direct unreviewed force-pushes.
+- `main`: aligned with an owner-accepted source baseline (currently R116.5 / build 1171,
+  public source tag `r116.5`). No direct unreviewed force-pushes.
 - `dev` or feature branches (`feature/<short-name>`): normal development.
 - `experiment/<short-name>`: experimental patches, including GPU experiments that are not
   part of the stable baseline.
@@ -50,10 +50,11 @@ please respect the license, upstream attribution and the security/privacy rules 
 
 Use the GitHub issue templates under `.github/ISSUE_TEMPLATE/`. Include:
 
-- F18droid version / baseline (for this source, `v0.1.0-alpha.1`, R114/378);
+- F18droid version / baseline (for this source, R116.5 / build 1171, `v0.1.0-alpha.1`, tag `r116.5`);
 - device model, SoC/GPU, Android version and Vulkan driver version if known;
 - exact reproduction steps and observed/expected behaviour;
-- whether GPU rendering was enabled or CPU fallback occurred;
+- install/upgrade path (fresh or in-place from a named build), whether GPU rendering was
+  enabled or CPU fallback occurred, and any relevant R116.5 GPU change if known;
 - redacted logs only — remove personal paths, serial numbers, account identifiers and
   private data before posting.
 

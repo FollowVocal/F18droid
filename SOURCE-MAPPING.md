@@ -7,79 +7,88 @@
 - `origin`: `https://github.com/FollowVocal/F18droid.git`
 - `upstream`: `https://github.com/tiann/iDroid.git`
 - Default branch: `main`.
-- Source candidate tag: `v0.1.0-alpha.1`.
+- Public source tags: `r116.5` (current R116.5 / build 1171 source), and the retained
+  earlier `v0.1.0-alpha.1` tag. No `alpha.2` tag and no GitHub Release are created by
+  the R116.5 source sync.
 - Upstream history and author attribution are retained because this is a real GitHub
-  fork. F18droid's public `main` is a sanitized full-tree import commit made as a
-  fast-forward child of `tiann/iDroid` `main` at import time
-  (`2ab86195aef763ba3857a4fb9de28423821d7c7b`), not a rewrite of upstream history.
+  fork. F18droid's public `main` is a sanitized full-tree import on top of
+  `tiann/iDroid` history (`2ab86195aef763ba3857a4fb9de28423821d7c7b` at R114 import
+  time), plus public source update commits. Private development history is not pushed.
 
-## R114 / 378 baseline components
+## R116.5 / build 1171 baseline components
 
 | Component | Commit / snapshot | Where in this repo |
 | --- | --- | --- |
-| Main F18droid fork | `536f6a3973120edae64c3f062402a5b0a847abb9` (private R114 tag `r114-stable-baseline`), sanitized per `MODIFICATIONS.md` | Repository tree (excluding `third_party/` additions and public docs) |
-| metal2vulkan | `9eefd455fcdc93f651edc6c07b11fa54c3a8e7d4` (parent/base `ea3ae5c095719234b213ec521b67e16b5dffc6d5`; 173 files changed) | `third_party/metal2vulkan/` + `gpu/patches/metal2vulkan/` (48 patches) |
-| reims-vgpu | Upstream `abc5591f05303feed659d4236edfdef15c03aec7` + prepare + patches 0001–0023 + 0028 + 5-file R114 diagnostic delta | `third_party/reims-vgpu/` + `gpu/patches/reims-vgpu/` + `gpu/patches/reims-vgpu-r114-diag.diff` |
-| R114 APK (not in repo) | `F18droid-v0.1.0-alpha.1-preview-r114.apk`, SHA-256 `a0db24ea20f8535a151746c27bdb39f744c1ae6304260073707ecfbdf576a065` | Private/closed-alpha archive only; no public APK |
+| Main F18droid fork | Frozen R116.5 baseline commit `dc216dcd974dbd735230870e2a123add5aa3533f` (private tag `r116.5-1171-frozen`), sanitized per `MODIFICATIONS.md` | Repository tree (excluding `third_party/` additions and public-only docs) |
+| metal2vulkan | `a1ab39e5df7ee09e358e74072263b3d6b6746bd1` (parent/base upstream `ea3ae5c095719234b213ec521b67e16b5dffc6d5`; patches `0001`–`0052`) | `third_party/metal2vulkan/` + `gpu/patches/metal2vulkan/` (52 patches) |
+| reims-vgpu | `f009ca7c57b6ef93f864195126a86a9e7fae84db` (upstream `abc5591f05303feed659d4236edfdef15c03aec7` + prepare + patches `0001`–`0030`; `vendor/qemu` content at submodule `cb715e98d789477d58aaf8c825466f86ceaa88ab`) | `third_party/reims-vgpu/` + `gpu/patches/reims-vgpu/` (prepare + 30 patches) |
+| R116.5 APK (not in repo) | Closed-alpha group-test build, retained privately by the owner; no public APK, no Release, no APK in Git | Not included in the public repository |
+
+### What changed since the R114 / 378 public source
+
+- App/display: R116.2 FPS overlay and settings shortcut entry fix, including
+  `shortcuts_classic.xml` substitution in `scripts/build-apk.sh`.
+- GPU host: #1989 Surface Block release retry in `gpu/host/gpu-host.cpp`.
+- metal2vulkan: #2413 threadgroup pointer PHI lowering, #2495 command waiter milestone
+  handoff, expanded regression coverage, and shader cache `SEMANTICS_VERSION` 2470
+  (new patches `0049`–`0052`).
+- reims-vgpu: #2768 metallib wrapper handling without `MDSZ` and #2840 viewport
+  transform selector support (new patches `0029`–`0030`).
+- The R114 snapshot's worktree-local diagnostic delta is not part of the frozen R116.5
+  snapshot and is not included in the R116.5 recipe.
 
 ### metal2vulkan patch reconstruction
 
-`gpu/sources.lock` pins upstream metal2vulkan at `ea3ae5c095...`; applying all 48
-patches in `gpu/patches/metal2vulkan/` in filename order (`git am`) produces the exact
-R114 tree `9eefd455fc...` (verified by tree diff:
-`git archive ea3ae5c` + 48 patches vs `git archive 9eefd45`, zero differences excluding
-Git metadata and the separately recorded `Cargo.lock`). The actual R114 lockfile is
-included at `third_party/metal2vulkan/Cargo.lock`
-(SHA-256 `939650c583e0241e098f66cec9c48b0d9a6fc4574f85e2fa1028622937193eab`).
+`gpu/sources.lock` pins upstream metal2vulkan at `ea3ae5c095...`; applying patches
+`0001`–`0052` in `gpu/patches/metal2vulkan/` in filename order produces the exact
+R116.5 tree `a1ab39e5d...` (verified by source-preparation tree comparison). The
+metal2vulkan lockfile is included at `third_party/metal2vulkan/Cargo.lock`
+(SHA-256 `d828d97d91108e9599febe59c52b418c92d7fa136c994b7699dd0957e10c1be9`).
 
-### reims-vgpu patch reconstruction (important subset note)
+### reims-vgpu patch reconstruction
 
-The snapshot in `third_party/reims-vgpu/` is the exact working tree used for the R114
-build (including its `vendor/` directory and `Cargo.lock`
-SHA-256 `e7894f16e379bf7d746cc7b3ce66ccee82789b8d4e87a8e0c2c45dffc146fdbd`).
-Verification against upstream `abc5591f` found that the exact composition is:
+The snapshot in `third_party/reims-vgpu/` is the frozen R116.5 working tree. Its
+composition is:
 
 1. upstream commit `abc5591f...`;
 2. `gpu/patches/reims-vgpu/prepare.sh` (`android-as-linux.py`);
-3. patches `0001`–`0023`;
-4. patch `0028`;
-5. the five-file diagnostic delta in `gpu/patches/reims-vgpu-r114-diag.diff`
-   (`decode/mod.rs`, `graphics/read.rs`, `graphics/sink.rs`, `graphics.rs`,
-   `reims-vgpu-graphics/src/control.rs`; five files).
+3. patches `0001`–`0030` in filename order;
+4. pinned `Cargo.lock` (SHA-256
+   `e7894f16e379bf7d746cc7b3ce66ccee82789b8d4e87a8e0c2c45dffc146fdbd`);
+5. vendored content of the `vendor/qemu` submodule at its pinned commit
+   `cb715e98d789477d58aaf8c825466f86ceaa88ab` (the submodule gitlink in the upstream
+   tree is materialised as files in this public snapshot).
 
-Applying those steps yields zero content differences from `third_party/reims-vgpu/`
-(excluding Git metadata and empty upstream submodule directories). Patches `0024`–`0027`
-in `gpu/patches/reims-vgpu/` are retained as historical experiment patches, but they were
-**not** applied in the R114 working snapshot. `gpu/r114-series.conf` encodes the exact
-R114 selection for `scripts/gpu-sources.sh reims-vgpu` (patches `0001`–`0023` + `0028`,
-followed by `reims-vgpu-r114-diag.diff`); the default R114 preparation path therefore
-reproduces `third_party/reims-vgpu/` and the R114 working snapshot file-for-file.
+`gpu/r116.5-series.conf` encodes the full patch selection and lockfile copy for
+`scripts/gpu-sources.sh`; from a fresh clone it reproduces `third_party/metal2vulkan/`
+and `third_party/reims-vgpu/` (excluding Git metadata and the separately materialised
+`vendor/qemu` tree) file-for-file.
 
 ## Patch and build-script relation
 
 - `scripts/gpu-sources.sh` reads `gpu/sources.lock`, fetches pinned upstream commits into
   the ignored `work/src/`, runs the prepare step where present, and applies the selected
-  patches with `git am -3`. The R114 recipe in `gpu/r114-series.conf` selects patches and
-  post-patch steps: metal2vulkan applies all 48 patches `0001`–`0048` and copies the pinned
-  `third_party/metal2vulkan/Cargo.lock`; reims-vgpu applies `0001`–`0023` + `0028` and
-  the five-file `reims-vgpu-r114-diag.diff`. Patches `0024`–`0027` remain in
-  `gpu/patches/reims-vgpu/` but are not selected by the default R114 recipe. Sources
-  without a recipe default to all `*.patch` files.
+  patches with `git am -3`. `gpu/r116.5-series.conf` selects all 52 metal2vulkan patches
+  plus its pinned `Cargo.lock`, and all 30 reims-vgpu patches plus its pinned
+  `Cargo.lock`. No worktree-local extra diff is configured for R116.5.
 - For an offline/local build, copy `third_party/metal2vulkan` and
   `third_party/reims-vgpu` into `work/src/` as described in `BUILDING.md`. The patches
   are still included for inspection and reproduction.
 - `gpu/sources.lock` also lists optional `libadrenotools` and `mesa` pins for the
-  alternate Turnip driver target; neither is part of the R114 APK and neither is
+  alternate Turnip driver target; neither is part of the R116.5 APK and neither is
   vendored here.
-- `app/preview.properties` retains the R114 internal preview identity; public builds
-  should use `app/standalone.properties` with the user's own test key.
+- `app/standalone.properties` is the public build identity template (placeholder
+  signing values only; versionCode 1171). `app/preview.properties` records the R116.5
+  internal preview identity (`org.f18droid.panel.preview`,
+  `0.1.0-alpha.1-preview-r116.5b-candidate`) for correspondence with the closed-alpha
+  build. Public builds should use `app/standalone.properties` with the user's own test
+  key.
 
 ## Public history statement
 
-The public repository history contains upstream `tiann/iDroid` commits plus the F18droid
-public import commit(s) and tag. It does **not** contain the private repository's six
-`r114-recovery` commits (`72ec99d`, `edc5c9d`, `7a1ad4f`, `93b3be4`, `28d8d65`,
-`536f6a3`), the private GPU repository's local history, or the legacy signing password
-present in the private `app/standalone.properties` history. The public tree corresponds
-to the fixed baseline above; it is not claimed that Git commit IDs match the private
-baseline.
+The public repository history contains upstream `tiann/iDroid` commits plus F18droid
+public import/update commits and the `v0.1.0-alpha.1` and `r116.5` tags. It does **not**
+contain the private R114/R116 development history, private GPU working branches, internal
+reports, private signing configuration or the legacy signing password found in private
+history. The public tree corresponds to the fixed R116.5 / build 1171 baseline above; it
+is not claimed that public Git commit IDs match the private baseline.

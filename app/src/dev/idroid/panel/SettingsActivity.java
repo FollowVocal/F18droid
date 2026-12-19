@@ -237,6 +237,9 @@ public final class SettingsActivity extends Activity {
                     appearance.edit().putBoolean(Ui.THEME_LIGHT_GREEN, checked).apply();
                     button.post(this::recreate);
                 });
+        ui.switchRow(look, getString(R.string.settings_ios_fps),
+                getString(R.string.settings_ios_fps_detail), Ui.showIosFps(this),
+                (button, checked) -> appearance.edit().putBoolean(Ui.SHOW_IOS_FPS, checked).apply());
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
         android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);

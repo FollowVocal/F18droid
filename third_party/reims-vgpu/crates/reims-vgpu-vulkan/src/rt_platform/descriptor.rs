@@ -410,6 +410,8 @@ struct Pass {
     visibility_result_buffer: Option<RtObj<RtBuffer>>,
     /// `MTLVisibilityResultType`, Metal's raw value.
     visibility_result_type: u64,
+    /// Optional Vulkan `renderArea` hint `[x, y, width, height]` derived from draw scissor bounds.
+    render_area_hint: Option<[u32; 4]>,
 }
 
 impl Default for Pass {
@@ -436,6 +438,7 @@ impl Default for Pass {
             default_raster_sample_count: 0,
             visibility_result_buffer: None,
             visibility_result_type: VISIBILITY_RESET,
+            render_area_hint: None,
         }
     }
 }
@@ -526,6 +529,7 @@ impl PassFields {
             VISIBILITY_ACCUMULATE => rt::VisibilityResultType::Accumulate,
             raw => return Err(format!("the visibility result type {raw}")),
         };
+        out.render_area_hint = pass.render_area_hint;
         Ok(out)
     }
 
@@ -780,6 +784,10 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
 
     fn stencil_attachment_state(&self) -> AttachmentState {
         self.lock().stencil.state()
+    }
+
+    fn set_render_area_hint(&self, hint: [u32; 4]) {
+        self.lock().render_area_hint = Some(hint);
     }
 }
 

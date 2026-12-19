@@ -23,6 +23,18 @@
 #ifndef RGFX_TEXTURE_H_
 #define RGFX_TEXTURE_H_
 
+#include <atomic>
+#include <stdint.h>
+
+// One host device per process. Celosia resolves its 2x targets before
+// sampling them. Where only 4x is available, the pipeline and the
+// multisample attachments must agree on the physical sample count.
+inline std::atomic<bool> rgfxPromotePosterSamples{false};
+inline uint32_t rgfxRasterSamples(uint32_t count)
+{
+	return count == 2 && rgfxPromotePosterSamples.load(std::memory_order_relaxed) ? 4 : count;
+}
+
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 

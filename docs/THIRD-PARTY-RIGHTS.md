@@ -10,7 +10,7 @@ does not provide a legal opinion and does not invent authorization conclusions.
 | Item | Source publication blockers? | Binary (APK) distribution blockers? | Disposition |
 | --- | --- | --- | --- |
 | AI anime icons/boot artwork (6 PNG) | No blocking third-party artist license identified; owner states AI-generated; tool/terms documentation open | Owner should retain/confirm generation tool terms and input provenance before external binary release | Retain assets; document; ask owner for tool/terms if needed |
-| Upstream iDroid logo/picture | No, after minimal installer-path replacement and non-use as F18droid branding | Existing R114 APK still embeds old installer icon; rebuild required before APK distribution | Applied installer vector replacement; upstream web assets retained only as reference, not deployed |
+| Upstream iDroid logo/picture | No, after minimal installer-path replacement and non-use as F18droid branding | Rebuild any distributed APK from public source and verify the F18droid installer icon path | Applied installer vector replacement; upstream web assets retained only as reference, not deployed |
 | Historical activation/compatibility code | No direct GPL copyright blocker identified; source is upstream-public GPL code | Yes / unresolved: separate Apple terms and anti-circumvention/legal review required | Retain unchanged; no deletion or security/auth changes; owner/legal review before binary release |
 | Apple firmware/system images | No — none included | N/A | Excluded |
 | Rust/Go third-party components | No — pinning and notices provided | No — include required notices/source offer for distributed binaries | Notices and lockfiles included |
@@ -81,17 +81,17 @@ longer consumes the reserved picture and produces a F18droid-specific icon; the 
 the F18droid icon assets; the upstream website source/assets are not deployed or presented
 as F18droid branding. No Guest installer functionality or runtime mechanism was removed.
 
-**Binary note:** the already-built R114 preview APK was built before this resource change
-and may still contain the earlier installer icon; since this repository publishes no APK,
-this does not block source publication. Before distributing any APK, rebuild the guest
-installer from the public source (with owner approval) or otherwise replace that icon;
-do not treat the old R114 APK as cleared for public distribution.
+**Binary note:** the closed-alpha R116.5 APK was built for private group testing and is
+not published in this repository. Before distributing any public APK, rebuild the guest
+installer from the public source (with owner approval) or otherwise verify that the
+installer icon path uses the F18droid-owned vector; do not treat a private test APK as
+cleared for public distribution.
 
 ---
 
 ## 3. Historical activation / compatibility code
 
-**Files identified in the R114 tree (inherited from upstream):**
+**Files identified in the inherited tree (present in R116.5):**
 
 - `tools/fwprep/registry.go` lines ~218–233: device-tree fuse/MobileGestalt values
   including `certificate-production-status`, `effective-production-status-*`; comment says
@@ -143,20 +143,21 @@ No standalone `hacktivation`/`activation` patch file or secret credential was fo
 
 ## 4. Other components and notices
 
-- **metal2vulkan**: GPL-2.0-or-later OR LGPL-3.0-or-later; full source snapshot
-  `third_party/metal2vulkan/`, patch series `gpu/patches/metal2vulkan/`, license texts
-  `licenses/metal2vulkan/`.
-- **reims-vgpu**: GPL-2.0-or-later OR LGPL-3.0-or-later; exact R114 source snapshot
-  `third_party/reims-vgpu/`, prepare/patches `gpu/patches/reims-vgpu/` and diagnostic delta `gpu/patches/reims-vgpu-r114-diag.diff`, license texts
-  `licenses/reims-vgpu/` and `third_party/reims-vgpu/LICENSES/`.
-- **Go standard library/modules**: license notices from the R114 APK build are in
+- **metal2vulkan**: GPL-2.0-or-later OR LGPL-3.0-or-later; full R116.5 source snapshot
+  `third_party/metal2vulkan/` (`a1ab39e5d`), patch series `gpu/patches/metal2vulkan/`
+  (52 patches), license texts `licenses/metal2vulkan/`.
+- **reims-vgpu**: GPL-2.0-or-later OR LGPL-3.0-or-later; exact R116.5 source snapshot
+  `third_party/reims-vgpu/` (`f009ca7`), prepare/patches `gpu/patches/reims-vgpu/`
+  (prepare + 30 patches), license texts `licenses/reims-vgpu/` and
+  `third_party/reims-vgpu/LICENSES/`.
+- **Go standard library/modules**: license notices from the R116.5 APK build are in
   `licenses/GO-NOTICES.txt`; versions pinned in `tools/fwprep/go.mod` / `go.sum`.
 - **Rust crates**: versions pinned in the two `Cargo.lock` files; SPDX inventory in
   `licenses/RUST-CRATES.md`; crate license texts accompany the unmodified crates fetched
   by `cargo fetch`. No vendored Rust crate source is claimed; only lockfiles and the
   project's own Rust workspace sources are included.
-- **libadrenotools / Mesa**: optional pins in `gpu/sources.lock`; not included in R114
-  APK and not vendored; if distributed later, include their source/license texts.
+- **libadrenotools / Mesa**: optional pins in `gpu/sources.lock`; not included in the
+  R116.5 APK and not vendored; if distributed later, include their source/license texts.
 - **Apple/Google/upstream trademarks**: no affiliation/endorsement; `LICENSE` and
   `TRADEMARKS.md` retained.
 
@@ -165,7 +166,6 @@ No standalone `hacktivation`/`activation` patch file or secret credential was fo
 - **Public source repository:** GO — privacy/sanitization check passes for the public
   copy; license notices and corresponding source snapshots/patches are included; iDroid
   installer graphic path is minimized; no firmware/secrets included.
-- **Public APK/release:** NO-GO at this time — no APK is released, the R114 binary was not
-  rebuilt with the installer icon fix, and activation-code legal review plus AI-tool
-  terms record remain open; owner authorization is required for any future binary
-  distribution.
+- **Public APK/release:** NO-GO at this time — no public APK is released; activation-code
+  legal review and the AI-tool terms record remain open; owner authorization is required
+  for any future binary distribution.

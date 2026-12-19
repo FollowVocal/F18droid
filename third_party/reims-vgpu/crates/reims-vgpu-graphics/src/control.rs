@@ -618,47 +618,6 @@ fn cursor_color(shared: &Shared, message: &Message) {
     }
 }
 
-/// The `PRESENT_SURFACE`s this device took, by what they named (DIAG): the keeps, the surfaces,
-/// and which surface each named. Logged every two seconds.
-fn present_count(keep: bool, surface: u32) {
-    struct Counts {
-        since: std::time::Instant,
-        keeps: u64,
-        surfaces: u64,
-        by: std::collections::BTreeMap<u32, u64>,
-    }
-    static COUNTS: std::sync::OnceLock<std::sync::Mutex<Counts>> = std::sync::OnceLock::new();
-    let counts = COUNTS.get_or_init(|| {
-        std::sync::Mutex::new(Counts {
-            since: std::time::Instant::now(),
-            keeps: 0,
-            surfaces: 0,
-            by: Default::default(),
-        })
-    });
-    let mut counts = counts.lock().unwrap_or_else(|e| e.into_inner());
-    if keep {
-        counts.keeps += 1;
-    } else {
-        counts.surfaces += 1;
-        *counts.by.entry(surface).or_default() += 1;
-    }
-    if counts.since.elapsed() < std::time::Duration::from_secs(2) {
-        return;
-    }
-    log::warn!(
-        target: "reims_vgpu_graphics",
-        "DIAGP presents keeps={} surfaces={} by={:?}",
-        counts.keeps,
-        counts.surfaces,
-        counts.by
-    );
-    counts.since = std::time::Instant::now();
-    counts.keeps = 0;
-    counts.surfaces = 0;
-    counts.by.clear();
-}
-
 /// `PRESENT_SURFACE`, with no ring held, taken at reset count `epoch`: what answers it where it is
 /// refused here, else `None`.
 fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
@@ -673,7 +632,6 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
         }
         Some(command) if shared.seen_display(command.display).is_some() => {
             if command.flags & RGFX_PRESENT_KEEP != 0 {
-                present_count(true, 0);
                 log::trace!(
                     target: "reims_vgpu_graphics",
                     "PRESENT_SURFACE of transaction {}: display {} keeps what it shows",
@@ -687,7 +645,6 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
             let generation =
                 read_at::<RgfxPresentSurfaceGen>(message, RGFX_PRESENT_SURFACE_GEN_OFFSET)
                     .map(|g| g.cpu_gen);
-            present_count(false, command.iosurface_id);
             present_surface(shared, &command, generation, seqno, epoch);
             return None;
         }

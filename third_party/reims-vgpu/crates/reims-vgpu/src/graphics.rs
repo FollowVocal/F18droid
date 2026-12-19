@@ -5640,11 +5640,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         generation: Option<u64>,
         answer: PresentAnswer,
     ) {
-        crate::graphics::decode::present_called(display as u32, iosurface_id);
         let (Some(presented), Some(staging)) =
             (self.presented.get(display), self.colors.get(display))
         else {
-            crate::graphics::decode::present_missed(display as u32, iosurface_id);
             answer.answer(RGFX_STATUS_INVALID_ARGUMENT);
             return;
         };
@@ -5704,10 +5702,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                     fill,
                 );
             }
-            None => {
-                crate::graphics::decode::present_missed(display as u32, iosurface_id);
-                answer.answer(RGFX_STATUS_INVALID_ARGUMENT)
-            }
+            None => answer.answer(RGFX_STATUS_INVALID_ARGUMENT),
         }
     }
 
@@ -7166,9 +7161,7 @@ impl Screen for WindowScreen {
     /// or black while the display's panel is off, a refresh draws nothing, and the guest's
     /// presents draw (`Presented`).
     fn present(&self) {
-        let draws = !self.shown.asleep() && !(self.shows_surface)();
-        crate::graphics::decode::refresh_present(draws);
-        if draws {
+        if !self.shown.asleep() && !(self.shows_surface)() {
             self.window.new_frame();
         }
     }

@@ -35,6 +35,9 @@ public final class MainActivity extends Activity {
     private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private FpsOverlay fpsOverlay;
+    private View.OnLayoutChangeListener fpsOverlayLayout;
+    private boolean fpsOverlayEnabled;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
@@ -91,7 +94,8 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
-        setContentView(Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel);
+        fpsOverlayEnabled = Ui.showIosFps(this);
+        setContentView(panelContainer(panel, fpsOverlayEnabled));
         if (hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -292,19 +296,100 @@ public final class MainActivity extends Activity {
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(NAV_BAR, false);
     }
 
-    /** The panel in a container padded by the navigation bar while it is kept shown. */
-    @android.annotation.TargetApi(30)
-    private View aboveNavigationBar(PanelView panel) {
+    /**
+     * The content view for the panel. With FPS off this is exactly the R114 hierarchy: the panel
+     * itself on Android 9 and older, or the R114 navigation-bar container on Android 11+. The FPS
+     * badge and, only where a container is needed, a FrameLayout are created only when FPS is on.
+     */
+    private View panelContainer(PanelView panel, boolean withFps) {
+        if (Build.VERSION.SDK_INT < 30 && !withFps) return panel;
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         root.setBackgroundColor(0xff000000);
         root.addView(panel);
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            android.graphics.Insets nav = keepsNavigationBar()
-                    ? insets.getInsets(WindowInsets.Type.navigationBars()) : android.graphics.Insets.NONE;
-            v.setPadding(nav.left, 0, nav.right, nav.bottom);
-            return insets;
-        });
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                applyPanelInsets(v, insets);
+                if (fpsOverlay != null) fpsOverlay.post(fpsOverlay::updateBounds);
+                return insets;
+            });
+        }
+        if (withFps) attachFpsOverlay(root);
         return root;
+    }
+
+    @android.annotation.TargetApi(30)
+    private void applyPanelInsets(View root, WindowInsets insets) {
+        android.graphics.Insets nav = keepsNavigationBar()
+                ? insets.getInsets(WindowInsets.Type.navigationBars()) : android.graphics.Insets.NONE;
+        root.setPadding(nav.left, 0, nav.right, nav.bottom);
+    }
+
+    /** Adds the FPS badge to an existing container. Called only while the FPS setting is on. */
+    private void attachFpsOverlay(android.widget.FrameLayout root) {
+        if (fpsOverlay != null) return;
+        fpsOverlay = new FpsOverlay(this, panel);
+        root.addView(fpsOverlay, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.START));
+        fpsOverlayLayout = (v, l, t, r, b, ol, ot, or, ob) -> {
+            if (fpsOverlay != null) fpsOverlay.updateBounds();
+        };
+        root.addOnLayoutChangeListener(fpsOverlayLayout);
+        fpsOverlay.post(fpsOverlay::updateBounds);
+    }
+
+    private void detachFpsOverlay() {
+        if (fpsOverlay == null) return;
+        fpsOverlay.stop();
+        android.view.ViewParent parent = fpsOverlay.getParent();
+        if (parent instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) parent).removeView(fpsOverlay);
+            if (fpsOverlayLayout != null) ((android.view.ViewGroup) parent).removeOnLayoutChangeListener(fpsOverlayLayout);
+        }
+        fpsOverlay = null;
+        fpsOverlayLayout = null;
+    }
+
+    private View contentRoot() {
+        android.view.ViewGroup content = findViewById(android.R.id.content);
+        return content != null && content.getChildCount() > 0 ? content.getChildAt(0) : null;
+    }
+
+    /**
+     * Applies a changed FPS setting when the activity returns to the foreground. FPS off keeps no
+     * badge view and no timer. On Android 11+ the R114 container stays in place, so the panel's
+     * Surface is not recreated when the badge is added or removed; Android 9 and older wrap or
+     * unwrap the panel only when the setting changes.
+     */
+    private void syncFpsOverlay() {
+        boolean want = Ui.showIosFps(this);
+        if (want == fpsOverlayEnabled) {
+            if (fpsOverlay != null) fpsOverlay.setForeground(resumed, isInPictureInPictureMode());
+            return;
+        }
+        fpsOverlayEnabled = want;
+        if (want) {
+            View root = contentRoot();
+            if (root instanceof android.widget.FrameLayout) {
+                attachFpsOverlay((android.widget.FrameLayout) root);
+            } else {
+                android.view.ViewGroup parent = (android.view.ViewGroup) panel.getParent();
+                if (parent != null) parent.removeView(panel);
+                setContentView(panelContainer(panel, true));
+            }
+            if (fpsOverlay != null) fpsOverlay.setForeground(resumed, isInPictureInPictureMode());
+        } else {
+            detachFpsOverlay();
+            if (Build.VERSION.SDK_INT < 30) {
+                View root = contentRoot();
+                if (root instanceof android.widget.FrameLayout) {
+                    android.view.ViewGroup parent = (android.view.ViewGroup) panel.getParent();
+                    if (parent != null) parent.removeView(panel);
+                    setContentView(panel);
+                }
+            }
+        }
     }
 
     /** The system bars that immersive mode hides. */
@@ -439,6 +524,7 @@ public final class MainActivity extends Activity {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
+        if (fpsOverlay != null) fpsOverlay.setForeground(resumed && !small, small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();
@@ -462,12 +548,14 @@ public final class MainActivity extends Activity {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
         }
+        if (fpsOverlay != null) fpsOverlay.updateBounds();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (panel != null) syncFpsOverlay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
@@ -483,6 +571,7 @@ public final class MainActivity extends Activity {
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
         if (quickActions != null) quickActions.setActive(false);
+        if (fpsOverlay != null) fpsOverlay.setForeground(false, false);
         super.onPause();
     }
 
@@ -701,6 +790,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        detachFpsOverlay();
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         super.onDestroy();
     }

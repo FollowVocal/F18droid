@@ -44,7 +44,7 @@ RgfxTextureDescriptor rgfxTextureDescriptorFromMTL(MTLTextureDescriptor *d)
 	out.depth = static_cast<uint32_t>(d.depth);
 	out.mipmap_level_count = static_cast<uint32_t>(d.mipmapLevelCount);
 	out.array_length = static_cast<uint32_t>(d.arrayLength);
-	out.sample_count = static_cast<uint32_t>(d.sampleCount);
+	out.sample_count = rgfxRasterSamples(static_cast<uint32_t>(d.sampleCount));
 	out.usage = static_cast<uint32_t>(d.usage);
 	out.options = static_cast<uint32_t>(d.resourceOptions);
 	MTLTextureSwizzleChannels sw = d.swizzle;

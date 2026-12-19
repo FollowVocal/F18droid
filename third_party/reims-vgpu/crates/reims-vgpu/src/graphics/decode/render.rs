@@ -309,6 +309,71 @@ fn resolve_resources<'a, P: Platform>(
     Ok(resources)
 }
 
+/// Classification of one render op for pre-pass scissor bounding-box scanning.
+pub(super) enum ScissorOp {
+    /// Sets the active scissor bounding box (`None` = empty scissor, `Some([x0, y0, x1, y1])`).
+    Set(Option<[u32; 4]>),
+    /// A rasterized draw clipped to the active scissor rectangle(s).
+    Draw,
+    /// An op whose pixel reach cannot be bounded by active scissor rectangle(s) (tile dispatch,
+    /// indirect command buffer, deferred resolve/store-action change, or malformed scissor op).
+    Unbounded,
+    /// State op that neither draws nor alters scissor state.
+    Other,
+}
+
+/// Classifies render op `tag` (with `payload`) for pre-pass scissor bounding-box scanning.
+pub(super) fn classify_scissor_op(tag: u16, payload: &[u8]) -> ScissorOp {
+    let rect_bounds = |x: u64, y: u64, w: u64, h: u64| -> Option<[u32; 4]> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let x0 = u32::try_from(x).unwrap_or(u32::MAX);
+        let y0 = u32::try_from(y).unwrap_or(u32::MAX);
+        let x1 = u32::try_from(x.saturating_add(w)).unwrap_or(u32::MAX);
+        let y1 = u32::try_from(y.saturating_add(h)).unwrap_or(u32::MAX);
+        (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+    };
+    match tag {
+        RGFX_OP_RENDER_SET_SCISSOR_RECT => {
+            let Ok((m, _)) = RgfxOpSetScissorRect::read_from_prefix(payload) else {
+                return ScissorOp::Unbounded;
+            };
+            ScissorOp::Set(rect_bounds(m.x, m.y, m.width, m.height))
+        }
+        RGFX_OP_RENDER_SET_SCISSOR_RECTS => {
+            let Ok((m, _)) = RgfxOpSetScissorRects::read_from_prefix(payload) else {
+                return ScissorOp::Unbounded;
+            };
+            // Only a single scissor rect is guaranteed accepted on every device (devices without
+            // multiViewport refuse count > 1 and keep the previous scissor).
+            if m.count != 1 {
+                return ScissorOp::Unbounded;
+            }
+            let Some(tail) = payload.get(size_of::<RgfxOpSetScissorRects>()..) else {
+                return ScissorOp::Unbounded;
+            };
+            let Ok((e, _)) = RgfxScissorRectElem::read_from_prefix(tail) else {
+                return ScissorOp::Unbounded;
+            };
+            ScissorOp::Set(rect_bounds(e.x, e.y, e.width, e.height))
+        }
+        RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE
+        | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION
+        | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX
+        | RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
+        | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT
+        | RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE
+        | RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE
+        | RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE
+        | RGFX_OP_RENDER_SET_COLOR_STORE_ACTION
+        | RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION
+        | RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION => ScissorOp::Unbounded,
+        tag if draws(tag) => ScissorOp::Draw,
+        _ => ScissorOp::Other,
+    }
+}
+
 /// Whether render op `tag` draws (or dispatches its tiles, or executes an indirect command
 /// buffer): one dropped while a slot of its encoder's state holds an object whose create the
 /// host refused ([`refused`]).

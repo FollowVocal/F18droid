@@ -4,16 +4,17 @@
 
 F18droid 是基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid)（GPL-3.0-or-later）的非官方早期 Alpha 研究分支，与 Apple、Google 或上游 iDroid 作者没有隶属、赞助或背书关系。
 
-本仓库是 `v0.1.0-alpha.1` 源码候选的公开**源码**仓库，对应所有者验收通过的 **R114 / 378** 稳定基线。本仓库仅公开源码，**不提供公开 APK 下载**，不包含 APK 产物。
+本仓库是 `v0.1.0-alpha.1` 源码候选的公开**源码**仓库；`main` 已同步至冻结的 **R116.5 / build 1171** 源码基线（公开源码标签 `r116.5`）。本仓库仅公开源码，**不提供公开 APK 下载**，不包含 APK 产物，也不创建 GitHub Release。
 
 ## 当前状态
 
 - **阶段：** 早期封闭 Alpha / 源码预览，存在不稳定、兼容性不完整和后续变更。
-- **固定基线：** R114 / 378（F18droid v0.1.0 Alpha 1 源码候选），包含主应用、内核、GPU 补丁及 GPU 第三方源码快照。
-- **已验证范围：** 在一台所有者测试设备（OPPO PMX110，Android 17）上，R114/378 在启用 GPU 渲染路径时可进入 iOS 主屏幕、设置和 Safari 起始页；所有者已确认核心渲染表现正常并接受 R114 作为稳定基线。
-- **尚未完整验证：** 全新安装、干净设备冷启动耗时、其他 Android 版本 / GPU 型号、广泛应用兼容性尚未完整验收；请勿将未列出的设备或功能视为已支持。
+- **固定基线：** R116.5 / build 1171（冻结源码基线，公开源码标签 `r116.5`），包含主应用、内核、GPU Host、GPU 补丁系列及 GPU 第三方源码快照。
+- **相对 R114 / 378 公开源码的新增内容：** R116.2 的 FPS 浮窗与设置入口修复；GPU Host Surface Block 释放重试（#1989）；metal2vulkan Threadgroup Pointer PHI 处理（#2413）与 Command Waiter 里程碑（#2495）；reims-vgpu 缺少 `MDSZ` 时的 Metallib Wrapper 处理（#2768）与 Viewport Transform Selector 支持（#2840）；Shader Cache 语义版本 **2470**。
+- **已验证范围：** 在一台所有者测试设备（OPPO PMX110，Android 17）上存在 F18droid 实测证据；R114 / 378 已被所有者接受为核心渲染基线。R116.5 / 1171 在从 R116.2-B / 386 覆盖升级后保留了原有 Guest 数据、加载了更新后的 GPU Bundle、写入 Shader Cache 版本 2470 并进入主屏幕；所有者手动确认了主屏幕、此前闪屏观察、FPS 浮窗、桌面设置入口和基础交互。
+- **尚未完整验证：** 全新安装、干净设备冷启动耗时、其他 Android 版本 / GPU 型号、多个 GPU 修复的专用运行路径、广泛应用兼容性尚未完整验收；请勿将未列出的设备或功能视为已支持。详见 [`KNOWN-ISSUES.md`](KNOWN-ISSUES.md) 与 [`docs/GPU-SUPPORT-MATRIX.md`](docs/GPU-SUPPORT-MATRIX.md)。
 - **不含 Apple 专有固件：** 本仓库不包含 Apple 专有固件、IPSW、系统镜像或 Apple 二进制；任何运行时下载均受 Apple 自身条款约束。
-- **源码准备一致性验证（R115.1）：** 已从公开仓库全新克隆静态验证 `scripts/gpu-sources.sh reims-vgpu metal2vulkan` 可复现 R114 GPU 源码快照（含 reims-vgpu 精确补丁子集与诊断差异、metal2vulkan 固定 `Cargo.lock`）；本轮未验证完整干净环境 APK 构建或逐位可复现构建。
+- **源码准备一致性验证：** `scripts/gpu-sources.sh reims-vgpu metal2vulkan` 可从固定上游提交与公开补丁系列逐文件复现 R116.5 GPU 源码快照；R116.5-F 同时记录了从公开源码树执行干净构建的一致性验证，但不等同于跨工具链逐位可复现构建。
 
 ## 仓库内容
 
@@ -24,21 +25,23 @@ F18droid 是基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid)�
 | `tools/fwprep/` | Go 固件准备与面板工具 |
 | `gpu/` | GPU Host、`gpu/patches/` 补丁系列、bundle 支持与 GPU 文档 |
 | `guest/` | Guest 侧组件（音频、相机、DNS、安装器、剪贴板） |
-| `third_party/metal2vulkan/` | R114 metal2vulkan 源码快照（`9eefd45`，含 lockfile） |
-| `third_party/reims-vgpu/` | R114 reims-vgpu 源码快照（`abc5591f` + 已应用 F18droid 补丁系列） |
+| `third_party/metal2vulkan/` | R116.5 metal2vulkan 源码快照（`a1ab39e5d`，含固定 lockfile） |
+| `third_party/reims-vgpu/` | R116.5 reims-vgpu 源码快照（`f009ca7`；上游 `abc5591f` + 预处理 + 补丁 `0001`–`0030`；`vendor/qemu` 内容固定在子模块提交 `cb715e98`） |
 | `scripts/` | 构建、测试、部署和开发脚本 |
 | `licenses/` | GPL/LGPL 全文、第三方声明、Rust/Go 许可清单与商标声明 |
-| `docs/` | 架构、构建、源码映射、第三方权利及上游参考文档 |
+| `docs/` | 架构、构建、源码映射、GPU 支持矩阵、第三方权利及上游参考文档 |
 | `site/` | 为署名保留的上游 iDroid 网站源码；本仓库**不自动部署** |
 
-实际 GPU 修改同时以两种形式保留：`third_party/` 下已应用修改的源码快照，以及 `gpu/patches/metal2vulkan/`（48 个补丁）与 `gpu/patches/reims-vgpu/`（预处理步骤与编号补丁；R114 实际应用子集见 `SOURCE-MAPPING.md`）的补丁系列；默认 R114 源码准备配置见 `gpu/r114-series.conf`。精确提交和补丁对应关系见 [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)。
+实际 GPU 修改同时以两种形式保留：`third_party/` 下已应用修改的源码快照，以及 `gpu/patches/metal2vulkan/`（52 个补丁）与 `gpu/patches/reims-vgpu/`（预处理步骤与 30 个编号补丁）的补丁系列；默认 R116.5 源码准备配置见 `gpu/r116.5-series.conf`。精确提交和补丁对应关系见 [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)。
 
 ## 构建与开发
 
 - 构建说明：[`BUILDING.md`](BUILDING.md)
 - 架构说明：[`docs/F18DROID-ARCHITECTURE.md`](docs/F18DROID-ARCHITECTURE.md)
 - 源码/提交映射：[`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)
-- 相对 R114 基线的公开修改：[`MODIFICATIONS.md`](MODIFICATIONS.md)
+- 公开修改说明：[`MODIFICATIONS.md`](MODIFICATIONS.md)
+- 更新日志：[`CHANGELOG.md`](CHANGELOG.md)
+- GPU 支持矩阵：[`docs/GPU-SUPPORT-MATRIX.md`](docs/GPU-SUPPORT-MATRIX.md)
 - 已知问题与验证限制：[`KNOWN-ISSUES.md`](KNOWN-ISSUES.md)
 - 第三方权利与许可：[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)、[`docs/THIRD-PARTY-RIGHTS.md`](docs/THIRD-PARTY-RIGHTS.md)、[`licenses/`](licenses/)
 - 贡献与分支约定：[`CONTRIBUTING.md`](CONTRIBUTING.md)

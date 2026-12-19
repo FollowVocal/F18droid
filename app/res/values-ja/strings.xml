@@ -252,4 +252,6 @@
     <string name="settings_anime_icon">アニメキャラクターアイコン</string>
     <string name="settings_anime_icon_detail">F18 ヘアピン付きのアニメキャラクターを使用します。オフにすると元の F18 アイコンに戻ります</string>
     <string name="settings_icon_changed">ランチャーアイコンを更新しました。ホーム画面の更新に少し時間がかかる場合があります</string>
+    <string name="settings_ios_fps">iOS のフレームレートを表示</string>
+    <string name="settings_ios_fps_detail">iOS の実行画面にリアルタイムの描画フレームレートを表示します。</string>
 </resources>

@@ -252,4 +252,6 @@
     <string name="settings_anime_icon">Anime character icon</string>
     <string name="settings_anime_icon_detail">Use the anime character with the F18 hairpin; turn off to restore the original F18 icon</string>
     <string name="settings_icon_changed">Launcher icon updated; it may take a moment for the home screen to refresh</string>
+    <string name="settings_ios_fps">Show iOS FPS</string>
+    <string name="settings_ios_fps_detail">Display the real-time rendering frame rate in iOS.</string>
 </resources>
