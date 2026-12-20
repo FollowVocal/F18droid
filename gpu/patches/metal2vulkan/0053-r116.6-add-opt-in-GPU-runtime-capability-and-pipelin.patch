@@ -1,0 +1,386 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: F18droid <r116.8@local>
+Date: Mon, 21 Dec 2026 12:00:00 +0800
+Subject: [PATCH] r116.6: add opt-in GPU runtime capability and pipeline
+ diagnostics
+
+M2V_GPU_DIAG=1 emits one device capability record (identity, API,
+queue, enabled extensions/features, memory and key format features),
+deduplicated pipeline-creation failures with VkResult and graphics
+configuration (stage, RT formats, blend/attachments), and the first
+device loss. No rendering path changes; output is bounded and off by
+default.
+---
+ crates/metal2vulkan-runtime/src/complete.rs |   1 +
+ crates/metal2vulkan-runtime/src/device.rs   |  36 ++++
+ crates/metal2vulkan-runtime/src/diag.rs     | 179 ++++++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs      |   1 +
+ crates/metal2vulkan-runtime/src/pipeline.rs |  16 +-
+ crates/metal2vulkan-runtime/src/render.rs   |  47 ++++-
+ 6 files changed, 278 insertions(+), 2 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/diag.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 638cbd9eeb0cd19b3c9f8e8156009d7247fe6a54..a25ddf0dfbae51beb5447a0d17fda4acab169b13 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -557,6 +557,7 @@ impl Done {
+ /// and every later commit, and the completion thread ends what is in flight once the device is
+ /// idle, without waiting on the GPU again.
+ pub(crate) fn lose(core: &Core, loss: DeviceLoss) {
++    crate::diag::device_lost(loss.call, loss.result);
+     core.work.lose(loss);
+     let mut state = core.done.lock();
+     state.lost = true;
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 11896ca6dd878cecac5b3f10bac586974ad62144..15a25ee52fdb6ae17f7b443d127a91565d43f1fb 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -732,6 +732,17 @@ impl Device {
+             sparse_binding: core.sparse_binding | vk::Bool32::from(sparse),
+             ..core
+         };
++        // Diagnostics-only snapshot of enabled feature bits (M2V_GPU_DIAG); no path reads it.
++        let diag_features = (core.shader_int64 == vk::TRUE) as u32
++            | ((core.shader_float64 == vk::TRUE) as u32) << 1
++            | ((core.logic_op == vk::TRUE) as u32) << 2
++            | ((core.dual_src_blend == vk::TRUE) as u32) << 3
++            | ((vulkan12.timeline_semaphore == vk::TRUE) as u32) << 4
++            | ((vulkan13.synchronization2 == vk::TRUE) as u32) << 5
++            | ((vulkan12.shader_output_layer == vk::TRUE) as u32) << 6
++            | ((vulkan12.shader_output_viewport_index == vk::TRUE) as u32) << 7
++            | ((core.fragment_stores_and_atomics == vk::TRUE) as u32) << 8
++            | ((core.shader_storage_image_read_without_format == vk::TRUE) as u32) << 9;
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+             .features(core)
+             .push_next(&mut vulkan11)
+@@ -843,6 +854,7 @@ impl Device {
+         unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
+         answer(&mut properties.properties.limits);
+         let driver_version = properties.properties.driver_version;
++        let diag_physical = properties.properties;
+         let max_allocations = properties.properties.limits.max_memory_allocation_count;
+         let granularity = properties.properties.limits.buffer_image_granularity;
+         let atom = properties.properties.limits.non_coherent_atom_size;
+@@ -993,6 +1005,30 @@ impl Device {
+         let adreno_two_subpasses = fill_skips;
+         let rebinds_arrays = fill_skips;
+         let driver_id = vulkan12.driver_id.as_raw();
++        if crate::diag::enabled() {
++            // One-time capability snapshot: identity, enabled extensions/features, queues,
++            // memory and a small set of render-target format capabilities.
++            let formats: [(&str, vk::FormatProperties); 7] = [
++                ("B8G8R8A8_UNORM", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::B8G8R8A8_UNORM) }),
++                ("R8G8B8A8_UNORM", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::R8G8B8A8_UNORM) }),
++                ("B8G8R8A8_SRGB", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::B8G8R8A8_SRGB) }),
++                ("R16G16B16A16_SFLOAT", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::R16G16B16A16_SFLOAT) }),
++                ("A2B10G10R10_UNORM_PACK32", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::A2B10G10R10_UNORM_PACK32) }),
++                ("R32G32B32A32_SFLOAT", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::R32G32B32A32_SFLOAT) }),
++                ("D32_SFLOAT", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::D32_SFLOAT) }),
++            ];
++            crate::diag::device_info(
++                &diag_physical,
++                driver_id as u32,
++                diag_features,
++                0,
++                family,
++                count,
++                &extensions,
++                &capabilities.memory,
++                &formats,
++            );
++        }
+         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
+             eprintln!(
+                 "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
+diff --git a/crates/metal2vulkan-runtime/src/diag.rs b/crates/metal2vulkan-runtime/src/diag.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdd267cebcd30bba692c8688d9e3e90c398636d5
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/diag.rs
+@@ -0,0 +1,179 @@
++//! Opt-in GPU runtime diagnostics (`M2V_GPU_DIAG=1`).
++//!
++//! This module is a diagnostic sink only: it never changes a device choice, a feature request,
++//! a pipeline descriptor, or any rendering path.  Output is limited to the first device
++//! initialisation, the first distinct pipeline creation failures, and the first device loss so
++//! repeated frames cannot fill the log.  No shader bytes, paths, or user data are logged.
++
++use ash::vk;
++use std::collections::hash_map::DefaultHasher;
++use std::hash::{Hash, Hasher};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++/// Whether diagnostics were requested.  Read once; `M2V_GPU_DIAG` unset or `0` is off.
++pub(crate) fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("M2V_GPU_DIAG")
++            .is_some_and(|value| value != std::ffi::OsStr::new("0"))
++    })
++}
++
++/// Logs the device once after creation.  The capability record covers identity, API, queue,
++/// enabled extensions/features, memory types and a small set of attachment formats.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn device_info(
++    properties: &vk::PhysicalDeviceProperties,
++    driver_id: u32,
++    feature_bits: u32,
++    package_version: u32,
++    queue_family: u32,
++    queues: u32,
++    extensions: &[std::ffi::CString],
++    memory: &vk::PhysicalDeviceMemoryProperties,
++    formats: &[(&str, vk::FormatProperties)],
++) {
++    if !enabled() {
++        return;
++    }
++    static COUNT: AtomicUsize = AtomicUsize::new(0);
++    if COUNT.fetch_add(1, Ordering::Relaxed) >= 8 {
++        return;
++    }
++    let api = properties.api_version;
++    let names: Vec<String> = extensions
++        .iter()
++        .map(|name| name.to_string_lossy().into_owned())
++        .collect();
++    let mut heaps = String::new();
++    for index in 0..memory.memory_heap_count.min(8) {
++        let heap = memory.memory_heaps[index as usize];
++        heaps.push_str(&format!(
++            "{}heap{}:{}MiB:0x{:x}",
++            if index == 0 { "" } else { "," },
++            index,
++            heap.size >> 20,
++            heap.flags.as_raw()
++        ));
++    }
++    let mut types = String::new();
++    for index in 0..memory.memory_type_count.min(16) {
++        let kind = memory.memory_types[index as usize];
++        types.push_str(&format!(
++            "{}type{}:heap{}:0x{:x}",
++            if index == 0 { "" } else { "," },
++            index,
++            kind.heap_index,
++            kind.property_flags.as_raw()
++        ));
++    }
++    let mut format_text = String::new();
++    for (name, props) in formats {
++        format_text.push_str(&format!(
++            "{}{}:linear=0x{:x}:optimal=0x{:x}",
++            if format_text.is_empty() { "" } else { "," },
++            name,
++            props.linear_tiling_features.as_raw(),
++            props.optimal_tiling_features.as_raw()
++        ));
++    }
++    let features = format!(
++        "shaderInt64={} shaderFloat64={} logicOp={} dualSrcBlend={} timelineSemaphore={} synchronization2={} shaderOutputLayer={} shaderOutputViewportIndex={} fragmentStoresAndAtomics={} shaderStorageImageReadWithoutFormat={}",
++        feature_bits & 1 != 0,
++        feature_bits & 2 != 0,
++        feature_bits & 4 != 0,
++        feature_bits & 8 != 0,
++        feature_bits & 16 != 0,
++        feature_bits & 32 != 0,
++        feature_bits & 64 != 0,
++        feature_bits & 128 != 0,
++        feature_bits & 256 != 0,
++        feature_bits & 512 != 0,
++    );
++    eprintln!(
++        "metal2vulkan DIAG gpu_init vendorID=0x{:04x} deviceID=0x{:04x} driverID={} driverVersion=0x{:08x} apiVersion={}.{}.{} deviceType={} queueFamily={} queues={} extensions=[{}] features=[{}] heaps=[{}] memoryTypes=[{}] formats=[{}] runtimePackage=0x{:08x}",
++        properties.vendor_id,
++        properties.device_id,
++        driver_id,
++        properties.driver_version,
++        vk::api_version_major(api),
++        vk::api_version_minor(api),
++        vk::api_version_patch(api),
++        properties.device_type.as_raw(),
++        queue_family,
++        queues,
++        names.join(","),
++        features,
++        heaps,
++        types,
++        format_text,
++        package_version,
++    );
++}
++
++struct FailureLog {
++    keys: Vec<u64>,
++    printed: usize,
++}
++
++fn hash_key(kind: &str, call: &str, result: vk::Result, detail: &str) -> u64 {
++    let mut hasher = DefaultHasher::new();
++    kind.hash(&mut hasher);
++    call.hash(&mut hasher);
++    result.hash(&mut hasher);
++    detail.hash(&mut hasher);
++    hasher.finish()
++}
++
++/// Logs the first distinct pipeline creation failure of a kind together with its VkResult and
++/// caller-provided configuration.  Later identical failures, or anything past the global cap,
++/// are suppressed so a failing frame loop writes nothing.
++pub(crate) fn pipeline_failure(
++    kind: &str,
++    call: &'static str,
++    result: vk::Result,
++    detail: impl FnOnce() -> String,
++) {
++    if !enabled() {
++        return;
++    }
++    let detail = detail();
++    static LOG: OnceLock<Mutex<FailureLog>> = OnceLock::new();
++    let lock = LOG.get_or_init(|| {
++        Mutex::new(FailureLog {
++            keys: Vec::new(),
++            printed: 0,
++        })
++    });
++    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
++    let key = hash_key(kind, call, result, &detail);
++    if state.keys.contains(&key) || state.printed >= 24 {
++        return;
++    }
++    state.keys.push(key);
++    state.printed += 1;
++    eprintln!(
++        "metal2vulkan DIAG pipeline_fail kind={kind} call={call} vkResult={result:?} detail=[{detail}]"
++    );
++}
++
++/// Logs the first device loss.  Losses after the first are kept in the runtime's own
++/// `DeviceLoss`, not repeated in the diagnostic stream.
++pub(crate) fn device_lost(call: &'static str, result: vk::Result) {
++    if !enabled() {
++        return;
++    }
++    static ONCE: AtomicBool = AtomicBool::new(false);
++    if ONCE.swap(true, Ordering::Relaxed) {
++        return;
++    }
++    eprintln!("metal2vulkan DIAG device_lost call={call} vkResult={result:?}");
++}
++/// The VkResult behind a runtime error, for the pipeline-failure diagnostic.
++pub(crate) fn result_of(error: &crate::Error) -> vk::Result {
++    match error {
++        crate::Error::Vulkan { result, .. } => *result,
++        _ => vk::Result::ERROR_UNKNOWN,
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index f36a5a7660b3101671b92062733d15fecda51dfe..6151b45a37cf1cbb9a6508cb757134048a438374 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -26,6 +26,7 @@ mod counters;
+ mod d3d11;
+ mod depth_stencil;
+ mod device;
++mod diag;
+ mod dgc;
+ mod driver_guard;
+ mod encoder;
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index e8ee65b7f177e1fe6379554426aeee91d925415d..19f66abd47d804e633c9d6537c3f4d0cdf5872af 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -3276,7 +3276,8 @@ impl Kernel {
+                 // profile binds a kernel's buffers.
+                 unsafe { core.device.create_compute_pipelines(cache, &[info], None) }
+             };
+-        match &self.code {
++        let word_count = words.len();
++        let made = match &self.code {
+             Code::Module(_) => {
+                 let info = vk::ShaderModuleCreateInfo::default().code(&words);
+                 // SAFETY: the words are the translator's SPIR-V with its specialization constants
+@@ -3299,7 +3300,20 @@ impl Kernel {
+                     create(module, cache, flags)
+                 })
+             }
++        };
++        if let Err(error) = &made {
++            let result = crate::diag::result_of(error);
++            crate::diag::pipeline_failure("compute", "vkCreateComputePipelines", result, || {
++                format!(
++                    "stage=COMPUTE entry={:?} planes={} subgroup={:?} word_count={}",
++                    self.entry.to_string_lossy(),
++                    self.interface.planes,
++                    self.interface.required_subgroup_size,
++                    word_count
++                )
++            });
+         }
++        made
+     }
+ 
+     /// Gives its `VkPipeline`s to the reaper.
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index b082a777beefc01af2771dda6e4cab9af9b69ce5..85529c7be7d9133f2bab3a9c3dba1bbff9a7a5be 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3037,8 +3037,53 @@ impl RenderCompiled {
+             // device, for the features device creation enabled.
+             unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+         });
+-        if made.is_err() {
++        if let Err(error) = &made {
+             eprintln!("metal2vulkan: pipeline not made: {}", described());
++            let result = crate::diag::result_of(error);
++            crate::diag::pipeline_failure("graphics", "vkCreateGraphicsPipelines", result, || {
++                let stages: Vec<String> = stages
++                    .iter()
++                    .map(|stage| format!("{:#x}", stage.stage.as_raw()))
++                    .collect();
++                let colors: Vec<String> = fixed
++                    .colors
++                    .iter()
++                    .map(|format| format!("{:#x}", format.as_raw()))
++                    .collect();
++                let blends: Vec<String> = fixed
++                    .blends
++                    .iter()
++                    .map(|b| {
++                        format!(
++                            "enable={} srcColor={:#x} dstColor={:#x} opColor={:#x} srcAlpha={:#x} dstAlpha={:#x} opAlpha={:#x} mask={:#x}",
++                            b.blend_enable,
++                            b.src_color_blend_factor.as_raw(),
++                            b.dst_color_blend_factor.as_raw(),
++                            b.color_blend_op.as_raw(),
++                            b.src_alpha_blend_factor.as_raw(),
++                            b.dst_alpha_blend_factor.as_raw(),
++                            b.alpha_blend_op.as_raw(),
++                            b.color_write_mask.as_raw(),
++                        )
++                    })
++                    .collect();
++                format!(
++                    "stages=[{}] color_formats=[{}] depth={:#x} stencil={:#x} samples={:#x} topology={:#x} pass={} inputs={} blend_attachments=[{}] logic_op_enable={} logic_op={:#x} ordered_blend={} mesh={}",
++                    stages.join(","),
++                    colors.join(","),
++                    fixed.depth.as_raw(),
++                    fixed.stencil.as_raw(),
++                    fixed.samples.as_raw(),
++                    topology.as_raw(),
++                    pass.is_some(),
++                    reads_inputs,
++                    blends.join(";"),
++                    blend.logic_op_enable,
++                    blend.logic_op.as_raw(),
++                    ordered_blend,
++                    mesh,
++                )
++            });
+         }
+         made
+     }

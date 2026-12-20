@@ -532,12 +532,13 @@ void add_virtual_services() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
-  auto publish = [&](Node n) {
+  auto publish = [&](Node n, int parent = -1) {
+    int where = parent < 0 ? platform : parent;
     n.id = ++top;
     n.planes = 1;
     n.props.t = Value::kDict;
-    n.parent = platform;
-    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    n.parent = where;
+    g_nodes[where].children.push_back(static_cast<int>(g_nodes.size()));
     g_nodes.push_back(std::move(n));
   };
 
@@ -554,6 +555,29 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
+  auto le4 = [](uint32_t x) {
+    Value v;
+    v.t = Value::kData;
+    const uint8_t b[4] = {static_cast<uint8_t>(x & 0xff), static_cast<uint8_t>((x >> 8) & 0xff),
+                          static_cast<uint8_t>((x >> 16) & 0xff), static_cast<uint8_t>((x >> 24) & 0xff)};
+    v.s.assign(reinterpret_cast<const char*>(b), 4);
+    return v;
+  };
+  uint32_t vendor_id = 0, device_id = 0;
+  int gpu_parent = platform;
+  if (gpu::pci_ids(&vendor_id, &device_id)) {
+    // Dawn (macOS Metal backend) walks up from the accelerator to its parent for vendor-id /
+    // device-id (4-byte little-endian CFData) before falling back to device name matching.
+    Node dev;
+    dev.name = "gpu";
+    dev.cls = "AppleARMIODevice";
+    dev.chain = {"AppleARMIODevice", "IOPlatformDevice", "IOService", "IORegistryEntry", "OSObject"};
+    dev.props.dict = {{"IOClass", str("AppleARMIODevice")},
+                      {"vendor-id", le4(vendor_id)},
+                      {"device-id", le4(device_id)}};
+    publish(std::move(dev), platform);
+    gpu_parent = static_cast<int>(g_nodes.size() - 1);
+  }
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -563,7 +587,7 @@ void add_virtual_services() {
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
-  publish(std::move(n));
+  publish(std::move(n), gpu_parent);
 }
 
 bool conforms(const Node& n, const std::string& cls);

@@ -34,8 +34,8 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/r116.5-series.conf` | the default R116.5 preparation recipe: exact patch selection and pinned `Cargo.lock` copy for `scripts/gpu-sources.sh` |
-| `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
+| `gpu/r116.8-series.conf` | the default R116.8 preparation recipe: exact patch selection and pinned `Cargo.lock` copy for `scripts/gpu-sources.sh` |
+| `gpu/host/` | `gpu-host`, `peer_watch.hpp` (PeerWatcher), and `vulkan_shim.c` / `vulkan_adapt.c` (the Vulkan loader and 1.1/1.2-to-1.3 adapter of a host given `--driver` or `--adapt`) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -44,10 +44,11 @@ same thing as adb's shell user, for development.
 | `docs/gpu/` | GPU engineering notes, root-cause investigations, and driver workaround references |
 | `scripts/gpu-sources.sh`, `build-gpu.sh`, `boot-gpu.sh`, `test-gpu.sh`, `panel.sh` | below |
 
-The exact R116.5 source snapshots are also vendored under `third_party/`. For rebuilding
-from upstream pins, `scripts/gpu-sources.sh` clones them into `work/src` (ignored) at the
-commits the patches are against, applies the selected patches, and finishes the working
-tree according to `gpu/r116.5-series.conf` (complete patch series and pinned `Cargo.lock`).
+The exact R116.8 source snapshots are also vendored under `third_party/` (including
+`libadrenotools` and its `linkernsbypass` submodule). For rebuilding from upstream pins,
+`scripts/gpu-sources.sh` clones them into `work/src` (ignored) at the commits the patches
+are against, applies the selected patches, and finishes the working tree according to
+`gpu/r116.8-series.conf` (complete patch series and pinned `Cargo.lock`).
 Work on them there, in commits; `scripts/gpu-sources.sh save` writes the commits back to
 `gpu/patches`, which is what gets committed ([The patches](#the-patches)).
 
@@ -400,9 +401,9 @@ has them).
 `NNNN-subject.patch`, each one change with its reason (`git format-patch`'s, applied in order by
 `git am`). In `work/src/NAME` the series is the branch `idroid`: the pinned commit, then what
 `prepare.sh` does to it where there is one, then a commit for each patch.
-`refs/idroid/base` names the commit the series starts after. The default R116.5 recipe in
-`gpu/r116.5-series.conf` selects the complete frozen series: reims-vgpu patches
-`0001`–`0030` and metal2vulkan patches `0001`–`0052`, with both pinned `Cargo.lock`
+`refs/idroid/base` names the commit the series starts after. The default R116.8 recipe in
+`gpu/r116.8-series.conf` selects the complete frozen series: reims-vgpu patches
+`0001`–`0042` and metal2vulkan patches `0001`–`0058`, with both pinned `Cargo.lock`
 files copied into the working copies. Sources without a recipe apply all `*.patch`.
 
 ```sh
@@ -445,6 +446,7 @@ them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext he
 links its library.
 
 Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass are Billy Laws',
-under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
-them, and `scripts/build-apk.sh` adds their licenses to the package's notices
-(`build/gpu/driver/LICENSES.txt`).
+under the BSD 2-clause license. libadrenotools and linkernsbypass source is vendored under
+`third_party/libadrenotools/` with license texts under `licenses/`; Mesa Turnip/PanVK is
+not vendored and remains an optional external target. `scripts/build-apk.sh` adds the shim
+and hook license notices to the package (`build/gpu/driver/LICENSES.txt`).

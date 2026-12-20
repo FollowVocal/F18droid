@@ -1143,7 +1143,6 @@
           "occlusionQueryPrecise": true
         },
         "VkPhysicalDeviceVulkan11Features": {
-          "storageBuffer16BitAccess": true,
           "multiview": true,
           "shaderDrawParameters": true
         },

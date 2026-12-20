@@ -648,7 +648,17 @@ impl Device {
         let instance = physical.instance().clone();
         let vk_instance = instance.vk();
         let raw = physical.raw();
-        let capabilities = physical.check().map_err(Error::BelowFloor)?;
+        let capabilities = match physical.check() {
+            Ok(capabilities) => capabilities,
+            Err(below) => {
+                if crate::diag::enabled() {
+                    // SAFETY: the instance is alive and listed `raw`.
+                    let properties = unsafe { vk_instance.get_physical_device_properties(raw) };
+                    crate::diag::floor_failure(&properties, &below);
+                }
+                return Err(Error::BelowFloor(below));
+            }
+        };
         // Under `m2v_shared_view`, a device the test gives no view of its own reads its memory
         // types through the refused device's (docs/VALIDATION.md).
         #[cfg(all(test, m2v_shared_view, any(m2v_gpu, m2v_cpu_icd)))]
@@ -732,6 +742,17 @@ impl Device {
             sparse_binding: core.sparse_binding | vk::Bool32::from(sparse),
             ..core
         };
+        // Diagnostics-only snapshot of enabled feature bits (M2V_GPU_DIAG); no path reads it.
+        let diag_features = (core.shader_int64 == vk::TRUE) as u32
+            | ((core.shader_float64 == vk::TRUE) as u32) << 1
+            | ((core.logic_op == vk::TRUE) as u32) << 2
+            | ((core.dual_src_blend == vk::TRUE) as u32) << 3
+            | ((vulkan12.timeline_semaphore == vk::TRUE) as u32) << 4
+            | ((vulkan13.synchronization2 == vk::TRUE) as u32) << 5
+            | ((vulkan12.shader_output_layer == vk::TRUE) as u32) << 6
+            | ((vulkan12.shader_output_viewport_index == vk::TRUE) as u32) << 7
+            | ((core.fragment_stores_and_atomics == vk::TRUE) as u32) << 8
+            | ((core.shader_storage_image_read_without_format == vk::TRUE) as u32) << 9;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut vulkan11)
@@ -843,6 +864,7 @@ impl Device {
         unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
         answer(&mut properties.properties.limits);
         let driver_version = properties.properties.driver_version;
+        let diag_physical = properties.properties;
         let max_allocations = properties.properties.limits.max_memory_allocation_count;
         let granularity = properties.properties.limits.buffer_image_granularity;
         let atom = properties.properties.limits.non_coherent_atom_size;
@@ -993,6 +1015,30 @@ impl Device {
         let adreno_two_subpasses = fill_skips;
         let rebinds_arrays = fill_skips;
         let driver_id = vulkan12.driver_id.as_raw();
+        if crate::diag::enabled() {
+            // One-time capability snapshot: identity, enabled extensions/features, queues,
+            // memory and a small set of render-target format capabilities.
+            let formats: [(&str, vk::FormatProperties); 7] = [
+                ("B8G8R8A8_UNORM", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::B8G8R8A8_UNORM) }),
+                ("R8G8B8A8_UNORM", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::R8G8B8A8_UNORM) }),
+                ("B8G8R8A8_SRGB", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::B8G8R8A8_SRGB) }),
+                ("R16G16B16A16_SFLOAT", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::R16G16B16A16_SFLOAT) }),
+                ("A2B10G10R10_UNORM_PACK32", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::A2B10G10R10_UNORM_PACK32) }),
+                ("R32G32B32A32_SFLOAT", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::R32G32B32A32_SFLOAT) }),
+                ("D32_SFLOAT", unsafe { vk_instance.get_physical_device_format_properties(raw, vk::Format::D32_SFLOAT) }),
+            ];
+            crate::diag::device_info(
+                &diag_physical,
+                driver_id as u32,
+                diag_features,
+                0,
+                family,
+                count,
+                &extensions,
+                &capabilities.memory,
+                &formats,
+            );
+        }
         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
             eprintln!(
                 "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",

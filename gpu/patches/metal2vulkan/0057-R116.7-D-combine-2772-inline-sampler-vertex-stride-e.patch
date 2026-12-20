@@ -1,0 +1,798 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: F18droid <r116.8@local>
+Date: Mon, 21 Dec 2026 12:00:00 +0800
+Subject: [PATCH] R116.7-D: combine #2772 inline sampler + vertex stride
+ experiments (SEMANTICS_VERSION 2473)
+
+---
+ .../src/canon/inline_sampler.rs               | 300 ++++++++++++++++++
+ crates/metal2vulkan-air/src/canon/mod.rs      |  10 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/error/mod.rs          |  12 +-
+ .../src/pipeline/compile/tests.rs             |   8 +-
+ .../src/pipeline/link/tests/render.rs         |  73 ++++-
+ .../metal2vulkan/src/pipeline/link/vertex.rs  |  29 +-
+ .../src/tests/engine_identity_render.rs       |  17 +-
+ .../src/tests/engine_uniform_varyings.rs      |  29 +-
+ .../src/tests/engine_vertex_variants.rs       |  12 +-
+ docs/REFUSALS.md                              |   4 +-
+ scripts/refusal-surface/reach.tsv             |   2 +-
+ 12 files changed, 433 insertions(+), 65 deletions(-)
+ create mode 100644 crates/metal2vulkan-air/src/canon/inline_sampler.rs
+
+diff --git a/crates/metal2vulkan-air/src/canon/inline_sampler.rs b/crates/metal2vulkan-air/src/canon/inline_sampler.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..61b68f6afaed76a471f8bec11ade5b993a486d3d
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/inline_sampler.rs
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Inline constexpr samplers made globals before anything reads them.
++//!
++//! Metal's frontend writes a `constexpr sampler` as a constant global listed in
++//! `!air.sampler_states`, except where a function's only use of it is a call's argument: there
++//! (the video-frame shaders of iOS apps) it passes the sampler's state word itself as a constant
++//! pointer, `inttoptr (i64 -9223372036854773175 to ptr addrspace(2))`, bit 63 set as in every
++//! one-word sampler state. Each such argument of a call becomes the address of a constant global
++//! holding the same word, one global per distinct word, and the global a static sampler of the
++//! entry, so everything after this sees only the listed form. A word that does not decode as a
++//! sampler state is left as written, for the later stages to refuse as before.
++
++use std::collections::btree_map::Entry;
++use std::collections::BTreeMap;
++
++use crate::abi::{SamplerState, StaticSampler};
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::ir::{
++    AddrSpace, CastOp, Const, ConstExpr, ConstId, Constant, Global, GlobalId, InstKind, Linkage,
++    ModuleParts, Type, Value,
++};
++
++/// Ledger bytes charged for one entry of a temporary map (a key, a value and the node's overhead).
++const ENTRY_BYTES: usize = 64;
++
++/// The bit a one-word sampler state sets and a decoded one ignores.
++const ONE_WORD: u64 = 1 << 63;
++
++/// Replace each call argument that is an inline sampler state word by the address of a global
++/// holding it, and return the static samplers those globals are, in the order of first use.
++pub(super) fn globalize(
++    parts: &mut ModuleParts,
++    m: &mut Meter,
++) -> Result<Vec<StaticSampler>, Error> {
++    // The call arguments to rewrite: each distinct constant is decoded once, and those that carry a
++    // sampler word are listed in the order of first use. The temporaries are charged to the ledger
++    // as they grow, and every instruction walked is a poll point.
++    let mut words: BTreeMap<ConstId, Option<u64>> = BTreeMap::new();
++    let mut order: Vec<ConstId> = Vec::new();
++    let mut charged = 0usize;
++    for f in parts.funcs.values() {
++        m.tick(1)?;
++        for inst in f.body.iter().flat_map(|b| b.insts.values()) {
++            m.tick(1)?;
++            let InstKind::Call(call) = &inst.kind else {
++                continue;
++            };
++            for arg in call.args.iter() {
++                let Value::Const(c) = arg else {
++                    continue;
++                };
++                if let Entry::Vacant(slot) = words.entry(*c) {
++                    m.charge(ENTRY_BYTES)?;
++                    charged += ENTRY_BYTES;
++                    let w = word(parts, *c);
++                    slot.insert(w);
++                    if w.is_some() {
++                        m.reserve(&mut order, 1)?;
++                        order.push(*c);
++                    }
++                }
++            }
++        }
++    }
++    if order.is_empty() {
++        m.release(charged);
++        return Ok(Vec::new());
++    }
++    // One global per distinct word, made in the order the arguments are met. Each of the maps
++    // below holds at most one entry per constant in `order`.
++    let i64t = parts.types.intern(Type::Int(64), m)?;
++    let mut globals: BTreeMap<u64, (GlobalId, SamplerState)> = BTreeMap::new();
++    let mut found = Vec::new();
++    let mut replace: BTreeMap<ConstId, ConstId> = BTreeMap::new();
++    // reserve() charges one ConstId per push, independent of Vec capacity.
++    let order_bytes = std::mem::size_of_val(order.as_slice());
++    for c in order {
++        m.tick(1)?;
++        m.charge(2 * ENTRY_BYTES)?;
++        charged += 2 * ENTRY_BYTES;
++        let Some(w) = words.get(&c).copied().flatten() else {
++            continue;
++        };
++        let Some(state) = SamplerState::from_words([w & !ONE_WORD, 0]) else {
++            continue;
++        };
++        let (global, _) = match globals.get(&w) {
++            Some(g) => *g,
++            None => {
++                let init = parts.consts.intern(
++                    Constant {
++                        ty: i64t,
++                        value: Const::Int(w),
++                    },
++                    m,
++                )?;
++                let name = parts
++                    .symbols
++                    .intern(format!("air.inline_sampler.{w:016x}").as_bytes(), m)?;
++                let global = parts.globals.push(
++                    Global {
++                        name,
++                        value_ty: i64t,
++                        space: AddrSpace::Constant,
++                        constant: true,
++                        init: Some(init),
++                        externally_initialized: false,
++                        thread_local: false,
++                        visibility: Default::default(),
++                        unnamed_addr: Default::default(),
++                        linkage: Linkage::Internal,
++                        align: None,
++                        section: None,
++                    },
++                    m,
++                )?;
++                globals.insert(w, (global, state));
++                found.push(StaticSampler { global, state });
++                (global, state)
++            }
++        };
++        let ty = parts
++            .consts
++            .get(c)
++            .map(|k| k.ty)
++            .ok_or_else(|| super::rewrite::invariant("a constant out of range"))?;
++        let addr = parts.consts.intern(
++            Constant {
++                ty,
++                value: Const::GlobalAddr(global),
++            },
++            m,
++        )?;
++        replace.insert(c, addr);
++    }
++    m.release(order_bytes);
++    for f in parts.funcs.values_mut() {
++        let Some(body) = f.body.as_mut() else {
++            continue;
++        };
++        for inst in body.insts.values_mut() {
++            m.tick(1)?;
++            if let InstKind::Call(call) = &mut inst.kind {
++                for arg in call.args.iter_mut() {
++                    if let Value::Const(c) = arg {
++                        if let Some(&to) = replace.get(c) {
++                            *c = to;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    m.release(charged);
++    Ok(found)
++}
++
++/// The state word of constant `c` when it is `inttoptr (i64 w to ptr addrspace(2))` with bit 63
++/// of `w` set.
++fn word(parts: &ModuleParts, c: ConstId) -> Option<u64> {
++    let k = parts.consts.get(c)?;
++    if !matches!(
++        parts.types.get(k.ty),
++        Some(Type::Ptr {
++            space: AddrSpace::Constant
++        })
++    ) {
++        return None;
++    }
++    let Const::Expr(ConstExpr::Cast {
++        op: CastOp::IntToPtr,
++        ops: [from],
++    }) = &k.value
++    else {
++        return None;
++    };
++    let from = parts.consts.get(*from)?;
++    match (parts.types.get(from.ty), &from.value) {
++        (Some(Type::Int(64)), Const::Int(w)) if w & ONE_WORD != 0 => Some(*w),
++        _ => None,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::abi::{AddressMode, Filter, MipFilter};
++    use crate::budget::Budget;
++
++    /// `k` calls `use(ptr addrspace(2) inttoptr (i64 w to ptr addrspace(2)))` twice, and `use`
++    /// with `other` once.
++    fn module(w: u64, other: u64) -> ModuleParts {
++        use crate::ir::build::ModuleBuilder;
++        use crate::ir::{Call, Callee, FastMath, TailKind};
++        let mut m = ModuleBuilder::new();
++        let void = m.void();
++        let i64t = m.int(64);
++        let cst = m.ptr(AddrSpace::Constant);
++        let use_ty = m.fn_ty(void, &[cst]);
++        let decl = m.declare("use", use_ty);
++        let kernel_ty = m.fn_ty(void, &[]);
++        let sampler = |m: &mut ModuleBuilder, w: u64| {
++            let word = m.constant(i64t, Const::Int(w));
++            Value::Const(m.constant(
++                cst,
++                Const::Expr(ConstExpr::Cast {
++                    op: CastOp::IntToPtr,
++                    ops: [word],
++                }),
++            ))
++        };
++        let args = [
++            sampler(&mut m, w),
++            sampler(&mut m, w),
++            sampler(&mut m, other),
++        ];
++        let mut f = m.define("k", kernel_ty);
++        for a in args {
++            f.push_void(InstKind::Call(Box::new(Call {
++                callee: Callee::Direct(decl),
++                args: Box::new([a]),
++                fmf: FastMath::NONE,
++                tail: TailKind::None,
++                attrs: None,
++                range: None,
++            })));
++        }
++        f.ret(None);
++        f.finish();
++        m.finish_parts().unwrap()
++    }
++
++    fn arguments(parts: &ModuleParts) -> Vec<Value> {
++        parts
++            .funcs
++            .values()
++            .filter_map(|f| f.body.as_ref())
++            .flat_map(|b| b.insts.values())
++            .filter_map(|i| match &i.kind {
++                InstKind::Call(c) => c.args.first().copied(),
++                _ => None,
++            })
++            .collect()
++    }
++
++    /// Two arguments of one inline word share a global; a word that is no sampler state stays.
++    #[test]
++    fn an_inline_sampler_word_becomes_a_listed_global() {
++        let mut parts = module(0x8000_0000_0000_0AC9, 0x8000_0000_0000_0007);
++        let mut m = Meter::new(&Budget::default());
++        let found = globalize(&mut parts, &mut m).unwrap();
++        // 0x...07 sets address mode 7, which decodes to nothing: left as written.
++        assert_eq!(found.len(), 1);
++        let g = found[0].global;
++        assert_eq!(found[0].state.mag_filter, Filter::Linear);
++        let global = parts.globals.get(g).unwrap();
++        assert!(global.constant && global.space == AddrSpace::Constant);
++        let args = arguments(&parts);
++        let addr = |v: Value| match v {
++            Value::Const(c) => parts.consts.get(c).map(|k| k.value.clone()),
++            _ => None,
++        };
++        assert_eq!(addr(args[0]), Some(Const::GlobalAddr(g)));
++        assert_eq!(addr(args[1]), Some(Const::GlobalAddr(g)));
++        assert!(matches!(addr(args[2]), Some(Const::Expr(_))));
++    }
++
++    #[test]
++    fn rejected_words_leave_the_temporary_ledger_unchanged() {
++        let invalid = 0x8000_0000_0000_0007;
++        let mut parts = module(invalid, invalid);
++        let mut m = Meter::new(&Budget::default());
++        m.charge(512).unwrap();
++        for _ in 0..2 {
++            assert!(globalize(&mut parts, &mut m).unwrap().is_empty());
++            assert_eq!(m.ledger(), 512);
++        }
++    }
++
++    /// A word without bit 63 is a pointer, not a state.
++    #[test]
++    fn a_pointer_constant_is_left_alone() {
++        let mut parts = module(0x0AC9, 0x0AC9);
++        let mut m = Meter::new(&Budget::default());
++        assert!(globalize(&mut parts, &mut m).unwrap().is_empty());
++    }
++
++    /// The word of the video-frame shaders' inline sampler: clamp to edge, linear, no mips.
++    #[test]
++    fn the_video_frame_sampler_word_decodes() {
++        let state = SamplerState::from_words([0x8000_0000_0000_0AC9 & !ONE_WORD, 0])
++            .expect("a sampler state");
++        assert_eq!(state.address_s, AddressMode::ClampToEdge);
++        assert_eq!(state.address_t, AddressMode::ClampToEdge);
++        assert_eq!(state.mag_filter, Filter::Linear);
++        assert_eq!(state.min_filter, Filter::Linear);
++        assert_eq!(state.mip_filter, MipFilter::None);
++    }
++}
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index 66f049cc9a49ac35f162b27d080ad8b6f6d2598b..a07d6d39f2c6262176df1645983152fc3379f121 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -133,6 +133,7 @@ mod generic;
+ mod global_binding;
+ mod global_builtin;
+ mod inline;
++mod inline_sampler;
+ mod interface;
+ mod legacy_matrix;
+ mod link;
+@@ -505,6 +506,8 @@ pub fn specialize_dynamic(
+         abi.reaches_function_tables(ep),
+         m,
+     )?;
++    // A sampler a call takes as its state word becomes a listed constexpr sampler.
++    let inline_samplers = inline_sampler::globalize(&mut parts, m)?;
+     fc::bind(
+         &parts.types,
+         &mut parts.consts,
+@@ -867,7 +870,12 @@ pub fn specialize_dynamic(
+     let kept = |&StaticSampler { global, state }: &StaticSampler| {
+         Some((pruned.gmap.get(global.index()).copied().flatten()?, state))
+     };
+-    let mut static_samplers: Vec<_> = abi.static_samplers.iter().filter_map(kept).collect();
++    let mut static_samplers: Vec<_> = abi
++        .static_samplers
++        .iter()
++        .chain(&inline_samplers)
++        .filter_map(kept)
++        .collect();
+     // A function a table can hold is numbered whole, what the entry reaches of it or not; a
+     // private function's or a library symbol's as far as the entry reaches it, as the stage's
+     // own (Metal numbers none of a private function whose call a function constant removed).
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index a70792dc6b0dc6e785bdf7a9c3538794ca0c6cdd..011e68b3bdba220a10f024eea57e33aa3b53b2b1 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2470;
++pub const SEMANTICS_VERSION: u32 = 2473;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
+index 0c364de624cb607fac09d377da8a4261ac8e0a72..9f4294b5a3aaf1151f9972fe30db32cd858c3caa 100644
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -841,13 +841,13 @@ pub enum Feature {
+     /// `supportsNonZeroFirstInstance`, as a Metal draw may carry a base instance. The refusal
+     /// names the feature, else the limit, the profile lacks.
+     VertexStepRate,
+-    /// A vertex attribute whose layout fixed-function input cannot fetch, on a profile that fetches
+-    /// every attribute in fixed function (the identity domains, where the pulled fetch is not
+-    /// taken): an offset or static stride that is not a multiple of the format's component size
+-    /// (Metal takes any byte multiple), an offset or stride past `maxVertexInputAttributeOffset` or
+-    /// `maxVertexInputBindingStride`, more attributes or layouts than `maxVertexInputAttributes` or
++    /// More fixed-function vertex attributes or bindings than `maxVertexInputAttributes` or
+     /// `maxVertexInputBindings`, or an attribute that ends past its layout's static stride where
+-    /// the strides are dynamic state.
++    /// the strides are dynamic state, on a profile that fetches every attribute in fixed function
++    /// (the identity domains, where the pulled fetch is not taken for a layout that fits). An
++    /// offset or stride past `maxVertexInputAttributeOffset` or `maxVertexInputBindingStride`, or
++    /// one that is not a multiple of the format's component size (Metal takes any byte
++    /// multiple), is no refusal: the attribute is pulled from the buffer's device address.
+     VertexInputLayout,
+ 
+     // ---- the refused families, not implemented yet ----
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 5343b6a18af451dd684f4f06bf260d4ce0eebadf..c8ed5a530b0ac810ba71f3f596504cabc43c7c8e 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -2406,7 +2406,7 @@ fn linked_functions_decode_once_per_module_and_defer_their_errors() {
+ /// a device without the subset neither lists nor needs them. Where the subset withholds one, the
+ /// requirements never name it (the blend under an empty mask is dropped, a per-bind stride left
+ /// to the binder), so they stay within the profile, and a static stride's attribute past its
+-/// stride is refused (`VertexInputLayout`). The pipelines compile under the identity domains, the
++/// stride is pulled. The pipelines compile under the identity domains, the
+ /// runtime's, the only ones where an attribute is fetched in fixed function.
+ #[test]
+ fn a_render_pipeline_requires_the_portability_features_it_uses() {
+@@ -2481,10 +2481,8 @@ fn a_render_pipeline_requires_the_portability_features_it_uses() {
+     assert!(features.contains(&beyond) && fixed(&vi));
+     let (features, vi) = compile(&lavapipe, &d).expect("lavapipe");
+     assert!(!features.contains(&beyond) && fixed(&vi));
+-    assert!(matches!(
+-        compile(&without(beyond), &d),
+-        Err(Error::Unsupported(u)) if u.feature == Feature::VertexInputLayout
+-    ));
++    let (features, vi) = compile(&without(beyond), &d).expect("withheld");
++    assert!(!features.contains(&beyond) && !fixed(&vi));
+ 
+     // A per-bind stride is the bind's: the pipeline relies on the feature where the device has
+     // it, and where the subset withholds it the binder pulls a stride below the attribute's end,
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests/render.rs b/crates/metal2vulkan/src/pipeline/link/tests/render.rs
+index 2d20f5ea987fbf5ec54d3c670c826c2deeeac515..55912ac71dc95cdc3edd16bd8378b7bd5c227f2b 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests/render.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests/render.rs
+@@ -725,10 +725,10 @@ fn the_format_class_must_match_the_declared_type() {
+ 
+ /// Metal allows any byte offset and stride on Apple5 and later; Vulkan's fixed-function
+ /// attribute address must be a multiple of the component size (the whole size of a packed
+-/// format). An attribute whose offset or static stride is not is refused (`VertexInputLayout`). A
++/// format). An attribute whose offset or static stride is not is pulled from the buffer's address instead. A
+ /// per-bind stride is the binder's runtime fact and does not decide the projection.
+ #[test]
+-fn unaligned_attributes_are_refused() {
++fn unaligned_attributes_are_pulled() {
+     let p = profile("moltenvk-m3");
+     let cases = [
+         // (format, offset, stride, aligned)
+@@ -782,19 +782,62 @@ fn unaligned_attributes_are_refused() {
+                 Ok(VertexFetch::FixedFunction),
+                 "{what}"
+             ),
+-            (false, true) => assert!(layout_refused(&got), "{what}"),
++            (false, true) => assert!(
++                matches!(
++                    got.as_ref().map(|proj| &proj.attributes[&0]),
++                    Ok(VertexFetch::Pulled { .. })
++                ),
++                "{what}"
++            ),
+         }
+     }
+ }
+ 
++/// An attribute whose offset passes `maxVertexInputAttributeOffset`, or whose layout's stride
++/// passes `maxVertexInputBindingStride`, is pulled (the TikTok `main0` pipelines: stride 4096 on a
++/// device whose limit is 2048); within the limits it stays fixed function.
++#[test]
++fn attributes_past_the_offset_or_stride_limits_are_pulled() {
++    let p = profile("lavapipe");
++    let l = &p.fields().limits;
++    let (max_off, max_stride) = (
++        l.max_vertex_input_attribute_offset,
++        l.max_vertex_input_binding_stride,
++    );
++    let fetch = |offset: u32, stride: u32| {
++        let mut d = VertexDescriptor::new();
++        d.layouts
++            .insert(30, VertexBufferLayoutDescriptor::new(Some(stride)));
++        d.attributes.insert(
++            0,
++            VertexAttributeDescriptor::new(VertexFormat::Float2, offset, 30),
++        );
++        vertex::vertex_fetch_projection(Some(&d), &floats(&[0]), &p).map(|proj| proj.attributes[&0])
++    };
++    assert_eq!(fetch(0, max_stride), Ok(VertexFetch::FixedFunction));
++    assert!(matches!(
++        fetch(0, max_stride + 4),
++        Ok(VertexFetch::Pulled {
++            buffer_index: 30,
++            offset: 0,
++            ..
++        })
++    ));
++    let top = max_off & !3;
++    assert_eq!(fetch(top, max_stride), Ok(VertexFetch::FixedFunction));
++    assert!(matches!(
++        fetch(top + 4, max_stride),
++        Ok(VertexFetch::Pulled { .. })
++    ));
++}
++
+ /// On a portability-subset device a static stride must be a multiple of
+ /// `minVertexInputBindingStrideAlignment` and at least as large
+-/// (`VUID-VkVertexInputBindingDescription-stride-04456`): a layout that is not is refused
+-/// (`VertexInputLayout`).
+-/// MoltenVK's committed capture reports 1, so there only a zero stride is refused; a device
++/// (`VUID-VkVertexInputBindingDescription-stride-04456`): a layout that is not is pulled.
++/// MoltenVK's committed capture reports 1, so there only a zero stride is pulled; a device
+ /// without the rule keeps a zero stride fixed function.
+ #[test]
+-fn portability_stride_alignment_refuses_static_strides() {
++fn portability_stride_alignment_pulls_static_strides() {
+     let fetch = |p: &DeviceProfile, stride: u32| {
+         let mut d = VertexDescriptor::new();
+         d.layouts
+@@ -807,6 +850,7 @@ fn portability_stride_alignment_refuses_static_strides() {
+             .map(|proj| proj.attributes[&0])
+     };
+     let fixed = Ok(VertexFetch::FixedFunction);
++    let pulled = |r: &Result<VertexFetch, Error>| matches!(r, Ok(VertexFetch::Pulled { .. }));
+     let mvk = profile("moltenvk-m3");
+     assert_eq!(
+         mvk.fields()
+@@ -816,12 +860,12 @@ fn portability_stride_alignment_refuses_static_strides() {
+     );
+     assert_eq!(fetch(&mvk, 4), fixed);
+     assert_eq!(fetch(&mvk, 5), fixed);
+-    assert!(layout_refused(&fetch(&mvk, 0)));
++    assert!(pulled(&fetch(&mvk, 0)));
+     let mut four = mvk.clone();
+     four.edit(|x| x.limits.min_vertex_input_binding_stride_alignment = Some(4));
+     assert_eq!(fetch(&four, 8), fixed);
+-    assert!(layout_refused(&fetch(&four, 6)));
+-    assert!(layout_refused(&fetch(&four, 2)));
++    assert!(pulled(&fetch(&four, 6)));
++    assert!(pulled(&fetch(&four, 2)));
+     let lavapipe = profile("lavapipe");
+     assert_eq!(fetch(&lavapipe, 0), fixed);
+     assert_eq!(fetch(&lavapipe, 6), fixed);
+@@ -830,10 +874,10 @@ fn portability_stride_alignment_refuses_static_strides() {
+ /// On a portability-subset device without `vertexAttributeAccessBeyondStride` an attribute must
+ /// end within its binding's stride
+ /// (`VUID-VkVertexInputAttributeDescription-vertexAttributeAccessBeyondStride-04457`): one whose
+-/// static stride it passes is refused (`VertexInputLayout`). MoltenVK's capture has the feature,
++/// static stride it passes is pulled. MoltenVK's capture has the feature,
+ /// which keeps it fixed function, as does a device without the subset.
+ #[test]
+-fn the_portability_subset_refuses_attributes_past_their_stride() {
++fn the_portability_subset_pulls_attributes_past_their_stride() {
+     let fetch = |p: &DeviceProfile, stride: u32| {
+         let mut d = VertexDescriptor::new();
+         d.layouts
+@@ -854,7 +898,10 @@ fn the_portability_subset_refuses_attributes_past_their_stride() {
+     withheld.edit(|x| {
+         x.enabled.features.remove(&beyond);
+     });
+-    assert!(layout_refused(&fetch(&withheld, 16)));
++    assert!(matches!(
++        fetch(&withheld, 16),
++        Ok(VertexFetch::Pulled { .. })
++    ));
+     assert_eq!(fetch(&withheld, 24), fixed);
+     assert_eq!(fetch(&profile("lavapipe"), 16), fixed);
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/link/vertex.rs b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+index 4637a308bec4ddefa8b912b35e159696b3cbd9ac..21be4b12413b4b2da7578010c880846ae52c3272 100644
+--- a/crates/metal2vulkan/src/pipeline/link/vertex.rs
++++ b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+@@ -26,16 +26,19 @@
+ //!    is what makes those the same bytes for every draw. Items 3, 4 and 6 read the stride the binding
+ //!    carries and not the layout's, so such a binding meets their limits as a stride of 0 does --
+ //!    including the portability subset's, which a stride of 0 fails, so the constant step is
+-//!    refused there;
++//!    pulled there;
+ //! 3. **alignment**: Metal lets a stride and an attribute offset be any byte multiple on Apple5 and
+ //!    later, while Vulkan's fixed-function attribute address must be a multiple of the format's
+ //!    component size (of the whole format for a packed one). A fixed-function attribute whose
+-//!    offset or static binding stride is not such a multiple is refused, and so is one whose static
+-//!    stride breaks the portability subset's rule (a multiple of
++//!    offset or static binding stride is not such a multiple is **pulled** (item 4), and so is one
++//!    whose static stride breaks the portability subset's rule (a multiple of
+ //!    `minVertexInputBindingStrideAlignment` and at least as large), or that ends past its static
+ //!    stride where the subset withholds `vertexAttributeAccessBeyondStride`;
+ //! 4. a fixed-function attribute whose offset or binding stride exceeds
+-//!    `maxVertexInputAttributeOffset` / `maxVertexInputBindingStride` is refused, naming the limit;
++//!    `maxVertexInputAttributeOffset` / `maxVertexInputBindingStride` is **pulled** (read through
++//!    the buffer's device address, as item 7 does), as is an item 3 case. The pulled form needs
++//!    only device addresses and 64-bit integers, which every device has (`identity_domains`), so
++//!    these no longer refuse;
+ //! 5. fixed-function attributes past `maxVertexInputAttributes`, or their layouts past
+ //!    `maxVertexInputBindings`, are refused, naming the limit. Locations are dense in attribute
+ //!    order, so an attribute's index itself is never a limit;
+@@ -53,8 +56,8 @@
+ //!    input would fetch at the stream position, where the function reads the vertex its index
+ //!    names, and a command binds its vertex buffers by address alone.
+ //!
+-//! Items 2 to 6 pull nothing: item 2's cases are `metal::vertex::attribute_fetch`'s refusals, and
+-//! items 3 to 6 refuse as `Feature::VertexInputLayout`. What item 7 pulls is read through
++//! Items 2, 5 and 6 pull nothing: item 2's cases are `metal::vertex::attribute_fetch`'s refusals,
++//! and items 5 and 6 refuse as `Feature::VertexInputLayout`. What items 3, 4 and 7 pull is read through
+ //! the source buffer's device address, as every slot is read, at the layout's pushed stride
+ //! (`PushField::VertexBufferStride`).
+ //!
+@@ -234,12 +237,14 @@ fn resolve<'a>(
+                 )
+             })
+         });
+-        if let Some(limit) = limit {
+-            return Err(Unsupported::needs(Feature::VertexInputLayout, limit).into());
+-        }
+-        if unaligned {
+-            return Err(Unsupported::not_implemented(Feature::VertexInputLayout).into());
+-        }
++        // What fixed function cannot take (a limit or the alignment) is pulled from the buffer's
++        // device address instead (item 3): the device always has addresses and 64-bit integers
++        // (`identity_domains`), so the pulled form needs nothing more.
++        let fetch = if limit.is_some() || unaligned {
++            AttributeFetch::Pulled
++        } else {
++            fetch
++        };
+         out.insert(
+             a,
+             Resolved {
+diff --git a/crates/metal2vulkan/src/tests/engine_identity_render.rs b/crates/metal2vulkan/src/tests/engine_identity_render.rs
+index 37da6b4a6d12ff0ea188c1ed45d9fd76659a8735..25d3f7b7f10a6985c99db0ea532d2e331238f2da 100644
+--- a/crates/metal2vulkan/src/tests/engine_identity_render.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity_render.rs
+@@ -439,8 +439,8 @@ fn from_queries_divides_an_instance_step_where_the_divisor_feature_is_enabled()
+ /// `vertexAttributeInstanceRateDivisor` and without `supportsNonZeroFirstInstance`, `ima_vertex`'s
+ /// mark layout at the constant step links to that binding, both modules L3-valid. On the
+ /// portability subset of `moltenvk-m3`, whose `minVertexInputBindingStrideAlignment` of 1 makes a
+-/// stride of 0 illegal (`VUID-VkVertexInputBindingDescription-stride-04456`), it is refused as
+-/// `Unsupported{VertexInputLayout}`. Before the vertex-rate form both were
++/// stride of 0 illegal (`VUID-VkVertexInputBindingDescription-stride-04456`), it pulls the
++/// constant step's attribute instead of refusing it. Before the vertex-rate form both were
+ /// `Unsupported{VertexStepRate}`, needing the divisor.
+ #[test]
+ fn from_queries_fetches_a_constant_step_at_vertex_rate_with_stride_zero() {
+@@ -481,12 +481,13 @@ fn from_queries_fetches_a_constant_step_at_vertex_rate_with_stride_zero() {
+             .unwrap_or_else(|e| panic!("lavapipe: {:?}: {e}", stage.stage));
+     }
+     let portable = fixed_function_device("moltenvk-m3");
+-    match portable.compile_render_pipeline(&d, &Budget::standard()) {
+-        Err(Error::Unsupported(u)) => {
+-            assert_eq!(u.feature, Feature::VertexInputLayout, "moltenvk-m3: {u:?}")
+-        }
+-        other => panic!("moltenvk-m3: {:?}", other.map(|_| "compiled")),
+-    }
++    let p = (portable.compile_render_pipeline(&d, &Budget::standard()))
++        .unwrap_or_else(|e| panic!("moltenvk-m3: {e:?}"));
++    assert!(
++        (p.vertex_input.pulled.iter())
++            .any(|a| a.buffer_index == 1 && a.step_function == VertexStepFunction::Constant),
++        "moltenvk-m3: the constant step is pulled"
++    );
+ }
+ 
+ /// Under the identity domains with no buffer robustness, the de-indexed form's key, whose fragment
+diff --git a/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs b/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs
+index 8fb2057482ba82d6eefb53cbb9de734c49936ccd..429811ff29a3f9f39a80f372040b94061e05913f 100644
+--- a/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs
++++ b/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs
+@@ -27,7 +27,7 @@ use std::path::Path;
+ use crate::budget::Budget;
+ use crate::cache::VariantKey;
+ use crate::device::{Device, DeviceDescription};
+-use crate::error::{DescriptorError, Error, Feature, RuntimeInput};
++use crate::error::{DescriptorError, Error, RuntimeInput};
+ use crate::library::Library;
+ use crate::metal::{PixelFormat, VertexFormat, VertexStepFunction};
+ use crate::pipeline::descriptor::{
+@@ -253,16 +253,16 @@ fn fixed_function(inputs: &LoweringInputs) -> bool {
+ /// them flat, where its key and the compiled pipeline's agree. A fixed-function attribute
+ /// stepped per instance or at a constant step is in the vertex function's key exactly where it
+ /// makes a varying alike; a pulled one is not, because its element index is already a constant in
+-/// the shader. `moltenvk-m3` refuses the constant step's vertex input
+-/// (`Feature::VertexInputLayout`, not implemented), the answer a guest meets there; every other
+-/// cell makes its key and pipeline.
++/// the shader. `moltenvk-m3` pulls the constant step's attribute (a stride of 0 breaks the
++/// portability subset's stride rule), where every other cell fetches it in fixed function; every
++/// cell makes its key and pipeline, and is compiled and linked.
+ #[test]
+ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex() {
+     let Some(bc) = module() else {
+         return;
+     };
+     let budget = Budget::standard();
+-    let mut refused = Vec::new();
++    let mut pulled = Vec::new();
+     for stem in [
+         "nvidia-rtx5080-laptop",
+         "amd-780m-radv",
+@@ -283,13 +283,22 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
+                 match dev.render_variant_key(&d, &VariantKey::new(), &budget, &StageEntries::new())
+                 {
+                     Ok(k) => k,
+-                    Err(Error::Unsupported(u)) if u.feature == Feature::VertexInputLayout => {
+-                        refused.push(what);
+-                        continue;
+-                    }
+                     Err(e) => panic!("{what}: {e}"),
+                 };
+             let vertex_inputs = k.vertex_inputs.clone().expect("vertex inputs");
++            if !fixed_function(&vertex_inputs) {
++                pulled.push(what.clone());
++                assert!(
++                    matches!(
++                        vertex_inputs
++                            .vertex_fetch
++                            .as_ref()
++                            .and_then(|p| p.attributes.get(&0)),
++                        Some(VertexFetch::Pulled { .. })
++                    ),
++                    "{what}"
++                );
++            }
+             // A constant step makes an attribute alike at every vertex as a per-instance step
+             // does, so both are listed where the device fetches them in fixed function.
+             let instanced = stepped && fixed_function(&vertex_inputs);
+@@ -382,7 +391,7 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
+         }
+     }
+     assert_eq!(
+-        refused,
++        pulled,
+         ["moltenvk-m3 Constant at 1", "moltenvk-m3 Constant at 4"]
+     );
+ }
+diff --git a/crates/metal2vulkan/src/tests/engine_vertex_variants.rs b/crates/metal2vulkan/src/tests/engine_vertex_variants.rs
+index 12506b843c7bd494dea9e1f6c5078afb31eff6fd..9eacd6d0f31b67cdccb997427a042c7be97a85bb 100644
+--- a/crates/metal2vulkan/src/tests/engine_vertex_variants.rs
++++ b/crates/metal2vulkan/src/tests/engine_vertex_variants.rs
+@@ -27,8 +27,8 @@
+ //!   vertex-rate binding of stride 0 (`metal::vertex::attribute_fetch`,
+ //!   `link::vertex::binding_stride`), which is `VertexAttribute` and `VertexBinding` state and
+ //!   names no instruction, so a constant-step sweep of the integer formats costs exactly what the
+-//!   per-vertex sweep costs. The portability subset's stride rule refuses that binding
+-//!   (`Feature::VertexInputLayout`) on `moltenvk-m3`.
++//!   per-vertex sweep costs. The portability subset's stride rule pulls that binding's
++//!   attributes on `moltenvk-m3`.
+ //!
+ //! Counts, not times: a count is the same on a loaded host as on a quiet one. No GPU is used, and
+ //! `llvm-as` assembles the fixture, so a missing tool skips visibly.
+@@ -399,8 +399,8 @@ fn a_pipeline_notes_what_the_device_converts_from_one_translation() {
+ 
+ /// `integer-vertex-attributes`' own sweep on its venue: sixteen unnormalized 8- and 16-bit integer
+ /// formats, two entry points and two step functions. All sixteen formats of a per-vertex creation
+-/// share one module an entry, and the constant step's binding, of stride 0, is refused by the
+-/// portability subset's stride rule. On a native driver the whole sweep is two modules
++/// share one module an entry, and the constant step's binding, of stride 0, is pulled (the
++/// portability subset's stride rule). On a native driver the whole sweep is two modules
+ /// (`the_integer_attribute_sweep_compiles_two_modules_where_the_constant_step_is_fixed_function`).
+ #[test]
+ fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_device() {
+@@ -435,9 +435,9 @@ fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_dev
+                     Ok(proj) if step == VertexStepFunction::PerVertex => {
+                         fixed.insert(words(&bc, &p, entry, &proj));
+                     }
+-                    Err(Error::Unsupported(u))
++                    Ok(proj)
+                         if step == VertexStepFunction::Constant
+-                            && u.feature == Feature::VertexInputLayout =>
++                            && matches!(proj.attributes[&0], VertexFetch::Pulled { .. }) =>
+                     {
+                         refused += 1
+                     }
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index 6a687a73166c0ac1629b7c3aa70f6921dfbc5271..739854173086d977ab1ecf05e910070c0a225c41 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -118,7 +118,7 @@ Columns:
+ | `InterfaceComponents` | Too many interface components or locations | devices short of a device limit the site names; devices without VkLimit::MaxColorAttachments; devices without VkLimit::MaxVertexInputAttributes | `device` | 4: `crates/metal2vulkan/src/pipeline/link/graphics.rs (graphics_state)`, `crates/metal2vulkan/src/pipeline/link/graphics.rs (second_planes)` (+2) | `rare`: too many varyings or attachments for a device |
+ | `UnmatchedVarying` | A fragment input without a vertex or mesh output of its key and type | every device (no Vulkan mechanism); every device (not implemented) | `ours` | 2: `crates/metal2vulkan/src/pipeline/link/varyings.rs (unmatched, 2 sites)` | `rare`: a varying read wider than written behind a vertex function compiled alone, or at another component count behind a mesh function, under agx.allow_mismatched_component_counts as 1 (seen in modules Apple's Metal shader converter wrote); otherwise a Metal link error, measured on the M3 Max (conformance case unmatched-varyings), whose Error::basis is MetalMeasured |
+ | `VertexStepRate` | A vertex buffer layout stepped per instance at a rate above 1, on a profile that fetches every attribute in fixed function (the identity domains,... | devices without a capability the site computes (`needs`) | `device` | 1: `crates/metal2vulkan/src/metal/vertex.rs (divided)` | `app`: instanced vertex layouts stepped at a rate above 1 |
+-| `VertexInputLayout` | A vertex attribute whose layout fixed-function input cannot fetch, on a profile that fetches every attribute in fixed function (the identity... | devices without a capability the site computes (`limit`); every device (not implemented) | `ours` | 4: `crates/metal2vulkan/src/pipeline/link/vertex.rs (resolve, 4 sites)` | `rare`: vertex offsets or strides off their format's alignment, or past a device's limits |
++| `VertexInputLayout` | More fixed-function vertex attributes or bindings than `maxVertexInputAttributes` or `maxVertexInputBindings`, or an attribute that ends past its... | devices without a capability the site computes (`limit`); every device (not implemented) | `ours` | 2: `crates/metal2vulkan/src/pipeline/link/vertex.rs (resolve, 2 sites)` | `rare`: more vertex attributes or bindings than a device's limits, or an attribute ending past a dynamic stride |
+ | `Tessellation` | Tessellation | devices without VkFeature::TessellationShader; devices without VkLimit::MaxTessellationGenerationLevel; every device (not implemented) | `ours` | 5: `crates/metal2vulkan-air/src/canon/mod.rs (post_check, 2 sites)`, `crates/metal2vulkan/src/error/mod.rs (tessellation)` (+2) | `rare`: tessellation |
+ | `MeshShading` |  | devices short of a device limit the site names; devices without VkLimit::MaxTaskPayloadSize; devices without a capability the site computes (`missing`); every device (not implemented) | `ours` | 4: `crates/metal2vulkan/src/lower/mesh/mod.rs (check_payload)`, `crates/metal2vulkan/src/lower/mesh/mod.rs (plan_entry, 2 sites)` (+1) | `rare`: mesh pipelines |
+ | `TileShading` |  | every device (not implemented) | `ours` | 4: `crates/metal2vulkan/src/lower/access/tile.rs (not_implemented)`, `crates/metal2vulkan/src/lower/sync/barrier.rs (tile_shading)` (+2) | `rare`: tile shaders (Apple GPU families) |
+@@ -453,7 +453,7 @@ Each refusal's sites, with the function that builds it.
+ - `feature::InterfaceComponents`: `crates/metal2vulkan/src/pipeline/link/graphics.rs (graphics_state)`; `crates/metal2vulkan/src/pipeline/link/graphics.rs (second_planes)`; `crates/metal2vulkan/src/pipeline/link/varyings.rs (assign)`; `crates/metal2vulkan/src/pipeline/link/varyings.rs (limit_error)`
+ - `feature::UnmatchedVarying`: `crates/metal2vulkan/src/pipeline/link/varyings.rs (unmatched, 2 sites)`
+ - `feature::VertexStepRate`: `crates/metal2vulkan/src/metal/vertex.rs (divided)`
+-- `feature::VertexInputLayout`: `crates/metal2vulkan/src/pipeline/link/vertex.rs (resolve, 4 sites)`
++- `feature::VertexInputLayout`: `crates/metal2vulkan/src/pipeline/link/vertex.rs (resolve, 2 sites)`
+ - `feature::Tessellation`: `crates/metal2vulkan-air/src/canon/mod.rs (post_check, 2 sites)`; `crates/metal2vulkan/src/error/mod.rs (tessellation)`; `crates/metal2vulkan/src/lower/tessellation/mod.rs (plan_entry)`; `crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs (control_plan)`
+ - `feature::MeshShading`: `crates/metal2vulkan/src/lower/mesh/mod.rs (check_payload)`; `crates/metal2vulkan/src/lower/mesh/mod.rs (plan_entry, 2 sites)`; `crates/metal2vulkan/src/memory/plan.rs (reprs)`
+ - `feature::TileShading`: `crates/metal2vulkan/src/lower/access/tile.rs (not_implemented)`; `crates/metal2vulkan/src/lower/sync/barrier.rs (tile_shading)`; `crates/metal2vulkan/src/memory/plan.rs (reprs)`; `crates/metal2vulkan/src/pipeline/compile/api.rs (tile_pipeline)`
+diff --git a/scripts/refusal-surface/reach.tsv b/scripts/refusal-surface/reach.tsv
+index a42c00f405f1122b6534a7e875c287d78451dd7a..ee84493debe5f9cf3f5568e079c68a8dd25f9b59 100644
+--- a/scripts/refusal-surface/reach.tsv
++++ b/scripts/refusal-surface/reach.tsv
+@@ -68,7 +68,7 @@ feature	PixelCoverageAtSampleRate	rare	coverage read at sample rate
+ feature	InterfaceComponents	rare	too many varyings or attachments for a device
+ feature	UnmatchedVarying	rare	a varying read wider than written behind a vertex function compiled alone, or at another component count behind a mesh function, under agx.allow_mismatched_component_counts as 1 (seen in modules Apple's Metal shader converter wrote); otherwise a Metal link error, measured on the M3 Max (conformance case unmatched-varyings), whose Error::basis is MetalMeasured
+ feature	VertexStepRate	app	instanced vertex layouts stepped at a rate above 1
+-feature	VertexInputLayout	rare	vertex offsets or strides off their format's alignment, or past a device's limits
++feature	VertexInputLayout	rare	more vertex attributes or bindings than a device's limits, or an attribute ending past a dynamic stride
+ feature	Tessellation	rare	tessellation
+ feature	MeshShading	rare	mesh pipelines
+ feature	TileShading	rare	tile shaders (Apple GPU families)

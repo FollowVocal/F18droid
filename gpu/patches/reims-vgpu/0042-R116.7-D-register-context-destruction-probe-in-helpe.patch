@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: F18droid <r116.8@local>
+Date: Mon, 21 Dec 2026 12:00:00 +0800
+Subject: [PATCH] R116.7-D: register context-destruction probe in helper frame
+
+---
+ guest/bundle/tests/shell_tests.mm | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index e85c7424550be79609df154b58c1856efc2c9f48..717710783fd207f93d8471119c870ef9ea08fca2 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -14917,6 +14917,16 @@ void test_uncompleted_buffer_releases()
+ 
+ static std::atomic<int> g_globalHandlerRuns{0};
+ 
++__attribute__((noinline)) static void addCompletedHandlerWithProbe(id<MTLCommandBuffer> cb,
++                                                                   std::atomic<int> *destroyed)
++{
++	RgfxHandlerLifetimeProbe *probe = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:destroyed];
++	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++		(void)probe;
++		(void)done;
++	}];
++}
++
+ __attribute__((noinline)) static void addStackCompletedHandler(id<MTLCommandBuffer> cb,
+                                                               std::atomic<int> *runs,
+                                                               std::atomic<int> *destroyed,
+@@ -15061,14 +15071,9 @@ void test_handler_blocks_lifecycle_and_reentrancy()
+ 		QueueFixture h;
+ 		auto reader = [h.queue sharedReplyReader];
+ 		id<MTLCommandBuffer> abandoned = [h.queue commandBuffer];
+-		RgfxHandlerLifetimeProbe *pa = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:&abortedDestroyed];
+-		[abandoned addCompletedHandler:^(id<MTLCommandBuffer> d) {
+-			(void)pa;
+-			(void)d;
+-		}];
++		addCompletedHandlerWithProbe(abandoned, &abortedDestroyed);
+ 		[abandoned commit];
+ 		(void)h.nextSeqno();
+-		pa = nil;
+ 		reader->stop();
+ 		reader->pump();
+ 		[abandoned waitUntilCompleted];

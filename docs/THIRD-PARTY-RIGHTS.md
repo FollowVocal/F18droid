@@ -1,7 +1,8 @@
 # Third-Party Rights Review — F18droid v0.1.0 Alpha 1 Public Source
 
 This document records the file-level review for the public source release, reusing the
-R115-FINAL audit and applying the owner's clarifications. It distinguishes **copyright
+R115-FINAL and R116.5 public-source audits and applying the owner's clarifications for
+R116.8. It distinguishes **copyright
 licensing**, **trademark/graphics rights**, and **line items requiring legal review**. It
 does not provide a legal opinion and does not invent authorization conclusions.
 
@@ -91,7 +92,7 @@ cleared for public distribution.
 
 ## 3. Historical activation / compatibility code
 
-**Files identified in the inherited tree (present in R116.5):**
+**Files identified in the inherited tree (present in R116.8):**
 
 - `tools/fwprep/registry.go` lines ~218–233: device-tree fuse/MobileGestalt values
   including `certificate-production-status`, `effective-production-status-*`; comment says
@@ -143,29 +144,49 @@ No standalone `hacktivation`/`activation` patch file or secret credential was fo
 
 ## 4. Other components and notices
 
-- **metal2vulkan**: GPL-2.0-or-later OR LGPL-3.0-or-later; full R116.5 source snapshot
-  `third_party/metal2vulkan/` (`a1ab39e5d`), patch series `gpu/patches/metal2vulkan/`
-  (52 patches), license texts `licenses/metal2vulkan/`.
-- **reims-vgpu**: GPL-2.0-or-later OR LGPL-3.0-or-later; exact R116.5 source snapshot
-  `third_party/reims-vgpu/` (`f009ca7`), prepare/patches `gpu/patches/reims-vgpu/`
-  (prepare + 30 patches), license texts `licenses/reims-vgpu/` and
-  `third_party/reims-vgpu/LICENSES/`.
-- **Go standard library/modules**: license notices from the R116.5 APK build are in
-  `licenses/GO-NOTICES.txt`; versions pinned in `tools/fwprep/go.mod` / `go.sum`.
-- **Rust crates**: versions pinned in the two `Cargo.lock` files; SPDX inventory in
-  `licenses/RUST-CRATES.md`; crate license texts accompany the unmodified crates fetched
-  by `cargo fetch`. No vendored Rust crate source is claimed; only lockfiles and the
-  project's own Rust workspace sources are included.
-- **libadrenotools / Mesa**: optional pins in `gpu/sources.lock`; not included in the
-  R116.5 APK and not vendored; if distributed later, include their source/license texts.
-- **Apple/Google/upstream trademarks**: no affiliation/endorsement; `LICENSE` and
-  `TRADEMARKS.md` retained.
+- **metal2vulkan**: GPL-2.0-or-later OR LGPL-3.0-or-later; full R116.8 source snapshot
+  `third_party/metal2vulkan/` (`853d7dab1`), patch series
+  `gpu/patches/metal2vulkan/` (58 patches on upstream `ea3ae5c`), pinned
+  `Cargo.lock`; license texts `licenses/metal2vulkan/` and upstream LICENSE files.
+- **reims-vgpu**: GPL-2.0-or-later OR LGPL-3.0-or-later; exact R116.8 source snapshot
+  `third_party/reims-vgpu/` (`06040cfa5`), prepare/patches
+  `gpu/patches/reims-vgpu/` (prepare + 42 patches on upstream `abc5591f`), pinned
+  `Cargo.lock`; license texts `licenses/reims-vgpu/` and
+  `third_party/reims-vgpu/LICENSES/`; `vendor/qemu` remains at pinned submodule content
+  `cb715e98`.
+- **libadrenotools**: BSD-2-Clause; full source snapshot `third_party/libadrenotools/`
+  (`8fae8ce25`), license `licenses/libadrenotools/LICENSE` (BSD-2-Clause text; copyright
+  and license retained). Used by the R116.8 Vulkan Adapter loader/hook components.
+- **linkernsbypass**: BSD-2-Clause; source is the materialized submodule under
+  `third_party/libadrenotools/lib/linkernsbypass/` (`aa3975893`), license
+  `licenses/linkernsbypass/LICENSE` (BSD-2-Clause text; copyright and license retained).
+  No empty submodule is left in the public source tree.
+- **Go standard library/modules**: license notices in `licenses/GO-NOTICES.txt`
+  (captured from a prior R116.5 build; Go module pins unchanged since R114; R116.8
+  source sync did not change Go modules); versions pinned in `tools/fwprep/go.mod` /
+  `go.sum`.
+- **Rust crates**: versions pinned in the two R116.8 `Cargo.lock` files; SPDX inventory
+  updated in `licenses/RUST-CRATES.md` (metal2vulkan lock refresh: `cc` 1.15.0,
+  `libc` 0.2.192, `smallvec` 1.16.7; reims-vgpu lock unchanged); crate license texts
+  accompany the unmodified crates fetched by `cargo fetch`. No vendored Rust crate
+  source is claimed; only lockfiles and the project's own Rust workspace sources are
+  included.
+- **Mesa / Turnip / PanVK**: optional `mesa` pin and patches under `gpu/patches/mesa/`
+  exist for experiments; not vendored in `third_party/`, not included in the R116.8 APK,
+  and PanVK is not officially integrated. If distributed later, include their source and
+  MIT license texts.
+- **Apple/Google/upstream trademarks**: no affiliation/endorsement; `LICENSE`,
+  `TRADEMARKS.md` and `licenses/TRADEMARKS.md` retained. No Apple firmware, IPSW or
+  system image is included.
 
 ## 5. GO / NO-GO for each distribution
 
-- **Public source repository:** GO — privacy/sanitization check passes for the public
-  copy; license notices and corresponding source snapshots/patches are included; iDroid
-  installer graphic path is minimized; no firmware/secrets included.
-- **Public APK/release:** NO-GO at this time — no public APK is released; activation-code
-  legal review and the AI-tool terms record remain open; owner authorization is required
-  for any future binary distribution.
+- **Public source repository (R116.8 sync):** GO — privacy/sanitization check passes
+  for the public source copy; GPL/LGPL/BSD license notices and complete corresponding
+  source snapshots/patches (including materialized libadrenotools/linkernsbypass) are
+  included; iDroid installer graphic path is minimized; no firmware, secrets, device
+  serials, private emails or local absolute paths are included.
+- **Public APK/release:** NO-GO at this time — no public APK is released or uploaded;
+  activation-code legal review and the AI-tool terms record remain open; owner
+  authorization is required for any future binary distribution. The internally built
+  1196 APK is not part of this source sync and must not be uploaded to GitHub.

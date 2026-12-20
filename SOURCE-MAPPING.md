@@ -1,94 +1,123 @@
-# Source and Commit Mapping
+# Source Mapping and Update History
 
-## GitHub repository relationship
+This document maps the public repository to its upstream sources and patches. It is
+updated for the **R116.8 / build 1196** public source synchronization (public source tag
+`v0.1.0-alpha.1-r116.8`; retained tags `r116.5` and `v0.1.0-alpha.1` are unchanged).
 
-- Public repository: `FollowVocal/F18droid` — an **official GitHub fork** of
-  `tiann/iDroid` (forked-from relationship retained; parent/source `tiann/iDroid`).
-- `origin`: `https://github.com/FollowVocal/F18droid.git`
-- `upstream`: `https://github.com/tiann/iDroid.git`
-- Default branch: `main`.
-- Public source tags: `r116.5` (current R116.5 / build 1171 source), and the retained
-  earlier `v0.1.0-alpha.1` tag. No `alpha.2` tag and no GitHub Release are created by
-  the R116.5 source sync.
-- Upstream history and author attribution are retained because this is a real GitHub
-  fork. F18droid's public `main` is a sanitized full-tree import on top of
-  `tiann/iDroid` history (`2ab86195aef763ba3857a4fb9de28423821d7c7b` at R114 import
-  time), plus public source update commits. Private development history is not pushed.
+## 1. Repository relationship
 
-## R116.5 / build 1171 baseline components
+- Fork target: [`FollowVocal/F18droid`](https://github.com/FollowVocal/F18droid).
+- Upstream: [`tiann/iDroid`](https://github.com/tiann/iDroid), which this repository
+  remains a GitHub fork of. The fork relationship, old branches and historical tags are
+  not removed.
+- Public `main` before this sync: `b41796b5` (R116.5 / build 1171 public source snapshot).
+- New public sync commit: generated on branch `r116.8-public-source` and fast-forwarded
+  to `main`; its exact commit SHA and tag target are recorded in the R116.8-G remote
+  verification report. The commit uses the public GitHub noreply author identity and
+  does not import private local Git history.
+- Fixed private source baseline used to prepare this public snapshot (not published as
+  private history): main repository `c1efcb69aae21eb9757e16f3c4f14cfa2e88161c`,
+  versionCode **1196**, versionName `0.1.0-alpha.1-preview-r116.8e`.
 
-| Component | Commit / snapshot | Where in this repo |
+## 2. Exact R116.8 component remotes and commits
+
+| Component | Upstream base | Frozen component commit | Public source form |
+| --- | --- | --- | --- |
+| F18droid main tree | `tiann/iDroid` + F18droid changes | `c1efcb69aae21eb9757e16f3c4f14cfa2e88161c` (private frozen baseline) | public sanitized tree from that baseline; public sync commit on `main` |
+| metal2vulkan | `ea3ae5c095719234b213ec521b67e16b5dffc6d5` | `853d7dab1b78bffba849ef90505c9a50302b5655` | `third_party/metal2vulkan/` + `gpu/patches/metal2vulkan/0001`–`0058` + pinned `Cargo.lock` (`fe49a80ce607c42d1c207be076f2a88dad622a4d0fc7e4edf21fe3b4dbd501fa`) |
+| reims-vgpu | `abc5591f05303feed659d4236edfdef15c03aec7` | `06040cfa599aa34bf4e8966acaedb15969c3dcee` | `third_party/reims-vgpu/` + prepare + `gpu/patches/reims-vgpu/0001`–`0042` + pinned `Cargo.lock` (`e7894f16e379bf7d746cc7b3ce66ccee82789b8d4e87a8e0c2c45dffc146fdbd`) |
+| libadrenotools | upstream repository (pinned) | `8fae8ce254dfc1344527e05301e43f37dea2df80` | `third_party/libadrenotools/` (vendored full source; BSD-2-Clause; `licenses/libadrenotools/LICENSE`) |
+| linkernsbypass (libadrenotools submodule) | submodule of libadrenotools | `aa3975893d83ef1bc84c321ec60c65fbf1287887` | `third_party/libadrenotools/lib/linkernsbypass/` (materialized full source, no empty submodule; BSD-2-Clause; `licenses/linkernsbypass/LICENSE`) |
+| reims-vgpu `vendor/qemu` | git submodule | `cb715e98d789477d58aaf8c825466f86ceaa88ab` | materialized under `third_party/reims-vgpu/vendor/qemu/` (retained unchanged from R116.5) |
+
+Pinned upstream pins are also listed in `gpu/sources.lock` (`metal2vulkan`,
+`reims-vgpu`, `libadrenotools`, and optional `mesa`). `mesa`/Turnip is **not** vendored
+and PanVK is not integrated.
+
+### Patch series counts
+
+- `gpu/patches/metal2vulkan/`: **58 patches** (`0001`–`0058`), on upstream
+  `ea3ae5c` → R116.8 snapshot `853d7dab1`.
+  - R116.5 series: `0001`–`0052` (including #1989/#2413/#2495 etc. as recorded in
+    `CHANGELOG.md` and old docs).
+  - R116.6–R116.8 additions: `0053`–`0058` (#3061 16-bit storage capability; R116.7
+    pipeline failure cache/logging; #2772 A+B sampler/vertex-stride combination and
+    Lavapipe tests; 2473 Shader Translator semantics).
+- `gpu/patches/reims-vgpu/`: `prepare.sh` + `android-as-linux.py` + **42 numbered
+  patches** (`0001`–`0042`), on upstream `abc5591f` → R116.8 snapshot `06040cfa5`.
+  - R116.5 series: `0001`–`0030` (including #2768, #2840).
+  - R116.6–R116.8 additions: `0031`–`0042` (#3445 command-buffer handler block
+    lifetime/reentrancy tests and follow-up test fixes).
+- `gpu/r116.8-series.conf` is the default recipe read by `scripts/gpu-sources.sh`;
+  `gpu/patches/*/README` and `gpu/README.md` describe authoring conventions.
+
+The R116.8 patch files were generated from the frozen component commits using the same
+format as the R116.5 series, with public sanitized author identity
+(`F18droid <r116.8@local>`) and without private email addresses or hostnames. Patch
+diff content matches the frozen component commits.
+
+## 3. What changed since R116.5 / build 1171
+
+Core F18droid tree changes (private `dc216dcd...` → `c1efcb69...`):
+
+- `app/src/dev/idroid/panel/Gpu.java` and new `GpuInitPolicy.java`: GPU initialization
+  state machine and automatic fallback policy.
+- `gpu/host/gpu-host.cpp` and new files `gpu/host/vulkan_adapt.c`,
+  `vulkan_adapt.h`, `vulkan_adapt_fns.inc`, `peer_watch.hpp`: Vulkan Adapter shim and
+  PeerWatcher / disconnect cleanup integration.
+- `gpu/host/vulkan_shim.c`: propagate adapter/interception; `--adapt` support.
+- `kernel/gpu.cpp`, `kernel/gpu.h`, `kernel/iokit.cpp`: GPU PCI ID/IOKit bridge fixes
+  (#3658/#1989 path changes).
+- `kernel/swap-build-config.cmake`: fixed `SWAP_PACE_EXPERIMENT=1`,
+  `SWAP_DIAG_DETAIL=0` compile definitions.
+- `CMakeLists.txt` and `kernel/CMakeLists.txt`: wire fixed Swap config and build
+  consistency.
+- `scripts/build.sh`, `scripts/build-gpu.sh`, `scripts/build-apk.sh`,
+  `scripts/verify-kernel-build.py`: verify kernel build manifest and build Adapter/
+  shim/hook pieces; no compiled artifacts are committed.
+- `tests/host/*` (kernel/gpu, gpu-host reply wakeup, Vulkan adapter, PeerWatcher,
+  pipeline tests): host-side regression coverage (see exact file list in
+  `gpu/patches/` and repository tree).
+- `app/preview.properties` / `app/standalone.properties`: public-safe identity templates
+  updated to R116.8 / versionCode 1196.
+- `gpu/r116.8-series.conf` replaces `gpu/r116.5-series.conf`.
+
+`third_party/` updated to the exact R116.8 snapshots and `libadrenotools` added with full
+submodule source. All R116.5 GPU fixes/patches remain present; nothing was deleted.
+
+## 4. Historical public tags / baselines
+
+| Public tag/branch | Baseline | Notes |
 | --- | --- | --- |
-| Main F18droid fork | Frozen R116.5 baseline commit `dc216dcd974dbd735230870e2a123add5aa3533f` (private tag `r116.5-1171-frozen`), sanitized per `MODIFICATIONS.md` | Repository tree (excluding `third_party/` additions and public-only docs) |
-| metal2vulkan | `a1ab39e5df7ee09e358e74072263b3d6b6746bd1` (parent/base upstream `ea3ae5c095719234b213ec521b67e16b5dffc6d5`; patches `0001`–`0052`) | `third_party/metal2vulkan/` + `gpu/patches/metal2vulkan/` (52 patches) |
-| reims-vgpu | `f009ca7c57b6ef93f864195126a86a9e7fae84db` (upstream `abc5591f05303feed659d4236edfdef15c03aec7` + prepare + patches `0001`–`0030`; `vendor/qemu` content at submodule `cb715e98d789477d58aaf8c825466f86ceaa88ab`) | `third_party/reims-vgpu/` + `gpu/patches/reims-vgpu/` (prepare + 30 patches) |
-| R116.5 APK (not in repo) | Closed-alpha group-test build, retained privately by the owner; no public APK, no Release, no APK in Git | Not included in the public repository |
+| `v0.1.0-alpha.1-r116.8` (new) | R116.8 / 1196 source snapshot | public source preview tag created by R116.8-G; no Release/APK |
+| `r116.5` (retained) | R116.5 / 1171 | previous public source sync; tag unchanged |
+| `v0.1.0-alpha.1` (retained) | R114 / 378 | initial public source candidate; unchanged |
+| `main` (before sync) | `b41796b5...` | R116.5 public source sync commit |
 
-### What changed since the R114 / 378 public source
+Old tags and Releases are not deleted or rewritten. Other remote branches are preserved.
+No APK is stored in tags or Releases.
 
-- App/display: R116.2 FPS overlay and settings shortcut entry fix, including
-  `shortcuts_classic.xml` substitution in `scripts/build-apk.sh`.
-- GPU host: #1989 Surface Block release retry in `gpu/host/gpu-host.cpp`.
-- metal2vulkan: #2413 threadgroup pointer PHI lowering, #2495 command waiter milestone
-  handoff, expanded regression coverage, and shader cache `SEMANTICS_VERSION` 2470
-  (new patches `0049`–`0052`).
-- reims-vgpu: #2768 metallib wrapper handling without `MDSZ` and #2840 viewport
-  transform selector support (new patches `0029`–`0030`).
-- The R114 snapshot's worktree-local diagnostic delta is not part of the frozen R116.5
-  snapshot and is not included in the R116.5 recipe.
+## 5. How to verify source correspondence
 
-### metal2vulkan patch reconstruction
+From a fresh clone of the public repo:
 
-`gpu/sources.lock` pins upstream metal2vulkan at `ea3ae5c095...`; applying patches
-`0001`–`0052` in `gpu/patches/metal2vulkan/` in filename order produces the exact
-R116.5 tree `a1ab39e5d...` (verified by source-preparation tree comparison). The
-metal2vulkan lockfile is included at `third_party/metal2vulkan/Cargo.lock`
-(SHA-256 `d828d97d91108e9599febe59c52b418c92d7fa136c994b7699dd0957e10c1be9`).
+```sh
+scripts/test-gpu-patches.sh series
+```
 
-### reims-vgpu patch reconstruction
+This clones the pinned upstream bases into `build/gpu-patches/<component>` and applies
+the recipe-selected patches, then checks that the result matches what a `save` would
+write. In R116.8 verification, the regenerated `metal2vulkan` tree matched
+`third_party/metal2vulkan/` (excluding `.git`) byte-for-byte, and the regenerated
+`reims-vgpu` tree matched `third_party/reims-vgpu/` outside the materialized
+`vendor/qemu/` and `.git`; both `Cargo.lock` files matched the vendored snapshots.
 
-The snapshot in `third_party/reims-vgpu/` is the frozen R116.5 working tree. Its
-composition is:
+Cross-toolchain bit-for-bit APK reproducibility is not claimed. Candidate 1196 APK has
+historical local build path residues and is not uploaded publicly; source archive
+privacy/license audit was performed separately (R116.8-G reports).
 
-1. upstream commit `abc5591f...`;
-2. `gpu/patches/reims-vgpu/prepare.sh` (`android-as-linux.py`);
-3. patches `0001`–`0030` in filename order;
-4. pinned `Cargo.lock` (SHA-256
-   `e7894f16e379bf7d746cc7b3ce66ccee82789b8d4e87a8e0c2c45dffc146fdbd`);
-5. vendored content of the `vendor/qemu` submodule at its pinned commit
-   `cb715e98d789477d58aaf8c825466f86ceaa88ab` (the submodule gitlink in the upstream
-   tree is materialised as files in this public snapshot).
+## 6. Before pushing a new GPU patch
 
-`gpu/r116.5-series.conf` encodes the full patch selection and lockfile copy for
-`scripts/gpu-sources.sh`; from a fresh clone it reproduces `third_party/metal2vulkan/`
-and `third_party/reims-vgpu/` (excluding Git metadata and the separately materialised
-`vendor/qemu` tree) file-for-file.
-
-## Patch and build-script relation
-
-- `scripts/gpu-sources.sh` reads `gpu/sources.lock`, fetches pinned upstream commits into
-  the ignored `work/src/`, runs the prepare step where present, and applies the selected
-  patches with `git am -3`. `gpu/r116.5-series.conf` selects all 52 metal2vulkan patches
-  plus its pinned `Cargo.lock`, and all 30 reims-vgpu patches plus its pinned
-  `Cargo.lock`. No worktree-local extra diff is configured for R116.5.
-- For an offline/local build, copy `third_party/metal2vulkan` and
-  `third_party/reims-vgpu` into `work/src/` as described in `BUILDING.md`. The patches
-  are still included for inspection and reproduction.
-- `gpu/sources.lock` also lists optional `libadrenotools` and `mesa` pins for the
-  alternate Turnip driver target; neither is part of the R116.5 APK and neither is
-  vendored here.
-- `app/standalone.properties` is the public build identity template (placeholder
-  signing values only; versionCode 1171). `app/preview.properties` records the R116.5
-  internal preview identity (`org.f18droid.panel.preview`,
-  `0.1.0-alpha.1-preview-r116.5b-candidate`) for correspondence with the closed-alpha
-  build. Public builds should use `app/standalone.properties` with the user's own test
-  key.
-
-## Public history statement
-
-The public repository history contains upstream `tiann/iDroid` commits plus F18droid
-public import/update commits and the `v0.1.0-alpha.1` and `r116.5` tags. It does **not**
-contain the private R114/R116 development history, private GPU working branches, internal
-reports, private signing configuration or the legacy signing password found in private
-history. The public tree corresponds to the fixed R116.5 / build 1171 baseline above; it
-is not claimed that public Git commit IDs match the private baseline.
+Read `gpu/README.md` and keep `gpu/r116.8-series.conf`, `gpu/patches/*`, `third_party/*`
+and this document in sync. Patches must use a public author identity and must never
+contain local paths, personal emails, serial numbers or credentials.

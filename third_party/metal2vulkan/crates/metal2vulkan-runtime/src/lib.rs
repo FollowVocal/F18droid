@@ -26,6 +26,7 @@ mod counters;
 mod d3d11;
 mod depth_stencil;
 mod device;
+mod diag;
 mod dgc;
 mod driver_guard;
 mod encoder;

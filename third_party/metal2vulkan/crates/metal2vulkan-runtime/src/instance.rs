@@ -86,9 +86,21 @@ impl Instance {
         drivers: &[vk::PFN_vkGetInstanceProcAddr],
     ) -> Result<Instance, Error> {
         // SAFETY: the loader at the caller's path is one, by the caller.
-        let entry = unsafe { load(loader) }.map_err(Error::Loader)?;
+        let entry = match unsafe { load(loader) } {
+            Ok(entry) => entry,
+            Err(error) => {
+                crate::diag::init_failure("loader", || error.to_string());
+                return Err(Error::Loader(error));
+            }
+        };
         // SAFETY: the loader is loaded.
-        let loader = names(unsafe { entry.enumerate_instance_extension_properties(None) })?;
+        let loader = match names(unsafe { entry.enumerate_instance_extension_properties(None) }) {
+            Ok(loader) => loader,
+            Err(error) => {
+                crate::diag::init_failure("instance_extension_enumeration", || error.to_string());
+                return Err(error);
+            }
+        };
         let mut offered = Vec::new();
         for &driver in drivers {
             // SAFETY: by the caller, a driver's `vkGetInstanceProcAddr`, which answers the global
@@ -103,7 +115,13 @@ impl Instance {
                 own.enumerate_instance_extension_properties(None)
             })?);
         }
-        let names = enabled(&loader, &offered, extensions, !drivers.is_empty())?;
+        let names = match enabled(&loader, &offered, extensions, !drivers.is_empty()) {
+            Ok(names) => names,
+            Err(error) => {
+                crate::diag::init_failure("instance_extension", || error.to_string());
+                return Err(error);
+            }
+        };
         let pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
         let application = vk::ApplicationInfo::default().api_version(floor::VERSION);
         // Where the loader offers the listing of portability devices, they are listed too.
@@ -130,8 +148,15 @@ impl Instance {
         }
         // SAFETY: `info` and everything it points to live through the call; each driver is
         // loaded, by the caller.
-        let instance = unsafe { entry.create_instance(&info, None) }
-            .map_err(Error::vulkan("vkCreateInstance"))?;
+        let instance = match unsafe { entry.create_instance(&info, None) } {
+            Ok(instance) => instance,
+            Err(result) => {
+                crate::diag::init_failure("instance_create", || {
+                    format!("vkCreateInstance: {result:?}")
+                });
+                return Err(Error::vulkan("vkCreateInstance")(result));
+            }
+        };
         Ok(Instance {
             shared: Arc::new(Shared {
                 entry,
@@ -151,8 +176,20 @@ impl Instance {
     /// one is opened ([`Device::new`](crate::Device::new)), not here.
     pub fn physical_devices(&self) -> Result<Vec<PhysicalDevice>, Error> {
         // SAFETY: the instance is live.
-        let handles = unsafe { self.shared.instance.enumerate_physical_devices() }
-            .map_err(Error::vulkan("vkEnumeratePhysicalDevices"))?;
+        let handles = match unsafe { self.shared.instance.enumerate_physical_devices() } {
+            Ok(handles) => handles,
+            Err(result) => {
+                crate::diag::init_failure("physical_device_enumerate", || {
+                    format!("vkEnumeratePhysicalDevices: {result:?}")
+                });
+                return Err(Error::vulkan("vkEnumeratePhysicalDevices")(result));
+            }
+        };
+        if handles.is_empty() {
+            crate::diag::init_failure("physical_device_select", || {
+                "vkEnumeratePhysicalDevices returned no devices".to_owned()
+            });
+        }
         Ok(handles
             .into_iter()
             .map(|raw| PhysicalDevice {

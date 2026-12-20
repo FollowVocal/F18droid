@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: F18droid <r116.8@local>
+Date: Mon, 21 Dec 2026 12:00:00 +0800
+Subject: [PATCH] R116.7-D: wait for stopped-context completion handler release
+
+---
+ guest/bundle/tests/shell_tests.mm | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 3777afc7b622ea8428d9c0a7754bbf68172aa6a8..1d4fa557a99e051fcfb94447fb5713465cfab14e 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -15072,7 +15072,7 @@ void test_handler_blocks_lifecycle_and_reentrancy()
+ 		reader->stop();
+ 		reader->pump();
+ 		CHECK(abandoned.status == MTLCommandBufferStatusError);
+-		CHECK(abortedDestroyed.load() == 1);
++		CHECK(eventually([&] { return abortedDestroyed.load() == 1; }));
+ 	}
+ 	}
+ }

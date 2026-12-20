@@ -12,11 +12,14 @@ repository.
 | `RUST-CRATES.md` | SPDX license inventory for crates pinned in the two `Cargo.lock` files |
 | `metal2vulkan/` | License texts for metal2vulkan (GPL-2.0-or-later OR LGPL-3.0-or-later) |
 | `reims-vgpu/` | License texts for reims-vgpu (including GPL/LGPL texts) |
+| `libadrenotools/` | BSD-2-Clause license text for libadrenotools |
+| `linkernsbypass/` | BSD-2-Clause license text for linkernsbypass (bundled submodule of libadrenotools) |
 
-Upstream component license files are also kept inside `third_party/metal2vulkan/` and
-`third_party/reims-vgpu/`. Full texts for Rust crate dependencies are supplied by the
-unmodified crate sources fetched with `cargo fetch` under their own licenses; the
-lockfiles pin versions and `RUST-CRATES.md` records the SPDX expressions.
+Upstream component license files are also kept inside `third_party/metal2vulkan/`,
+`third_party/reims-vgpu/`, `third_party/libadrenotools/` and
+`third_party/libadrenotools/lib/linkernsbypass/`. Full texts for Rust crate dependencies
+are supplied by the unmodified crate sources fetched with `cargo fetch` under their own
+licenses; the lockfiles pin versions and `RUST-CRATES.md` records the SPDX expressions.
 
 See `../docs/THIRD-PARTY-RIGHTS.md` for the file-level rights review and open
 legal/documentation items.

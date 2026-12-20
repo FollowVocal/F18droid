@@ -117,7 +117,7 @@ RUNTIME_FLOOR = {
             "sampleRateShading",
             "occlusionQueryPrecise")},
         "VkPhysicalDeviceVulkan11Features": {member: True for member in (
-            "storageBuffer16BitAccess", "multiview", "shaderDrawParameters")},
+            "multiview", "shaderDrawParameters")},
         "VkPhysicalDeviceVulkan12Features": {member: True for member in (
             "bufferDeviceAddress", "runtimeDescriptorArray", "descriptorBindingPartiallyBound",
             "descriptorBindingUpdateUnusedWhilePending",

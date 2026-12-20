@@ -1,193 +1,178 @@
-# Building F18droid
+# Building F18droid from Source (R116.8 / build 1196)
 
-This document describes how the R116.5 / build 1171 source tree is organised and how to
-build it locally with your own signing key. It is a build guide, not a claim that every
-build is bit-for-bit reproducible across toolchains.
+This document describes the public source layout for the frozen **R116.8 / build 1196**
+baseline (public source tag `v0.1.0-alpha.1-r116.8`). It is a source-build guide only;
+no public APK is released here.
 
-**Never commit a keystore, password, token, local path, device serial, or personal log.**
-Use your own test key for local builds. The closed-alpha R116.5 preview signing key is
-**not** included in this repository.
+Builds are intended to run on a Unix-like development system with documented tools
+(Android SDK/NDK, JDK 17, Go, CMake/Ninja, Rust toolchain, Clang/LLVM). The exact older
+F18droid build host used for historical candidates was macOS; Linux hosts may work with
+appropriate Android NDK/toolchain packages. No build environment is guaranteed to be
+reproducible bit-for-bit across toolchains.
 
-## Toolchains used for the R116.5 build
+## 1. Prerequisites
 
-The R116.5 / build 1171 baseline was built with the following toolchain family (recorded
-in the private R116.5 manifests):
+- Android SDK with platform/build-tools and a compatible **Android NDK** (set
+  `ANDROID_HOME` / `ANDROID_NDK_HOME`; see `gpu/env.sh` and `scripts/build.sh`).
+- JDK 17 (`javac`, `java`, `apksigner`, `zipalign`).
+- Go (for `tools/fwprep` and guest components).
+- CMake 3.22+, Ninja, Python 3, `llvm-nm` and standard Unix build tools.
+- Rust/Cargo for `metal2vulkan` / `reims-vgpu` GPU host builds.
+- A local Android test device for runtime installation (not required for source-only
+  packaging instructions).
+- A local test keystore of your own choosing for local APKs. **Never commit it.**
 
-- Android NDK `29.0.14206865`, Android SDK platform / build-tools around API 36–37
-  (build-tools `36.0.0` was used for the recorded build), OpenJDK 21
-- CMake, Ninja, Python 3, `patch`
-- Go 1.27.x (`tools/fwprep/go.mod` / `go.sum` pin modules)
-- Rust via `rustup`, nightly toolchain pinned in each component's `rust-toolchain.toml`
-  (`third_party/metal2vulkan/rust-toolchain.toml` and
-  `third_party/reims-vgpu/rust-toolchain.toml`), with target `aarch64-linux-android`
-- macOS + Xcode 27.3 / iPhoneOS SDK 27.3 for guest components and the iOS Metal bundle
-- Linux hosts can build the Android kernel, host library and `fwprep` with the NDK/Go/Rust
-  toolchains; `RVG_COMMITTED_METALLIBS=1` uses the committed metallibs where a Mac Metal
-  compiler is unavailable (see `gpu/README.md`).
+## 2. GPU sources (exact R116.8 pins)
 
-## Environment template
+The exact frozen source is vendored under `third_party/`:
 
-Copy `.env.example` to a local file (for example `.env.local`) and adjust it to your
-machine. `.env.local` is ignored by Git.
+| Component | Snapshot / origin | Public source form |
+| --- | --- | --- |
+| metal2vulkan | `853d7dab1b78...` = upstream `ea3ae5c09571...` + patches `0001`–`0058` | `third_party/metal2vulkan/` (with pinned `Cargo.lock` SHA-256 `fe49a80c...d501fa`) |
+| reims-vgpu | `06040cfa599a...` = upstream `abc5591f0530...` + `prepare.sh` + patches `0001`–`0042` | `third_party/reims-vgpu/` (with pinned `Cargo.lock` SHA-256 `e7894f16...46fdbd`; `vendor/qemu` at `cb715e98`) |
+| libadrenotools | `8fae8ce254df...` | `third_party/libadrenotools/` (BSD-2-Clause) |
+| linkernsbypass | `aa3975893d83...` (submodule) | `third_party/libadrenotools/lib/linkernsbypass/` (BSD-2-Clause) |
 
-```sh
-cp .env.example .env.local
-# edit .env.local with your local SDK/NDK paths and a local test keystore
-set -a; . ./.env.local; set +a
-```
-
-Ensure the Go binary directory is on `PATH` before running `scripts/build-apk.sh`; if
-`go` is not found, the APK omits `libfwprep.so` and `assets/NOTICES.txt`.
-
-## Getting the source
-
-This repository is an official GitHub fork of `tiann/iDroid`; `origin` is the F18droid
-repository and `upstream` is `tiann/iDroid`.
-
-```sh
-git clone https://github.com/FollowVocal/F18droid.git
-cd F18droid
-git remote add upstream https://github.com/tiann/iDroid.git
-# Do not pull/merge upstream automatically: it would overwrite F18droid changes.
-```
-
-`main` contains the sanitized R116.5 / build 1171 source tree (public source tag
-`r116.5`). `third_party/metal2vulkan/` and `third_party/reims-vgpu/` contain the exact
-GPU source snapshots used by R116.5, and `gpu/patches/` contains the corresponding patch
-series.
-
-## Source and patch layout
-
-- **metal2vulkan**: `third_party/metal2vulkan/` is the R116.5 commit `a1ab39e5d` tree
-  (based on upstream `ea3ae5c` plus the 52 patches in
-  `gpu/patches/metal2vulkan/`, including the R116.5 additions `0049`–`0052`:
-  threadgroup pointer PHI, command waiter milestones, regression coverage and shader
-  cache semantics version 2470). `third_party/metal2vulkan/Cargo.lock` is the lockfile
-  from the R116.5 build (upstream `.gitignore` normally ignores `Cargo.lock`, so it is
-  included explicitly here for dependency pinning).
-- **reims-vgpu**: `third_party/reims-vgpu/` is the exact R116.5 source snapshot:
-  upstream `abc5591f` after `gpu/patches/reims-vgpu/prepare.sh` (`android-as-linux.py`)
-  and patches `0001`–`0030`, including the R116.5 additions `0029`–`0030`
-  (#2768 metallib wrapper without `MDSZ`, #2840 viewport transform selector). The
-  `vendor/qemu` content is the pinned submodule commit
-  `cb715e98d789477d58aaf8c825466f86ceaa88ab` (unchanged from the R114 snapshot). The
-  recipe is defined in `gpu/r116.5-series.conf`.
-- **Driver target**: `libadrenotools` and Mesa Turnip are listed in `gpu/sources.lock`
-  as optional inputs for `scripts/build-gpu.sh driver`. They are **not** part of the
-  R116.5 APK and are not vendored here; if you build or distribute a driver target, add
-  the corresponding source and license texts for that build.
-
-You can either use the vendored snapshots directly or let the project script fetch the
-pinned upstream commits and re-apply the patch series:
+To build, place the snapshots at the paths expected by `gpu/env.sh` and `scripts/build-gpu.sh`
+(default `work/src/<component>`):
 
 ```sh
 mkdir -p work/src
 cp -a third_party/metal2vulkan work/src/metal2vulkan
 cp -a third_party/reims-vgpu work/src/reims-vgpu
-
-# Alternative for both GPU sources (network required; uses gpu/r116.5-series.conf):
-# - metal2vulkan: 52 patches 0001-0052 + pinned third_party/metal2vulkan/Cargo.lock
-# - reims-vgpu: abc5591f + prepare.sh + patches 0001-0030
-#   + pinned third_party/reims-vgpu/Cargo.lock
-# scripts/gpu-sources.sh reims-vgpu metal2vulkan
+cp -a third_party/libadrenotools work/src/libadrenotools
 ```
 
-## Verification scope and build limits
-
-R116.5 synchronises the public source with the frozen R116.5 / build 1171 baseline and
-verifies **GPU source preparation consistency** from a fresh clone of the public
-repository: `scripts/gpu-sources.sh reims-vgpu metal2vulkan` reproduces the R116.5
-source snapshots file-for-file (excluding Git metadata and local build cache), with the
-expected `Cargo.lock` files. R116.5-F also records a clean build from the public source
-tree for source-consistency checking. That build is for verification only and must not
-replace any owner-verified closed-alpha APK.
-
-`work/` and `build/` are local build directories and are ignored by Git.
-
-## Build steps
-
-Run from the repository root with the environment variables loaded:
+Alternatively, prepare the two patched components from their pinned upstream commits:
 
 ```sh
-# 1. Kernel
-scripts/build.sh                       # -> build/android/ikernel
-
-# 2. GPU host library, compile helper and iOS Metal bundle
-#    (macOS + Xcode needed for the iOS bundle; see gpu/README.md)
-scripts/build-gpu.sh
-
-# 3. Guest components (macOS + Xcode / iPhoneOS SDK)
-scripts/build-camera.sh                # -> build/camera
-scripts/build-audio.sh                 # -> build/guest-audio
-scripts/build-dns.sh                   # -> build/guest-dns
-scripts/build-installer.sh             # -> build/guest-installer
-
-# 4. Firmware preparation library (Go; Android)
-scripts/build-fwprep.sh android        # -> build/android/fwprep
-
-# 5. Android APK with your own signing key
-CONF=app/standalone.properties scripts/build-apk.sh
+scripts/gpu-sources.sh reims-vgpu metal2vulkan
 ```
 
-`scripts/build-apk.sh` accepts signing overrides from the environment
-(`SIGNING_STORE`, `SIGNING_ALIAS`, `SIGNING_STORE_PASS`, `SIGNING_KEY_PASS`) and identity
-overrides such as `APPLICATION_ID`, `VERSION_CODE`, `VERSION_NAME`, `APK_NAME`. The
-committed `app/standalone.properties` contains `CHANGE_ME` placeholders only and defaults
-to the public alpha identity (`org.f18droid.panel`, versionCode `1171`,
-`0.1.0-alpha.1`) — provide your local secrets through the environment or a local
-untracked file.
+That clones the upstream pins, runs `reims-vgpu/prepare.sh` where applicable, applies
+all patches selected by `gpu/r116.8-series.conf` (reims-vgpu `0001`–`0042`,
+metal2vulkan `0001`–`0058`) and copies the pinned `Cargo.lock` files. For `libadrenotools`
+and `linkernsbypass`, copy the vendored `third_party/libadrenotools` snapshot or fetch
+the pinned upstream sources; both must be present under `work/src/libadrenotools`
+(submodule `lib/linkernsbypass` materialized; no empty submodule).
 
-`app/preview.properties` records the R116.5 / versionCode 1171 internal preview identity
-(`org.f18droid.panel.preview`, `0.1.0-alpha.1-preview-r116.5b-candidate`) for
-correspondence with the owner-verified closed-alpha build. Do not use the owner's private
-preview key; if you build with those identity values, sign with your own test key.
-
-### Installer icon build note
-
-R114 used the upstream iDroid logo source when generating the guest `Install.app` icon.
-Because the upstream `TRADEMARKS.md` reserves the iDroid picture, this public source tree
-uses the F18droid-owned vector `assets/f18droid-installer-logo.svg` in
-`scripts/build-installer.sh` and the updated layer names in `guest/share/icon.json`.
-The Guest installer itself and its runtime behaviour are unchanged.
-
-## Component-to-source map (R116.5 APK)
-
-| APK component | Source in this repository | Build path |
-| --- | --- | --- |
-| `classes.dex`, resources | `app/src/`, `app/res/`, `app/AndroidManifest.xml` | `scripts/build-apk.sh` |
-| `libikernel.so` | `kernel/`, `CMakeLists.txt` | `scripts/build.sh` |
-| `libidroidpanel.so` | `app/jni/display.c` | `scripts/build-apk.sh` |
-| `libidroidrelay.so` | `tools/display-relay.c` | `scripts/build-apk.sh` |
-| `libgpuhost.so` | `gpu/host/` + `third_party/reims-vgpu` + `third_party/metal2vulkan` | `scripts/build-gpu.sh host` |
-| `libreims_vgpu.so`, `libreims_vgpu_compile.so` | `third_party/reims-vgpu` (exact R116.5 snapshot) + `gpu/patches/reims-vgpu/` | `scripts/build-gpu.sh lib` |
-| `assets/gpu/reims-graphics.bundle/*` | `third_party/reims-vgpu/guest/bundle` + `gpu/bundle/compat/` | `scripts/build-gpu.sh bundle` |
-| `libfwprep.so` | `tools/fwprep/` | `scripts/build-fwprep.sh android` |
-| `assets/camera/ISP.mediacapture` | `guest/camera/` | `scripts/build-camera.sh` |
-| `assets/share/Payload/Install.app/*` | `guest/share/`, `guest/clipboard/`, `assets/f18droid-installer-logo.svg` | `scripts/build-installer.sh` |
-| `assets/daemons/idroid-installd`, `idroid-dns` | `guest/installer/`, `guest/dns/` | `scripts/build-installer.sh`, `scripts/build-dns.sh` |
-| `assets/LICENSE`, notices | `LICENSE`, `licenses/` | copied/generated during `scripts/build-apk.sh` |
-
-## Dependency pinning and offline notes
-
-- **Go**: versions in `tools/fwprep/go.mod` and `tools/fwprep/go.sum`; fetch with
-  `go mod download`. Notices are in `licenses/GO-NOTICES.txt`.
-- **Rust**: versions in `third_party/metal2vulkan/Cargo.lock` and
-  `third_party/reims-vgpu/Cargo.lock`; fetch with `cargo fetch` using the toolchain files
-  in each component. An SPDX license inventory is in `licenses/RUST-CRATES.md`.
-- **GPU upstream pins**: `gpu/sources.lock` records `reims-vgpu`, `metal2vulkan`,
-  `libadrenotools`, and `mesa` commits. Only the first two are used by the R116.5 APK.
-- **No firmware**: no IPSW, rootfs, guest data or Apple system image is present in this
-  repository.
-
-## Tests
-
-Some useful host tests (see upstream docs for the full set):
+To check that the public series reproduces the snapshots without replacing the working
+copy:
 
 ```sh
-cd tools/fwprep && go test ./...
-python3 -m unittest tests/host/test_device_profile.py tests/host/test_install_ipa_profiles.py
+scripts/test-gpu-patches.sh series
 ```
 
-GPU and device tests require a compatible Android device and are described in
-`gpu/README.md`. The public source check does **not** claim device validation of the
-merged GPU fixes; see `KNOWN-ISSUES.md` for the runtime-evidence limits.
+This runs in `build/gpu-patches` by default and is a source/patch-consistency check; it
+does not build or validate an APK on a device. It may take some minutes and network
+access is needed for the pinned upstream repositories.
+
+## 3. Kernel (`ikernel`)
+
+The R116.8 kernel build uses a dedicated build directory and a fixed Swap configuration:
+
+- `kernel/swap-build-config.cmake` defines `SWAP_PACE_EXPERIMENT=1` and
+  `SWAP_DIAG_DETAIL=0` as compile definitions on the kernel target. Do not override
+  these macros in shell environment for a release candidate.
+- `scripts/build.sh` configures/builds in `build/kernel-android`, runs
+  `scripts/verify-kernel-build.py` to check the actual compile flags, source/component
+  provenance and binary manifest, and installs `build/android/ikernel`.
+
+Typical invocation:
+
+```sh
+scripts/build.sh
+```
+
+The resulting `build/android/ikernel` and build manifest are required inputs to the APK
+packaging step. `scripts/build-apk.sh` refuses to package if the kernel build manifest
+is missing or does not match the fixed configuration.
+
+## 4. GPU host, Adapter shim and hooks
+
+`scripts/build-gpu.sh` builds the GPU components using sources under
+`work/src/<component>` (or `IDROID_GPU_SRC` override). Relevant parts:
+
+```sh
+scripts/build-gpu.sh host    # builds the native GPU host using reims-vgpu + metal2vulkan
+scripts/build-gpu.sh shim    # builds libidroid_vulkan.so (Vulkan Adapter) and hooks
+scripts/build-gpu.sh bundle  # builds the iOS GPU bundle (requires macOS/Xcode/iOS SDK)
+```
+
+`host` and `shim` are needed for the Adapter / hook libraries (`libidroid_vulkan.so`,
+`libhook_impl.so`, `libmain_hook.so`, `libfile_redirect_hook.so`,
+`libgsl_alloc_hook.so`). `bundle` is for the guest-side `reims-graphics` bundle and
+is typically built on macOS with Xcode. `gpu/env.sh` exports NDK compiler/toolchain
+paths; do not hard-code local paths into tracked files.
+
+`shim` uses `work/src/libadrenotools` (including its materialized
+`lib/linkernsbypass`). If that directory is missing, copy
+`third_party/libadrenotools` into `work/src/libadrenotools` first.
+
+Shader cache semantics version is defined by metal2vulkan source
+(`SEMANTICS_VERSION = 2473`); do not manually edit generated cache files or clear
+application/Guest caches during build or testing.
+
+## 5. Guest components and firmware preparation
+
+- `scripts/build-camera.sh`, `scripts/build-audio.sh`, `scripts/build-dns.sh` and
+  `scripts/build-installer.sh` build separate guest components (macOS/Xcode for iOS
+  targets).
+- `scripts/build-fwprep.sh android` builds the Go firmware-preparation library.
+- `tools/fwprep` prepares user-supplied Apple firmware metadata. No Apple firmware,
+  IPSW or system image is included in this repository; do not commit one.
+
+## 6. Android app packaging (local build only)
+
+App identity templates:
+
+- `app/standalone.properties` — standalone identity template (`org.f18droid.panel`,
+  versionCode 1196, versionName `0.1.0-alpha.1`, `CHANGE_ME` signing placeholders).
+- `app/preview.properties` — R116.8-E internal preview identity
+  (`org.f18droid.panel.preview`, versionCode 1196, versionName
+  `0.1.0-alpha.1-preview-r116.8e`). Internal Java/JNI namespace stays `dev.idroid.panel`;
+  `scripts/build-apk.sh` substitutes the Android `applicationId` at build time.
+
+Create a local properties copy with your own test keystore and build:
+
+```sh
+cp app/standalone.properties app/local.properties
+# edit app/local.properties: set your own SIGNING_STORE/ALIAS/PASS values
+# (never commit app/local.properties or your keystore)
+
+scripts/build-apk.sh app/local.properties
+```
+
+Useful packaging inputs produced by earlier steps:
+
+- `build/android/ikernel` plus verified kernel build manifest;
+- `build/gpu/` host artifacts, Adapter shim and hook libraries;
+- `build/gpu/bundle/...` (or staged `assets/gpu/...`) guest GPU bundle;
+- guest components and `build/fwprep/libfwprep.so`;
+- `assets/NOTICES.txt` / license notice updates generated by the build scripts.
+
+Do not upload locally built APKs to GitHub Releases or public channels. Local builds are
+for testing only and remain subject to GPL/LGPL/BSD corresponding-source and notice
+obligations if distributed.
+
+## 7. Tests and source checks
+
+- Host tests: `scripts/test-host.sh` (Linux/macOS host-side tests; macOS host tests may
+  cover different subsystems). Reports must state what actually ran and what failed or
+  was not executed.
+- GPU patch consistency: `scripts/test-gpu-patches.sh series` (apply/save equivalence).
+  `commits` also runs per-commit `cargo check` on a Linux/Host Rust toolchain and can be
+  sensitive to toolchain versions; do not equate toolchain differences with proof that
+  the product has no defects or with a pass of device tests.
+- Guest/device tests are separate and require a test device. No public APK is shipped
+  by this repository.
+
+## 8. Public snapshot notes
+
+- Exact source mapping: `SOURCE-MAPPING.md`; public modifications vs baseline:
+  `MODIFICATIONS.md`; known limits: `KNOWN-ISSUES.md` and
+  `docs/GPU-SUPPORT-MATRIX.md`.
+- `licenses/` contains GPL/LGPL/BSD texts, Go/Rust inventory and third-party notices.
+  Preserve upstream `LICENSE`/NOTICE files under `third_party/`.
+- Public source tag: `v0.1.0-alpha.1-r116.8`. Old tags `r116.5` and
+  `v0.1.0-alpha.1` remain for traceability.

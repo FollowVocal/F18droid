@@ -557,6 +557,7 @@ impl Done {
 /// and every later commit, and the completion thread ends what is in flight once the device is
 /// idle, without waiting on the GPU again.
 pub(crate) fn lose(core: &Core, loss: DeviceLoss) {
+    crate::diag::device_lost(loss.call, loss.result);
     core.work.lose(loss);
     let mut state = core.done.lock();
     state.lost = true;

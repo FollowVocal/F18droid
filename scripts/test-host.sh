@@ -65,6 +65,10 @@ if [ -x "$CXX" ]; then
     tests/host/signtest.cpp -o build/host/signtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -ldl -o build/host/framehinttest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
+    tests/host/peerwatchtest.cpp -o build/host/peerwatchtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
+    tests/host/peerwatch_extra_test.cpp -o build/host/peerwatch_extra_test
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
@@ -129,6 +133,22 @@ if [ "$TARGET" = local ] && [ ! -x build/host/framehinttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -o build/host/framehinttest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/vulkanadapttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu11 -O2 -pthread -ldl \
+    tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/peerwatchtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/peerwatchtest.cpp -o build/host/peerwatchtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/peerwatch_extra_test ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/peerwatch_extra_test.cpp -o build/host/peerwatch_extra_test
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/peerwatch_host_mock_test ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -pthread -I gpu/host \
+    tests/host/peerwatch_host_mock_test.cpp -o build/host/peerwatch_host_mock_test
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
@@ -188,6 +208,10 @@ if [ "$TARGET" = local ]; then
   build/host/iokittest
   build/host/signtest
   build/host/framehinttest
+  build/host/vulkanadapttest
+  build/host/peerwatchtest
+  build/host/peerwatch_extra_test
+  build/host/peerwatch_host_mock_test
   build/host/iosurfacetest
   build/host/plainformtest
   build/host/regiontest

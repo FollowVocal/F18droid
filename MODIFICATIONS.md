@@ -1,81 +1,107 @@
-# Public Source Modifications Relative to the Private R116.5 Baseline
+# Public Repository Modifications and Source Layout
 
-This public repository is derived from the accepted public R114 / 378 source tree and
-synchronised to the frozen **R116.5 / build 1171** source baseline. It is an independent
-public source tree; it is **not** a push of the private R114/R116 Git history.
+This document summarizes the sanitized public source state relative to the upstream
+[`tiann/iDroid`](https://github.com/tiann/iDroid) and the frozen R116.8 / build 1196
+baseline (private source commit `c1efcb69aae21eb9757e16f3c4f14cfa2e88161c`). It replaces
+the R116.5 / 1171 modification summary for `main`; historical details remain in git
+history and `CHANGELOG.md`.
 
-## Fixed baseline correspondence
+## 1. Public repository identity and history
 
-| Component | R116.5 baseline | Public repository |
-| --- | --- | --- |
-| F18droid main fork | `dc216dcd974dbd735230870e2a123add5aa3533f` (private tag `r116.5-1171-frozen`) | Sanitized tree committed on top of the public R114 import and earlier upstream `tiann/iDroid` history; public source tag `r116.5` |
-| metal2vulkan | `a1ab39e5df7ee09e358e74072263b3d6b6746bd1`, based on upstream `ea3ae5c095719234b213ec521b67e16b5dffc6d5` | `third_party/metal2vulkan/` snapshot; 52-patch series `gpu/patches/metal2vulkan/` that reconstructs the same tree; pinned `Cargo.lock` included |
-| reims-vgpu | `f009ca7c57b6ef93f864195126a86a9e7fae84db`, upstream `abc5591f05303feed659d4236edfdef15c03aec7` + prepare + patches `0001`–`0030` | `third_party/reims-vgpu/` snapshot; patch series preserved in `gpu/patches/reims-vgpu/`; vendored `vendor/qemu` content at submodule commit `cb715e98` |
-| R90/376, R113/377, R114/378, R116.5 APK archives | Retained locally by the owner | Not included in the public repository; no APK or release asset is published |
+- GitHub repository: `FollowVocal/F18droid`, forked from `tiann/iDroid`; fork
+  relationship retained (not detached).
+- Public synchronization branch: `r116.8-public-source`; after verification, `main` is
+  fast-forwarded to the same commit. New tag: `v0.1.0-alpha.1-r116.8`.
+- Public sync commit uses the public GitHub noreply identity
+  (`FollowVocal <FollowVocal@users.noreply.github.com>`), matching the existing public
+  repository convention. Existing public commits are not rewritten.
+- No private local commit history, internal reports, APK files, screenshots, logs or
+  device evidence are imported. Public source tree is derived from the frozen source
+  baseline and sanitized for public distribution.
 
-## Public source changes preserved from the R114 import
+## 2. F18droid app identity (retained and updated)
 
-1. **History and privacy sanitization**
-   - The private development history is **not** pushed. Private commits that contained
-     legacy signing password values in `app/standalone.properties` are not part of the
-     public history.
-   - `app/standalone.properties` contains `CHANGE_ME` placeholders only, no real
-     keystore password, and uses `@mipmap/ic_launcher_anime` for `APP_ICON`. Its public
-     identity defaults are `org.f18droid.panel`, `VERSION_CODE=1171`,
-     `VERSION_NAME=0.1.0-alpha.1` with a local-test signing placeholder.
-     `app/preview.properties` documents the R116.5 internal preview identity
-     (`org.f18droid.panel.preview`, `0.1.0-alpha.1-preview-r116.5b-candidate`) for
-     correspondence only and contains no signing secret.
-   - No keystore, `.jks`, `.p12`, token, device serial, personal absolute path or private
-     log is included.
-   - `BUILD.md` points to `BUILDING.md`; the old internal signing instructions remain
-     under `docs/history/BUILD-pre-r114.md` for historical context only.
+- Project/app name: `F18droid`.
+- Standalone template: `org.f18droid.panel` (`app/standalone.properties`, versionCode
+  **1196**, versionName `0.1.0-alpha.1`, `CHANGE_ME` signing placeholders, anime icon).
+- Preview identity template: `org.f18droid.panel.preview`
+  (`app/preview.properties`, versionCode **1196**, versionName
+  `0.1.0-alpha.1-preview-r116.8e`; source-only template, no signing secrets).
+- Internal Java/JNI namespace remains `dev.idroid.panel`; Android `applicationId` is
+  substituted at build time by `scripts/build-apk.sh`.
+- Upstream GPL-3.0-or-later LICENSE and trademark notices retained; F18droid name and
+  AI-generated anime icon/boot artwork used. Upstream `site/` and logos remain for
+  attribution and are not deployed.
 
-2. **Third-party graphics minimization (iDroid logo)**
-   - Added `assets/f18droid-installer-logo.svg` (F18droid-owned vector).
-   - `scripts/build-installer.sh` copies this vector instead of reading
-     `site/idroid-logo.svg` for `Install.app` icon layers.
-   - `guest/share/icon.json` layer names use `F18droid` / `F18droid details`.
-   - Upstream `site/` website source, `assets/idroid-logo.svg`, `assets/idroid-boot.svg`
-     and `tools/gen_logo.py` remain as upstream reference/attribution only; automatic
-     Pages deployment and all root GitHub Actions workflows are absent.
+## 3. R116.8 GPU integration (relative to R116.5 / 1171)
 
-3. **Repository/Actions hygiene**
-   - Root `.github/workflows/` remains removed. No automatic APK build, release, Pages
-     deploy or credential-using workflow can be triggered by pushing `main` or a tag.
-   - Upstream `.github/prompts`, `.github/scripts`, `.github/FUNDING.yml` remain removed.
-   - `.github/ISSUE_TEMPLATE/` contains F18droid-specific bug/feature templates and PR
-     template, updated for R116.5.
+- **GPU initialization state machine and fallback:** `GpuInitPolicy.java` + `Gpu.java`
+  isolate initialization attempts/sessions, close failed sockets, try configured driver/
+  floor sequence and fallback to Vulkan Adapter when normal initialization fails.
+- **Vulkan Adapter:** `gpu/host/vulkan_adapt.c/.h`, `vulkan_adapt_fns.inc`,
+  `vulkan_shim.c`; produces `libidroid_vulkan.so`; `--adapt` / `gpu-adapt` marker.
+  Explicit opt-in and normal failure-fallback path both exist (not manual-only).
+- **PeerWatcher:** `gpu/host/peer_watch.hpp`; epoll `peer-watch` thread detects Guest
+  hang-up/disconnect and wakes blocked operations for cleanup; polling fallback.
+- **Rendering/translator fixes:** Shader Translator `SEMANTICS_VERSION = 2473`; #3061
+  optional `storageBuffer16BitAccess`; #3663 permanent pipeline-failure cache; #2772
+  A+B sampler/vertex-stride combination and Lavapipe tests; reims-vgpu #3445
+  CommandBuffer handler block lifetime.
+- **Kernel/IOKit:** #3658 GPU PCI ID adaptation; kernel build configuration consistency
+  check with fixed `SWAP_PACE_EXPERIMENT=1`, `SWAP_DIAG_DETAIL=0`; `scripts/build.sh`
+  uses `build/kernel-android` and writes verified manifest; `scripts/build-apk.sh`
+  verifies it.
+- **Retained R116.5 fixes:** #1989 Surface Block release; #2413 threadgroup pointer PHI;
+  #2495 command waiter; #2768 metallib wrapper; #2840 viewport transform selector;
+  cache semantics 2470 behavior now carried into 2473; FPS overlay; desktop settings
+  shortcut entry.
+- **Third-party GPU source:** `third_party/metal2vulkan` (`853d7dab1`),
+  `third_party/reims-vgpu` (`06040cfa5` + unchanged `vendor/qemu` at `cb715e98`), and
+  `third_party/libadrenotools` (`8fae8ce25`) with materialized `linkernsbypass`
+  (`aa3975893`).
 
-4. **Public documentation and license materials**
-   - Updated `README.md`, `README.zh-CN.md`, `BUILDING.md`, `CHANGELOG.md`,
-     `SOURCE-MAPPING.md`, `KNOWN-ISSUES.md`, `CONTRIBUTING.md`, `SUPPORT.md`,
-     `MODIFICATIONS.md`, `docs/F18DROID-ARCHITECTURE.md`,
-     `docs/GPU-SUPPORT-MATRIX.md`, `docs/BUG-REPORT-TEMPLATE.md`,
-     `docs/THIRD-PARTY-RIGHTS.md`, `THIRD-PARTY-NOTICES.md` and license inventories for
-     R116.5 / build 1171.
-   - Preserved upstream copies under `docs/upstream/` and pre-R114 F18droid history
-     notes under `docs/history/`.
+No new GPU features or upstream patches beyond the frozen R116.8 baseline were
+introduced for this public synchronization. The public patch series files for R116.6–
+R116.8 are generated from those frozen commits with sanitized author metadata.
 
-5. **R116.5 source synchronization**
-   - Synchronised the app/kernel/GPU host tree to the frozen R116.5 commit
-     `dc216dcd`: FPS overlay, settings shortcut entry fix, #1989 Surface Block release
-     retry, #2413 threadgroup pointer PHI, #2495 command waiter, #2768 metallib wrapper,
-     #2840 viewport transform selector and shader cache semantics 2470 (through the GPU
-     source snapshots and patch series below).
-   - Updated `third_party/metal2vulkan/` and added patches `0049`–`0052`; updated
-     `third_party/reims-vgpu/` and added patches `0029`–`0030`.
-   - The R116.5 reims-vgpu snapshot applies the complete series `0001`–`0030`; the
-     R114-only worktree-local diagnostic delta was removed from the public tree.
-   - Replaced `gpu/r114-series.conf` with `gpu/r116.5-series.conf` and updated
-     `scripts/gpu-sources.sh` to select the exact R116.5 patch lists and pinned lockfiles.
+## 4. Public sanitization changes
 
-6. **Unchanged boundaries**
-   - No public APK, GitHub Release or `alpha.2` tag is created. The group-test APK is
-     retained privately and is not an asset of this repository.
-   - Historical R116.1 wallpaper/splash experiments, historical Swap Pace / Deferred
-     Release experiments, the 1169 First-Alpha experimental implementation and unmerged
-     GPU experimental patches are not included.
-   - Upstream copyright, attribution, GPL/LGPL license texts and trademark notices are
-     retained; no third-party proprietary firmware, Apple system image or Guest user data
-     is included.
+- `app/standalone.properties` uses `CHANGE_ME` signing placeholders and no private
+  paths. `app/preview.properties` contains only public-safe identity fields.
+- Gradle/application build scripts use `app/standalone.properties` (or a local ignored
+  properties copy) rather than private absolute paths.
+- `scripts/gpu-sources.sh` and `gpu/r116.8-series.conf` use upstream GitHub URLs and
+  public-safe pinned lockfiles; no local workspace paths are required.
+- `scripts/build-gpu.sh` includes vendored `gpu/host/vulkan_adapt.c` and
+  `gpu/host/vulkan_shim.c` without private build paths; source is self-contained.
+- New patch files use sanitized author identity and contain no private email/hostnames.
+- Root GitHub Actions workflows that could auto-build/publish APKs or use credentials were
+  removed in R114 and remain absent; no release workflow was added.
+- Third-party `LICENSE` files are preserved in place; `licenses/libadrenotools/` and
+  `licenses/linkernsbypass/` add clean license copies; `licenses/RUST-CRATES.md` reflects
+  the updated pinned `Cargo.lock` crate versions.
+- No APK, binary evidence, internal test logs/screenshots, private workspace config,
+  keystore, credential, token, device serial or personal email is added.
+- `site/` (upstream iDroid website) and upstream `assets/idroid-*.svg` remain only as
+  historical attribution/reference material and are not built/deployed as APK assets by
+  the F18droid build. No Apple firmware/system image is included.
+
+## 5. Build and source-delivery additions
+
+- Complete corresponding source is recoverable from this repository:
+  - main F18droid source tree;
+  - `third_party/metal2vulkan/` + `gpu/patches/metal2vulkan/` (0001–0058) + lockfile;
+  - `third_party/reims-vgpu/` + prepare + `gpu/patches/reims-vgpu/` (0001–0042) +
+    lockfile + `vendor/qemu`;
+  - `third_party/libadrenotools/` + materialized `lib/linkernsbypass/`;
+  - `licenses/`, `scripts/`, `docs/` and build/test instructions (`BUILDING.md`).
+- No empty submodule entries: `vendor/qemu` and `linkernsbypass` are materialized as
+  regular files in the public snapshot.
+
+## 6. Not changed / explicitly out of scope
+
+- No runtime kernel/swap configuration changes beyond the frozen R116.8 build
+  consistency fix.
+- No wallpaper, Extended Range, PanVK integration or R116.9 work.
+- No APK rebuild, re-sign, upload, GitHub Release, signing asset or binary distribution.
+- No rewrite of existing public commits/tags and no force push.

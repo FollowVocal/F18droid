@@ -95,7 +95,6 @@ pub(super) fn at_the_floor() -> Queried {
     features.vulkan12.shader_output_layer = vk::TRUE;
     features.core.shader_int16 = vk::TRUE;
     features.vulkan12.shader_int8 = vk::TRUE;
-    features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
     features.vulkan12.scalar_block_layout = vk::TRUE;
     features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
     features.vulkan12.vulkan_memory_model = vk::TRUE;
@@ -531,7 +530,7 @@ fn each_missing_feature_is_named() {
     const V13: &str = "VkPhysicalDeviceVulkan13Features";
     const CORE: &str = "VkPhysicalDeviceFeatures";
     type Clear = fn(&mut Features);
-    let cases: [(Clear, Missing); 57] = [
+    let cases: [(Clear, Missing); 56] = [
         (
             |f| f.vulkan12.buffer_device_address = vk::FALSE,
             feature(V12, "bufferDeviceAddress"),
@@ -635,10 +634,6 @@ fn each_missing_feature_is_named() {
         (
             |f| f.vulkan12.shader_int8 = vk::FALSE,
             feature(V12, "shaderInt8"),
-        ),
-        (
-            |f| f.vulkan11.storage_buffer16_bit_access = vk::FALSE,
-            feature(V11, "storageBuffer16BitAccess"),
         ),
         (
             |f| f.vulkan12.scalar_block_layout = vk::FALSE,
@@ -2114,7 +2109,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
 #[test]
 fn the_optional_features_decide_the_capabilities() {
     type Set = fn(&mut Features);
-    let cases: [(Set, &str); 11] = [
+    let cases: [(Set, &str); 12] = [
         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
         (
             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
@@ -2156,6 +2151,10 @@ fn the_optional_features_decide_the_capabilities() {
             |f| f.vulkan12.storage_buffer8_bit_access = vk::TRUE,
             "storage_buffer8_bit_access",
         ),
+        (
+            |f| f.vulkan11.storage_buffer16_bit_access = vk::TRUE,
+            "storage_buffer16_bit_access",
+        ),
     ];
     assert_eq!(
         cases.len(),
@@ -2189,6 +2188,10 @@ fn the_optional_features_decide_the_capabilities() {
             (
                 "storage_buffer8_bit_access",
                 capabilities.features.vulkan12.storage_buffer8_bit_access == vk::TRUE,
+            ),
+            (
+                "storage_buffer16_bit_access",
+                capabilities.features.vulkan11.storage_buffer16_bit_access == vk::TRUE,
             ),
         ];
         for (name, value) in answers {

@@ -10,7 +10,7 @@ Generated from the two tracked `Cargo.lock` files (`third_party/metal2vulkan/Car
 | `block-buffer` | 0.12.3 | MIT OR Apache-2.0 |
 | `block2` | 0.6.2 | MIT |
 | `bumpalo` | 3.20.4 | MIT OR Apache-2.0 |
-| `cc` | 1.14.0 | MIT OR Apache-2.0 |
+| `cc` | 1.15.0 | MIT OR Apache-2.0 |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
 | `cpufeatures` | 0.3.2 | MIT OR Apache-2.0 |
 | `crypto-common` | 0.2.2 | MIT OR Apache-2.0 |
@@ -25,7 +25,7 @@ Generated from the two tracked `Cargo.lock` files (`third_party/metal2vulkan/Car
 | `hybrid-array` | 0.4.16 | MIT OR Apache-2.0 |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
 | `js-sys` | 0.3.107 | MIT OR Apache-2.0 |
-| `libc` | 0.2.191 | MIT OR Apache-2.0 |
+| `libc` | 0.2.192 | MIT OR Apache-2.0 |
 | `libloading` | 0.8.9 | ISC |
 | `libsqlite3-sys` | 0.30.1 | MIT |
 | `memchr` | 2.8.4 | Unlicense OR MIT |
@@ -48,7 +48,7 @@ Generated from the two tracked `Cargo.lock` files (`third_party/metal2vulkan/Car
 | `sha1` | 0.11.0 | MIT OR Apache-2.0 |
 | `sha2` | 0.11.3 | MIT OR Apache-2.0 |
 | `shlex` | 2.0.1 | MIT OR Apache-2.0 |
-| `smallvec` | 1.16.6 | MIT OR Apache-2.0 |
+| `smallvec` | 1.16.7 | MIT OR Apache-2.0 |
 | `syn` | 2.0.119 | MIT OR Apache-2.0 |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 |

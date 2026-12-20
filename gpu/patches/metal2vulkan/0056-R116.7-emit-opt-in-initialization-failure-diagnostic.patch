@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: F18droid <r116.8@local>
+Date: Mon, 21 Dec 2026 12:00:00 +0800
+Subject: [PATCH] R116.7: emit opt-in initialization failure diagnostics before
+ device creation
+
+---
+ crates/metal2vulkan-runtime/src/device.rs   | 12 +++-
+ crates/metal2vulkan-runtime/src/diag.rs     | 69 +++++++++++++++++++++
+ crates/metal2vulkan-runtime/src/instance.rs | 51 ++++++++++++---
+ 3 files changed, 124 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 15a25ee52fdb6ae17f7b443d127a91565d43f1fb..6a1ecc9c8f299a07fc3df56eb93fa99581ce3dd6 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -648,7 +648,17 @@ impl Device {
+         let instance = physical.instance().clone();
+         let vk_instance = instance.vk();
+         let raw = physical.raw();
+-        let capabilities = physical.check().map_err(Error::BelowFloor)?;
++        let capabilities = match physical.check() {
++            Ok(capabilities) => capabilities,
++            Err(below) => {
++                if crate::diag::enabled() {
++                    // SAFETY: the instance is alive and listed `raw`.
++                    let properties = unsafe { vk_instance.get_physical_device_properties(raw) };
++                    crate::diag::floor_failure(&properties, &below);
++                }
++                return Err(Error::BelowFloor(below));
++            }
++        };
+         // Under `m2v_shared_view`, a device the test gives no view of its own reads its memory
+         // types through the refused device's (docs/VALIDATION.md).
+         #[cfg(all(test, m2v_shared_view, any(m2v_gpu, m2v_cpu_icd)))]
+diff --git a/crates/metal2vulkan-runtime/src/diag.rs b/crates/metal2vulkan-runtime/src/diag.rs
+index fdd267cebcd30bba692c8688d9e3e90c398636d5..a286875d8aaee217c7e619d3d4417f43301a5cc7 100644
+--- a/crates/metal2vulkan-runtime/src/diag.rs
++++ b/crates/metal2vulkan-runtime/src/diag.rs
+@@ -112,6 +112,75 @@ pub(crate) fn device_info(
+     );
+ }
+ 
++/// Logs a bounded, deduplicated initialization failure before a device exists.  Used for
++/// loader/instance/physical-device/floor failures so an initialization refusal names the stage
++/// and the missing capability instead of only returning an error to the caller.
++pub(crate) fn init_failure(stage: &'static str, detail: impl FnOnce() -> String) {
++    if !enabled() {
++        return;
++    }
++    let detail = detail();
++    static LOG: OnceLock<Mutex<FailureLog>> = OnceLock::new();
++    let lock = LOG.get_or_init(|| {
++        Mutex::new(FailureLog {
++            keys: Vec::new(),
++            printed: 0,
++        })
++    });
++    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
++    let key = hash_key("init", stage, vk::Result::SUCCESS, &detail);
++    if state.keys.contains(&key) || state.printed >= 16 {
++        return;
++    }
++    state.keys.push(key);
++    state.printed += 1;
++    eprintln!("metal2vulkan DIAG init_fail stage={stage} detail=[{detail}]");
++}
++
++/// Logs a floor refusal with the physical device's identity and every missing item, before
++/// `Device::new` returns [`Error::BelowFloor`](crate::Error::BelowFloor).
++pub(crate) fn floor_failure(
++    properties: &vk::PhysicalDeviceProperties,
++    below: &crate::floor::BelowFloor,
++) {
++    if !enabled() {
++        return;
++    }
++    let api = properties.api_version;
++    let required = crate::floor::VERSION;
++    let mut kinds = Vec::new();
++    let mut missing = Vec::new();
++    for item in &below.missing {
++        let kind = match item {
++            crate::floor::Missing::Version(_) => "api_version",
++            crate::floor::Missing::Extension(_) => "extension",
++            crate::floor::Missing::Feature { .. } => "feature",
++            crate::floor::Missing::Limit { .. } => "limit",
++            crate::floor::Missing::QueueFamily => "queue_family",
++            crate::floor::Missing::MemoryType { .. } => "memory_type",
++            crate::floor::Missing::SetLayout { .. } => "set_layout",
++        };
++        if !kinds.contains(&kind) {
++            kinds.push(kind);
++        }
++        missing.push(item.to_string());
++    }
++    eprintln!(
++        "metal2vulkan DIAG init_fail stage=floor vendorID=0x{:04x} deviceID=0x{:04x} driverVersion=0x{:08x} apiVersion={}.{}.{} requiredApiVersion={}.{}.{} missingKinds=[{}] missing=[{}]",
++        properties.vendor_id,
++        properties.device_id,
++        properties.driver_version,
++        vk::api_version_major(api),
++        vk::api_version_minor(api),
++        vk::api_version_patch(api),
++        vk::api_version_major(required),
++        vk::api_version_minor(required),
++        vk::api_version_patch(required),
++        kinds.join(","),
++        missing.join("; "),
++    );
++}
++
+ struct FailureLog {
+     keys: Vec<u64>,
+     printed: usize,
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index 86ea85bb8750c9a618a04786fb2d3a8a9c3821bf..87651a76d380546501138603d745482c66775b98 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -86,9 +86,21 @@ impl Instance {
+         drivers: &[vk::PFN_vkGetInstanceProcAddr],
+     ) -> Result<Instance, Error> {
+         // SAFETY: the loader at the caller's path is one, by the caller.
+-        let entry = unsafe { load(loader) }.map_err(Error::Loader)?;
++        let entry = match unsafe { load(loader) } {
++            Ok(entry) => entry,
++            Err(error) => {
++                crate::diag::init_failure("loader", || error.to_string());
++                return Err(Error::Loader(error));
++            }
++        };
+         // SAFETY: the loader is loaded.
+-        let loader = names(unsafe { entry.enumerate_instance_extension_properties(None) })?;
++        let loader = match names(unsafe { entry.enumerate_instance_extension_properties(None) }) {
++            Ok(loader) => loader,
++            Err(error) => {
++                crate::diag::init_failure("instance_extension_enumeration", || error.to_string());
++                return Err(error);
++            }
++        };
+         let mut offered = Vec::new();
+         for &driver in drivers {
+             // SAFETY: by the caller, a driver's `vkGetInstanceProcAddr`, which answers the global
+@@ -103,7 +115,13 @@ impl Instance {
+                 own.enumerate_instance_extension_properties(None)
+             })?);
+         }
+-        let names = enabled(&loader, &offered, extensions, !drivers.is_empty())?;
++        let names = match enabled(&loader, &offered, extensions, !drivers.is_empty()) {
++            Ok(names) => names,
++            Err(error) => {
++                crate::diag::init_failure("instance_extension", || error.to_string());
++                return Err(error);
++            }
++        };
+         let pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+         let application = vk::ApplicationInfo::default().api_version(floor::VERSION);
+         // Where the loader offers the listing of portability devices, they are listed too.
+@@ -130,8 +148,15 @@ impl Instance {
+         }
+         // SAFETY: `info` and everything it points to live through the call; each driver is
+         // loaded, by the caller.
+-        let instance = unsafe { entry.create_instance(&info, None) }
+-            .map_err(Error::vulkan("vkCreateInstance"))?;
++        let instance = match unsafe { entry.create_instance(&info, None) } {
++            Ok(instance) => instance,
++            Err(result) => {
++                crate::diag::init_failure("instance_create", || {
++                    format!("vkCreateInstance: {result:?}")
++                });
++                return Err(Error::vulkan("vkCreateInstance")(result));
++            }
++        };
+         Ok(Instance {
+             shared: Arc::new(Shared {
+                 entry,
+@@ -151,8 +176,20 @@ impl Instance {
+     /// one is opened ([`Device::new`](crate::Device::new)), not here.
+     pub fn physical_devices(&self) -> Result<Vec<PhysicalDevice>, Error> {
+         // SAFETY: the instance is live.
+-        let handles = unsafe { self.shared.instance.enumerate_physical_devices() }
+-            .map_err(Error::vulkan("vkEnumeratePhysicalDevices"))?;
++        let handles = match unsafe { self.shared.instance.enumerate_physical_devices() } {
++            Ok(handles) => handles,
++            Err(result) => {
++                crate::diag::init_failure("physical_device_enumerate", || {
++                    format!("vkEnumeratePhysicalDevices: {result:?}")
++                });
++                return Err(Error::vulkan("vkEnumeratePhysicalDevices")(result));
++            }
++        };
++        if handles.is_empty() {
++            crate::diag::init_failure("physical_device_select", || {
++                "vkEnumeratePhysicalDevices returned no devices".to_owned()
++            });
++        }
+         Ok(handles
+             .into_iter()
+             .map(|raw| PhysicalDevice {

@@ -1,5 +1,89 @@
 # Changelog
 
+## R116.8 GPU Compatibility Update — build 1196 public source synchronization
+
+Public `main` (source tag `v0.1.0-alpha.1-r116.8`) is synchronised to the frozen
+R116.8 / build 1196 source baseline. This update consolidates the R116.6–R116.8 GPU
+work and supersedes `r116.5` on `main`; `r116.5` and `v0.1.0-alpha.1` remain available.
+No APK, GitHub Release or other binary is published by this update.
+
+### GPU initialization, fallback and driver compatibility
+
+- **GPU initialization state machine and automatic fallback:** `GpuInitPolicy.java` and
+  `Gpu.java` model each initialization attempt with an isolated session/socket and try
+  the configured driver/floor sequence, closing failed attempts before the next one.
+- **Vulkan Adapter:** `gpu/host/vulkan_adapt.c`, `vulkan_adapt.h`,
+  `vulkan_adapt_fns.inc` and `vulkan_shim.c` build `libidroid_vulkan.so`; `--adapt`
+  exposes Vulkan 1.1/1.2 drivers to metal2vulkan as 1.3. The Adapter is available as an
+  explicit opt-in (`gpu-adapt` / `--adapt`) **and** is part of the ordinary
+  initialization failure fallback path; it is not "manual only". Full real-device
+  validation of low-version Vulkan conversion paths is still pending.
+- **PeerWatcher:** `gpu/host/peer_watch.hpp` adds an epoll thread (`peer-watch`) that
+  detects guest disconnect/hang-up and wakes blocked waits for cleanup, with a polling
+  fallback if the watcher thread fails.
+- **GPU host diagnostics:** optional `M2V_GPU_DIAG=1` capability/initialization-failure
+  diagnostics (`gpu-diag` app-private marker); no change to default logging.
+
+### Rendering and pipeline compatibility
+
+- **Shader Translator `SEMANTICS_VERSION = 2473`** in metal2vulkan, isolating this
+  baseline's shader cache from earlier experimental versions. The first launch after
+  upgrading may recompile some shaders; do not manually clear the cache.
+- **#3061:** `storageBuffer16BitAccess` is optional for Adreno 6xx instead of a hard
+  initialization requirement.
+- **#3663:** cache permanent graphics pipeline creation failures to avoid repeated
+  stalls; **#2772 A+B:** inline sampler and vertex stride compatibility experiments
+  combined in the translator with Lavapipe validation tests.
+- **#3445:** reims-vgpu retains command-buffer handler blocks via `_Block_copy` and
+  covers handler lifetime/reentrancy in tests.
+- **#3658:** kernel publishes GPU vendor-id and device-id on a virtual IOKit parent.
+- The R116.5 fixes remain included: #1989 Surface Block release retry, #2413
+  threadgroup pointer PHI, #2495 command waiter milestone, #2768 metallib wrapper
+  without `MDSZ`, #2840 viewport transform selector, FPS overlay and desktop settings
+  entry fix.
+
+### Kernel build configuration
+
+- Fixed Swap macros are declared in `kernel/swap-build-config.cmake`
+  (`SWAP_PACE_EXPERIMENT=1`, `SWAP_DIAG_DETAIL=0`) and compiled via target definitions
+  instead of shell inheritance.
+- `scripts/build.sh` builds into a dedicated `build/kernel-android` directory;
+  `scripts/verify-kernel-build.py` records and verifies actual compile flags, binary
+  hash, source/component provenance and installed payload; `scripts/build-apk.sh`
+  refuses a mismatched kernel build manifest.
+
+### Source and build
+
+- `third_party/metal2vulkan/` updated to `853d7dab1b78...` (upstream `ea3ae5c` +
+  patches `0001`–`0058`, pinned `Cargo.lock` SHA-256
+  `fe49a80ce607c42d1c207be076f2a88dad622a4d0fc7e4edf21fe3b4dbd501fa`).
+- `third_party/reims-vgpu/` updated to `06040cfa599a...` (upstream `abc5591f` +
+  prepare + patches `0001`–`0042`; pinned lockfile unchanged at SHA-256
+  `e7894f16e379bf7d746cc7b3ce66ccee82789b8d4e87a8e0c2c45dffc146fdbd`; vendored
+  `vendor/qemu` remains at submodule commit `cb715e98`).
+- Added complete `third_party/libadrenotools/` source at `8fae8ce254df...` with its
+  `linkernsbypass` submodule source at `aa3975893d83...`; BSD-2-Clause license texts
+  added under `licenses/libadrenotools/` and `licenses/linkernsbypass/`.
+- Added sanitized patches `metal2vulkan/0053`–`0058` and `reims-vgpu/0031`–`0042`.
+- Replaced `gpu/r116.5-series.conf` with `gpu/r116.8-series.conf` and updated
+  `scripts/gpu-sources.sh`; source-preparation verification reproduces both R116.8
+  snapshots file-for-file.
+- Updated README, BUILDING, SOURCE-MAPPING, MODIFICATIONS, KNOWN-ISSUES, GPU support
+  matrix, third-party/license notices, Rust crate inventory, issue templates and the
+  public identity templates for R116.8 / build 1196.
+
+### Known limits / not included in this update
+
+- Intermittent display flicker root cause is **not confirmed**; owner reported no
+  obvious recurrence after an ordinary restart, but no full resolution is claimed.
+- No direct 1171 → 1196 real-device upgrade record; compatibility is static only.
+- Some GPU models, low-version Vulkan conversion paths, some PeerWatcher device
+  scenarios, and Metal2Vulkan host tests with toolchain differences or unresolved
+  failures remain unverified/not passed. PanVK is not officially integrated.
+- Wallpaper and Extended Range work remains deferred.
+- No APK, signing key, internal log/screenshot, binary Release or `alpha.2` tag is
+  added. The public source preview tag is `v0.1.0-alpha.1-r116.8`.
+
 ## R116.5 / build 1171 — public source synchronization
 
 Public `main` (tag `r116.5`) is synchronised to the frozen R116.5 / build 1171 source

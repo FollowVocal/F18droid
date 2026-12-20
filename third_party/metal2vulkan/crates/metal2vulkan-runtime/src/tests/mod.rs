@@ -73,6 +73,7 @@ mod imageblock;
 mod import;
 mod import_overs;
 mod import_time;
+mod inline_sampler;
 mod imported_aliases;
 mod in_place_reads;
 mod in_place_views;
@@ -203,6 +204,7 @@ mod unattached_colors;
 mod upload;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod validation;
+mod vertex_stride;
 mod view;
 mod view_loop_reads;
 mod viewports;

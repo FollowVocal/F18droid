@@ -3,8 +3,8 @@
 F18droid builds on the upstream `tiann/iDroid` architecture: an Android application runs
 an iOS-compatible user-space system by providing a Darwin/Mach/BSD/IOKit compatibility
 kernel (`ikernel`), guest-side services and an optional GPU acceleration path. F18droid
-keeps the existing architecture while tracking the R116.5 / build 1171 source baseline
-(public source tag `r116.5`) and adding an independent app identity, GPU source/patch
+keeps the existing architecture while tracking the R116.8 / build 1196 source baseline
+(public source tag `v0.1.0-alpha.1-r116.8`) and adding an independent app identity, GPU source/patch
 pinning and public source packaging. The upstream detailed
 architecture document is retained at [`docs/architecture.md`](architecture.md).
 
@@ -47,17 +47,25 @@ The GPU path has three layers:
 
 F18droid's changes are maintained as patch series under `gpu/patches/`:
 
-- `gpu/patches/metal2vulkan/`: 52 patches on upstream `ea3ae5c`, producing R116.5
-  `a1ab39e5d` (including #2413 threadgroup pointer PHI, #2495 command waiter and
-  shader cache semantics version 2470).
-- `gpu/patches/reims-vgpu/`: `prepare.sh` + `android-as-linux.py` + 30 numbered patches
-  maintained against upstream `abc5591f`, producing R116.5 `f009ca7` (including #2768
-  metallib wrapper and #2840 viewport transform selector). The vendored `vendor/qemu`
+- `gpu/patches/metal2vulkan/`: 58 patches on upstream `ea3ae5c`, producing R116.8
+  `853d7dab1` (including the R116.5 fixes #2413, #2495 and 2470 cache isolation, plus
+  #3061 16-bit storage capability, #3663 pipeline failure cache, #2772 A+B
+  sampler/vertex-stride compatibility and Shader Translator semantics 2473).
+- `gpu/patches/reims-vgpu/`: `prepare.sh` + `android-as-linux.py` + 42 numbered patches
+  maintained against upstream `abc5591f`, producing R116.8 `06040cfa5` (including #2768,
+  #2840 and #3445 CommandBuffer handler block lifetime). The vendored `vendor/qemu`
   content stays at submodule commit `cb715e98`.
-- `gpu/r116.5-series.conf` encodes the default R116.5 recipe for
-  `scripts/gpu-sources.sh` (all selected patches and pinned `Cargo.lock` files).
+- `gpu/host/`: adds the GPU initialization policy (`GpuInitPolicy.java` / `Gpu.java`),
+  automatic failure fallback, Vulkan Adapter (`vulkan_adapt.c`, compiled into
+  `libidroid_vulkan.so`, selected with `--adapt`), and `PeerWatcher` (`peer_watch.hpp`)
+  for guest disconnect detection and cleanup. The Adapter can be selected explicitly and
+  is also part of the normal initialization fallback path; it is not "manual only".
+- `gpu/r116.8-series.conf` encodes the default R116.8 recipe for `scripts/gpu-sources.sh`
+  (all selected patches and pinned `Cargo.lock` files).
+- `third_party/libadrenotools/` now vendors libadrenotools and its linkernsbypass
+  submodule source (BSD-2-Clause), used by the Adapter shim and hooks.
 - `gpu/patches/mesa/`: optional Mesa Turnip patches for the alternate driver target
-  (not used by the R116.5 APK).
+  (not used by the R116.8 APK; PanVK is not integrated).
 
 The full source snapshots are vendored under `third_party/` for corresponding-source
 completeness. See `gpu/README.md` and `docs/gpu/` for deeper upstream engineering notes.
@@ -67,16 +75,20 @@ completeness. See `gpu/README.md` and `docs/gpu/` for deeper upstream engineerin
 - F18droid does not include Apple firmware, IPSW, system images or Apple binaries.
 - `tools/fwprep/` prepares user-supplied Apple firmware and metadata on the Android side;
   `kernel/` and `guest/` provide the runtime compatibility layer.
-- The R116.5 baseline retains upstream initialization, network policy, kernel, swap
+- The R116.8 baseline retains upstream initialization, network policy, kernel, swap
   synchronization and authentication/security boundaries. The public sync adds the
-  R116.2 app/display fixes, the listed GPU fixes and the sanitized public packaging
-  changes (see `MODIFICATIONS.md`).
+  R116.2 app/display fixes, the listed cumulative GPU fixes, the fixed kernel build
+  configuration verification, and the sanitized public packaging changes (see
+  `MODIFICATIONS.md`).
 
 ## Source layout and build flow
 
-- `scripts/build.sh` builds `ikernel`.
+- `scripts/build.sh` builds and verifies `ikernel` in a dedicated
+  `build/kernel-android` directory and installs the verified binary at
+  `build/android/ikernel`.
 - `scripts/build-gpu.sh` builds the GPU host library, compile helper and Metal bundle
-  from `work/src/{reims-vgpu,metal2vulkan}` (or copied `third_party/` snapshots).
+  from `work/src/{reims-vgpu,metal2vulkan,libadrenotools}` (or copied `third_party/`
+  snapshots).
 - `scripts/build-camera.sh`, `build-audio.sh`, `build-dns.sh`, `build-installer.sh`
   build the guest components (macOS/Xcode for iOS targets).
 - `scripts/build-fwprep.sh android` builds the Go firmware-preparation library.
@@ -87,7 +99,7 @@ See `BUILDING.md` for commands, toolchains and the component-to-source map.
 ## F18droid public identity
 
 - App name: **F18droid**.
-- Stable package ID template: `org.f18droid.panel`; R116.5 internal preview identity:
+- Stable package ID template: `org.f18droid.panel`; R116.8 internal preview identity:
   `org.f18droid.panel.preview` (retained in `app/preview.properties` for correspondence).
 - Internal Java/JNI namespace remains `dev.idroid.panel` for compatibility with native
   libraries and guest daemon names; the Android `applicationId` is substituted at build

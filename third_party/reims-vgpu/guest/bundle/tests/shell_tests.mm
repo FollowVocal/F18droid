@@ -470,6 +470,27 @@ void syncAsCommitted(std::initializer_list<id> textures);
 }
 @end
 
+// R116.7-D handler lifetime probe: ARC retains it in a copied block and releases it when the
+// block is released (dealloc increments the counter).
+@interface RgfxHandlerLifetimeProbe : NSObject
+@property (nonatomic, assign) std::atomic<int> *counter;
+- (instancetype)initWithCounter:(std::atomic<int> *)counter;
+@end
+
+@implementation RgfxHandlerLifetimeProbe
+- (instancetype)initWithCounter:(std::atomic<int> *)counter
+{
+	if ((self = [super init]))
+		_counter = counter;
+	return self;
+}
+- (void)dealloc
+{
+	if (_counter)
+		_counter->fetch_add(1);
+}
+@end
+
 namespace {
 
 // A ring + id space + serialiser over a plain-buffer region, the fixture every
@@ -14893,6 +14914,175 @@ void test_uncompleted_buffer_releases()
 	}
 }
 
+
+static std::atomic<int> g_globalHandlerRuns{0};
+
+__attribute__((noinline)) static void addCompletedHandlerWithProbe(id<MTLCommandBuffer> cb,
+                                                                   std::atomic<int> *destroyed)
+{
+	RgfxHandlerLifetimeProbe *probe = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:destroyed];
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		(void)probe;
+		(void)done;
+	}];
+}
+
+__attribute__((noinline)) static void addStackCompletedHandler(id<MTLCommandBuffer> cb,
+                                                              std::atomic<int> *runs,
+                                                              std::atomic<int> *destroyed,
+                                                              int value)
+{
+	int local = value; // only the stack exists here; the block must copy it to the heap
+	RgfxHandlerLifetimeProbe *probe = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:destroyed];
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		(void)done;
+		(void)probe;
+		runs->fetch_add(local);
+	}];
+}
+
+// R116.7-D (#3445): the block ownership of command buffer handlers through the real
+// RgfxCommandObjects.mm path: stack and global blocks, scheduled/completed ordering, repeated
+// completion, error completion, reentrant registration, uncommitted and context destruction.
+void test_handler_blocks_lifecycle_and_reentrancy()
+{
+	@autoreleasepool {
+	QueueFixture f;
+	std::atomic<int> stackRuns{0}, stackDestroyed{0};
+	std::atomic<int> uncommittedDestroyed{0}, abortedDestroyed{0};
+	std::atomic<int> orderDestroyed{0};
+
+	// A stack block with a value and a lifetime-bearing capture: the helper frame is gone before
+	// the handler runs, so only a heap copy made by addCompletedHandler: can run it.
+	id<MTLCommandBuffer> cb = [f.queue commandBuffer];
+	addStackCompletedHandler(cb, &stackRuns, &stackDestroyed, 7);
+	__unsafe_unretained MTLCommandBufferHandler globalBlock = ^(id<MTLCommandBuffer> done) {
+		(void)done;
+		g_globalHandlerRuns.fetch_add(1);
+	};
+	// A no-capture literal is a global block: copying it must not copy or need a release.
+	CHECK(_Block_copy((__bridge const void *)globalBlock) == (__bridge const void *)globalBlock);
+	[cb addCompletedHandler:globalBlock];
+	[cb addScheduledHandler:globalBlock];
+	[cb commit];
+	uint64_t seqno = f.nextSeqno();
+	RgfxCbComplete done = cbComplete(seqno, ((RgfxResource *)cb).rgfxObjId);
+	CHECK(f.completion.postFromHost(&done, sizeof(done)));
+	[cb waitUntilCompleted];
+	CHECK(cb.status == MTLCommandBufferStatusCompleted);
+	CHECK(stackRuns.load() == 7);          // copied stack value, not a dangling frame
+	CHECK(stackDestroyed.load() == 1);     // the block copy retained the probe and released it after the run
+	CHECK(g_globalHandlerRuns.load() == 2); // global block: scheduled once + completed once
+	// A second completion record must not run either handler again.
+	CHECK(f.completion.postFromHost(&done, sizeof(done)));
+	[cb waitUntilCompleted];
+	CHECK(stackRuns.load() == 7 && g_globalHandlerRuns.load() == 2);
+
+	// Multiple handlers in the order added; completion without a prior CB_SCHEDULED runs
+	// scheduled first, then completed. An internal error is an aborted/failed buffer: both run
+	// once and the status is Error.
+	id<MTLCommandBuffer> multi = [f.queue commandBuffer];
+	std::vector<std::string> order;
+	std::mutex orderLock;
+	__block std::mutex *orderLockp = &orderLock;
+	__block std::vector<std::string> *orderp = &order;
+	for (int i = 0; i < 3; i++) {
+		std::string n = std::to_string(i);
+		RgfxHandlerLifetimeProbe *probe = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:&orderDestroyed];
+		[multi addCompletedHandler:^(id<MTLCommandBuffer> d) {
+			(void)probe;
+			std::lock_guard<std::mutex> hold(*orderLockp);
+			orderp->push_back("c" + n + (d.status == MTLCommandBufferStatusError ? "!" : ""));
+		}];
+		[multi addScheduledHandler:^(id<MTLCommandBuffer> d) {
+			(void)d;
+			std::lock_guard<std::mutex> hold(*orderLockp);
+			orderp->push_back("s" + n);
+		}];
+	}
+	[multi commit];
+	RgfxCbComplete failed = cbComplete(f.nextSeqno(), ((RgfxResource *)multi).rgfxObjId);
+	failed.status = RGFX_CB_INTERNAL;
+	CHECK(f.completion.postFromHost(&failed, sizeof(failed)));
+	[multi waitUntilCompleted];
+	CHECK(multi.status == MTLCommandBufferStatusError);
+	{
+		std::lock_guard<std::mutex> hold(orderLock);
+		std::vector<std::string> want = {"s0", "s1", "s2", "c0!", "c1!", "c2!"};
+		CHECK(order == want);
+	}
+	CHECK(orderDestroyed.load() == 3); // each completed block released after its one call
+
+	// Reentrancy: a completed handler makes and commits another buffer and registers its handler.
+	QueueFixture g;
+	id<MTLCommandBuffer> outer = [g.queue commandBuffer];
+	__block id<MTLCommandBuffer> inner = nil;
+	__block std::vector<std::string> reentrantOrder;
+	__block std::mutex *rlock = &orderLock;
+	RgfxCommandQueue *gq = g.queue;
+	[outer addCompletedHandler:^(id<MTLCommandBuffer> d) {
+		(void)d;
+		{
+			std::lock_guard<std::mutex> hold(*rlock);
+			reentrantOrder.push_back("outer");
+		}
+		inner = [gq commandBuffer];
+		[inner addCompletedHandler:^(id<MTLCommandBuffer> idone) {
+			(void)idone;
+			std::lock_guard<std::mutex> hold(*rlock);
+			reentrantOrder.push_back("inner");
+		}];
+		[inner commit];
+	}];
+	[outer commit];
+	RgfxCbComplete od = cbComplete(g.nextSeqno(), ((RgfxResource *)outer).rgfxObjId);
+	CHECK(g.completion.postFromHost(&od, sizeof(od)));
+	[outer waitUntilCompleted];
+	CHECK(inner != nil);
+	RgfxCbComplete idone = cbComplete(g.nextSeqno(), ((RgfxResource *)inner).rgfxObjId);
+	CHECK(g.completion.postFromHost(&idone, sizeof(idone)));
+	[inner waitUntilCompleted];
+	{
+		std::lock_guard<std::mutex> hold(orderLock);
+		std::vector<std::string> want = {"outer", "inner"};
+		CHECK(reentrantOrder == want);
+	}
+
+	// An uncommitted buffer's destruction releases both lists: no leak when never submitted.
+	@autoreleasepool {
+		id<MTLCommandBuffer> never = [g.queue commandBuffer];
+		RgfxHandlerLifetimeProbe *pc = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:&uncommittedDestroyed];
+		[never addCompletedHandler:^(id<MTLCommandBuffer> d) {
+			(void)pc;
+			(void)d;
+		}];
+		RgfxHandlerLifetimeProbe *ps = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:&uncommittedDestroyed];
+		[never addScheduledHandler:^(id<MTLCommandBuffer> d) {
+			(void)ps;
+			(void)d;
+		}];
+	}
+	CHECK(uncommittedDestroyed.load() == 2);
+
+	// Context destruction while a committed buffer still has pending handlers: the device's
+	// reader stops and fails the pending buffer, every retained block is released and the
+	// handler sees Error.
+	@autoreleasepool {
+		QueueFixture h;
+		auto reader = [h.queue sharedReplyReader];
+		id<MTLCommandBuffer> abandoned = [h.queue commandBuffer];
+		addCompletedHandlerWithProbe(abandoned, &abortedDestroyed);
+		[abandoned commit];
+		(void)h.nextSeqno();
+		reader->stop();
+		reader->pump();
+		[abandoned waitUntilCompleted];
+		CHECK(abandoned.status == MTLCommandBufferStatusError);
+		CHECK(abortedDestroyed.load() == 1);
+	}
+	}
+}
+
 } // namespace
 
 // The layout of a Managed texture's CPU copy, for the cases crates/reims-vgpu-graphics/src/managed.rs
@@ -24194,6 +24384,7 @@ int main(int argc, char **argv)
 		test_completion_thread_runs_handlers();
 		test_wait_with_the_completion_thread();
 		test_scheduled_before_completion();
+		test_handler_blocks_lifecycle_and_reentrancy();
 		test_present_drawable();
 		test_a_present_holds_the_queue_s_later_buffers_until_it_is_scheduled();
 		test_a_queue_that_presents_asks_for_its_buffers_submission();

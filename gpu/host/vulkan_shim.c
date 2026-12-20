@@ -24,6 +24,8 @@
 
 #include <adrenotools/driver.h>
 
+#include "vulkan_adapt.h"
+
 static PFN_vkGetInstanceProcAddr target;
 static PFN_vkGetPhysicalDeviceProperties2 real_get_props2;
 static PFN_vkCreateDevice real_create_device;
@@ -88,10 +90,11 @@ static void open_loader(void) {
     if (loader) {
         fprintf(stderr, "libidroid_vulkan: the driver %s%s\n", dir, name);
     } else {
-        fprintf(stderr, "libidroid_vulkan: no driver %s%s: the system's\n", dir ? dir : "", name);
+        if (dir) fprintf(stderr, "libidroid_vulkan: no driver %s%s: the system's\n", dir, name);
         loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     }
     if (loader) target = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
+    if (target && getenv("IDROID_VULKAN_ADAPT")) target = vulkan_adapt(target);
 }
 
 // libadrenotools can silently fall back to the vendor driver if the custom driver fails to load.

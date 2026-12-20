@@ -65,7 +65,14 @@ uint64_t absolute_time() { ++time_reads; return 0; }
 
 namespace gpu {
 bool available = false, excluded = false;
+uint32_t test_vendor_id = 0, test_device_id = 0;
 bool present() { return available; }
+bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
+  if (!available || !test_vendor_id) return false;
+  if (vendor_id) *vendor_id = test_vendor_id;
+  if (device_id) *device_id = test_device_id;
+  return true;
+}
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return false; }
 int32_t open(uint32_t) { return 0; }
@@ -375,6 +382,56 @@ static void* use_services(void* arg) {
   return nullptr;
 }
 
+// Verifies the virtual GPU parent's class and 4-byte little-endian CFData vendor/device IDs,
+// and that unrelated sibling entries do not inherit or expose them.
+static void test_gpu_pci_ids() {
+  std::string match, plane, ask_vendor, ask_device;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>");
+  putCStr(plane, "IOService");
+  putCStr(ask_vendor, "vendor-id");
+  put32(ask_vendor, 16);
+  putCStr(ask_device, "device-id");
+  put32(ask_device, 16);
+
+  const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const auto accel = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  expect("GPU accelerator entry", accel != ~0ull, 1);
+  if (accel == ~0ull) return;
+
+  const auto piter = ask_port(2814, mig::Kobj::kIoObject, accel, plane);
+  const auto parent = ask_port(2802, mig::Kobj::kIoIterator, piter);
+  expect("GPU parent entry", parent != ~0ull, 1);
+  if (parent == ~0ull) return;
+
+  std::string reply, cls;
+  putCStr(cls, "AppleARMIODevice");
+  expect("GPU parent conforms_to", ask(2801, static_cast<uint32_t>(parent), cls, &reply), 0);
+  expect("GPU parent class is AppleARMIODevice", reply.size() >= 4 && u32At(reply, 0) == 1, 1);
+  expect("GPU parent vendor-id", ask(2812, static_cast<uint32_t>(parent), ask_vendor, &reply), 0);
+  expect("GPU parent vendor-id bytes",
+         reply.size() >= 8 && u32At(reply, 0) == 4 && u32At(reply, 4) == 0x5143u, 1);
+  expect("GPU parent device-id", ask(2812, static_cast<uint32_t>(parent), ask_device, &reply), 0);
+  expect("GPU parent device-id bytes",
+         reply.size() >= 8 && u32At(reply, 0) == 4 && u32At(reply, 4) == 0x44050a31u, 1);
+
+  std::string hid_match;
+  putCStr(hid_match, "<dict><key>IOProviderClass</key><string>IOHIDResource</string></dict>");
+  const auto hiter = ask_port(2804, mig::Kobj::kIoObject, 0, hid_match);
+  const auto hid = ask_port(2802, mig::Kobj::kIoIterator, hiter);
+  if (hid != ~0ull) {
+    constexpr int32_t noResources = static_cast<int32_t>(0xe00002be);
+    constexpr int32_t notFound = static_cast<int32_t>(0xe00002f0);
+    expect("sibling IOHIDResource lacks vendor-id",
+           ask(2812, static_cast<uint32_t>(hid), ask_vendor, &reply), noResources);
+    std::string search_vendor;
+    putCStr(search_vendor, "IOService");
+    putCStr(search_vendor, "vendor-id");
+    put32(search_vendor, 3);  // kIORegistryIterateRecursively | kIORegistryIterateParents
+    expect("sibling IOHIDResource upward search lacks vendor-id",
+           ask(2879, static_cast<uint32_t>(hid), search_vendor, &reply), notFound);
+  }
+}
+
 int main() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -425,6 +482,11 @@ int main() {
       {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry")})},
       {"props", Val::dictOf(std::move(largeProps))}, {"children", Val::arrOf({})},
   });
+  Val platform = Val::dictOf({
+      {"name", Val("platform")}, {"class", Val("AppleARMPE")}, {"id", Val(8)},
+      {"chain", Val::arrOf({Val("AppleARMPE"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"props", Val::dictOf({})}, {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -432,7 +494,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, empty, large})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, empty, large, platform})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -447,6 +509,21 @@ int main() {
   shm::init();
   iokit::init();
   path::set_root(root);
+
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      gpu::available = true;
+      gpu::test_vendor_id = 0x5143u;
+      gpu::test_device_id = 0x44050a31u;
+      test_gpu_pci_ids();
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("GPU parent PCI IDs", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
 
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.

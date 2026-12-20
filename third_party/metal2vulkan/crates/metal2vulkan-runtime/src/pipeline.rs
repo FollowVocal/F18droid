@@ -3276,7 +3276,8 @@ impl Kernel {
                 // profile binds a kernel's buffers.
                 unsafe { core.device.create_compute_pipelines(cache, &[info], None) }
             };
-        match &self.code {
+        let word_count = words.len();
+        let made = match &self.code {
             Code::Module(_) => {
                 let info = vk::ShaderModuleCreateInfo::default().code(&words);
                 // SAFETY: the words are the translator's SPIR-V with its specialization constants
@@ -3299,7 +3300,20 @@ impl Kernel {
                     create(module, cache, flags)
                 })
             }
+        };
+        if let Err(error) = &made {
+            let result = crate::diag::result_of(error);
+            crate::diag::pipeline_failure("compute", "vkCreateComputePipelines", result, || {
+                format!(
+                    "stage=COMPUTE entry={:?} planes={} subgroup={:?} word_count={}",
+                    self.entry.to_string_lossy(),
+                    self.interface.planes,
+                    self.interface.required_subgroup_size,
+                    word_count
+                )
+            });
         }
+        made
     }
 
     /// Gives its `VkPipeline`s to the reaper.

@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: F18droid <r116.8@local>
+Date: Mon, 21 Dec 2026 12:00:00 +0800
+Subject: [PATCH] R116.7-D: use ObjC probe for block lifetime ownership test
+
+---
+ guest/bundle/tests/shell_tests.mm | 52 +++++++++++++++++++------------
+ 1 file changed, 32 insertions(+), 20 deletions(-)
+
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 3586d3d205ca906a26a6ae12857df3a465f430a1..3721c7b47a69ac9aca86d7f1e45738238dbd870d 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -470,6 +470,27 @@ - (BOOL)supportsFamily:(MTLGPUFamily)family
+ }
+ @end
+ 
++// R116.7-D handler lifetime probe: ARC retains it in a copied block and releases it when the
++// block is released (dealloc increments the counter).
++@interface RgfxHandlerLifetimeProbe : NSObject
++@property (nonatomic, assign) std::atomic<int> *counter;
++- (instancetype)initWithCounter:(std::atomic<int> *)counter;
++@end
++
++@implementation RgfxHandlerLifetimeProbe
++- (instancetype)initWithCounter:(std::atomic<int> *)counter
++{
++	if ((self = [super init]))
++		_counter = counter;
++	return self;
++}
++- (void)dealloc
++{
++	if (_counter)
++		_counter->fetch_add(1);
++}
++@end
++
+ namespace {
+ 
+ // A ring + id space + serialiser over a plain-buffer region, the fixture every
+@@ -14894,15 +14915,6 @@ void test_uncompleted_buffer_releases()
+ }
+ 
+ 
+-// A C++ object captured by value in a block: the block's copy destroys its own copy when the
+-// block is released, so the counter says whether _Block_copy/_Block_release really pair up.
+-struct HandlerLifetimeSentinel {
+-	const std::atomic<int> *destroyed; // blocks see captured variables as const
+-	HandlerLifetimeSentinel(const std::atomic<int> *d) : destroyed(d) {}
+-	HandlerLifetimeSentinel(const HandlerLifetimeSentinel &o) : destroyed(o.destroyed) {}
+-	~HandlerLifetimeSentinel() { const_cast<std::atomic<int> *>(destroyed)->fetch_add(1); }
+-};
+-
+ static std::atomic<int> g_globalHandlerRuns{0};
+ 
+ __attribute__((noinline)) static void addStackCompletedHandler(id<MTLCommandBuffer> cb,
+@@ -14911,10 +14923,10 @@ void test_uncompleted_buffer_releases()
+                                                               int value)
+ {
+ 	int local = value; // only the stack exists here; the block must copy it to the heap
+-	HandlerLifetimeSentinel sentinel(destroyed);
++	RgfxHandlerLifetimeProbe *probe = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:destroyed];
+ 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+ 		(void)done;
+-		(void)sentinel;
++		(void)probe;
+ 		runs->fetch_add(local);
+ 	}];
+ }
+@@ -14950,7 +14962,7 @@ void test_handler_blocks_lifecycle_and_reentrancy()
+ 	[cb waitUntilCompleted];
+ 	CHECK(cb.status == MTLCommandBufferStatusCompleted);
+ 	CHECK(stackRuns.load() == 7);          // copied stack value, not a dangling frame
+-	CHECK(stackDestroyed.load() == 2);     // helper's local + the block copy released after the run
++	CHECK(stackDestroyed.load() == 1);     // the block copy retained the probe and released it after the run
+ 	CHECK(globalRuns.load() == 1);
+ 	CHECK(g_globalHandlerRuns.load() == 2); // scheduled once + completed once
+ 	// A second completion record must not run either handler again.
+@@ -14968,9 +14980,9 @@ void test_handler_blocks_lifecycle_and_reentrancy()
+ 	__block std::vector<std::string> *orderp = &order;
+ 	for (int i = 0; i < 3; i++) {
+ 		std::string n = std::to_string(i);
++		RgfxHandlerLifetimeProbe *probe = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:&orderDestroyed];
+ 		[multi addCompletedHandler:^(id<MTLCommandBuffer> d) {
+-			HandlerLifetimeSentinel s(&orderDestroyed);
+-			(void)s;
++			(void)probe;
+ 			std::lock_guard<std::mutex> hold(*orderLockp);
+ 			orderp->push_back("c" + n + (d.status == MTLCommandBufferStatusError ? "!" : ""));
+ 		}];
+@@ -15031,14 +15043,14 @@ void test_handler_blocks_lifecycle_and_reentrancy()
+ 	// An uncommitted buffer's destruction releases both lists: no leak when never submitted.
+ 	@autoreleasepool {
+ 		id<MTLCommandBuffer> never = [g.queue commandBuffer];
++		RgfxHandlerLifetimeProbe *pc = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:&uncommittedDestroyed];
+ 		[never addCompletedHandler:^(id<MTLCommandBuffer> d) {
+-			HandlerLifetimeSentinel s(&uncommittedDestroyed);
+-			(void)s;
++			(void)pc;
+ 			(void)d;
+ 		}];
++		RgfxHandlerLifetimeProbe *ps = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:&uncommittedDestroyed];
+ 		[never addScheduledHandler:^(id<MTLCommandBuffer> d) {
+-			HandlerLifetimeSentinel s(&uncommittedDestroyed);
+-			(void)s;
++			(void)ps;
+ 			(void)d;
+ 		}];
+ 	}
+@@ -15050,9 +15062,9 @@ void test_handler_blocks_lifecycle_and_reentrancy()
+ 		@autoreleasepool {
+ 			QueueFixture h;
+ 			id<MTLCommandBuffer> abandoned = [h.queue commandBuffer];
++			RgfxHandlerLifetimeProbe *pa = [[RgfxHandlerLifetimeProbe alloc] initWithCounter:&abortedDestroyed];
+ 			[abandoned addCompletedHandler:^(id<MTLCommandBuffer> d) {
+-				HandlerLifetimeSentinel s(&abortedDestroyed);
+-				(void)s;
++				(void)pa;
+ 				(void)d;
+ 			}];
+ 			[abandoned commit];

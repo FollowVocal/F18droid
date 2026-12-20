@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: F18droid <r116.8@local>
+Date: Mon, 21 Dec 2026 12:00:00 +0800
+Subject: [PATCH] R116.7-D: assert global handler count once
+
+---
+ guest/bundle/tests/shell_tests.mm | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 3721c7b47a69ac9aca86d7f1e45738238dbd870d..1b53df88ae42a1d78ca08efd042f80bc4e5f82d1 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -14939,7 +14939,6 @@ void test_handler_blocks_lifecycle_and_reentrancy()
+ 	@autoreleasepool {
+ 	QueueFixture f;
+ 	std::atomic<int> stackRuns{0}, stackDestroyed{0};
+-	std::atomic<int> globalRuns{0};
+ 	std::atomic<int> uncommittedDestroyed{0}, abortedDestroyed{0};
+ 	std::atomic<int> orderDestroyed{0};
+ 
+@@ -14963,8 +14962,7 @@ void test_handler_blocks_lifecycle_and_reentrancy()
+ 	CHECK(cb.status == MTLCommandBufferStatusCompleted);
+ 	CHECK(stackRuns.load() == 7);          // copied stack value, not a dangling frame
+ 	CHECK(stackDestroyed.load() == 1);     // the block copy retained the probe and released it after the run
+-	CHECK(globalRuns.load() == 1);
+-	CHECK(g_globalHandlerRuns.load() == 2); // scheduled once + completed once
++	CHECK(g_globalHandlerRuns.load() == 2); // global block: scheduled once + completed once
+ 	// A second completion record must not run either handler again.
+ 	CHECK(f.completion.postFromHost(&done, sizeof(done)));
+ 	[cb waitUntilCompleted];

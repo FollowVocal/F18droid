@@ -57,6 +57,13 @@ add_executable(ikernel
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
 
+# Explicit, versioned Swap build configuration.  Pass both values on every
+# compile command instead of relying on inherited CMAKE_CXX_FLAGS/cache state.
+include(kernel/swap-build-config.cmake)
+target_compile_definitions(ikernel PRIVATE
+  SWAP_PACE_EXPERIMENT=${IDROID_SWAP_PACE_EXPERIMENT}
+  SWAP_DIAG_DETAIL=${IDROID_SWAP_DIAG_DETAIL})
+
 # The wallpaper encoder runs under the guest's ABI. Link its freestanding code
 # without a runtime or dynamic relocations before embedding it in ikernel.
 set(wallpaper_src "${CMAKE_CURRENT_SOURCE_DIR}/guest/wallpaper/jpeg_layer.c")

@@ -4,14 +4,16 @@ When opening a GitHub issue, use `.github/ISSUE_TEMPLATE/bug_report.yml`. If you
 to prepare a report offline, collect the following information and redact all personal
 data before posting:
 
-1. F18droid version/baseline (`R116.5 / build 1171`, public source tag `r116.5`) and
-   commit hash if known.
+1. F18droid version/baseline (`R116.8 / build 1196`, public source tag
+   `v0.1.0-alpha.1-r116.8`) and commit hash if known.
 2. Device model, SoC/GPU, Android version, Vulkan driver version (if known).
 3. Install/upgrade path: fresh install, in-place upgrade from a named build (for example
-   R116.2-B / 386), or a local source build.
+   R116.5 / 1171 or R116.8 candidate 1195), or a local source build.
 4. Whether GPU rendering was enabled or CPU fallback occurred; if known, whether the
-   report relates to #1989, #2413, #2495, #2768, #2840, shader cache 2470, the FPS
-   overlay or the settings shortcut entry.
+   report relates to #1989, #2413, #2495, #2768, #2840, #3061, #3445, #3658, #3663,
+   #2772 A+B, Shader Translator 2473, the GPU initialization state machine / fallback,
+   Vulkan Adapter, PeerWatcher, kernel build configuration consistency, the FPS overlay
+   or the settings shortcut entry.
 5. Exact build commands or reproduction steps; configuration files used (paths redacted).
 6. Observed vs expected behaviour; whether observed on a real device or only statically.
 7. Redacted logs only. Remove serial numbers, account IDs, local absolute paths, private

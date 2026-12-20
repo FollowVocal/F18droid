@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: F18droid version / baseline
-      placeholder: "R116.5 / build 1171 (public source tag r116.5)"
+      placeholder: "R116.8 / build 1196 (public source tag v0.1.0-alpha.1-r116.8)"
     validations:
       required: true
   - type: input
@@ -35,8 +35,8 @@ body:
       label: Install / upgrade path
       options:
         - Fresh install on a clean device
-        - In-place upgrade from R116.2-B / 386
-        - In-place upgrade from R115.3 / 380
+        - In-place upgrade from R116.5 / 1171
+        - In-place upgrade from R116.8 candidate 1193 / 1194 / 1195
         - In-place upgrade from an earlier version (specify below)
         - Built from public source (not a distributed APK)
     validations:
@@ -58,14 +58,22 @@ body:
   - type: checkboxes
     id: gpu_focus
     attributes:
-      label: Relevant R116.5 GPU change (if known)
+      label: Relevant R116.8 GPU change (if known)
       options:
         - label: "#1989 Surface Block release"
         - label: "#2413 Threadgroup Pointer PHI"
         - label: "#2495 Command Waiter"
         - label: "#2768 Metallib Wrapper"
         - label: "#2840 Viewport Transform Selector"
-        - label: "Shader cache 2470 / first launch after upgrade"
+        - label: "#3061 16-bit storage capability"
+        - label: "#3445 CommandBuffer handler lifetime"
+        - label: "#3658 GPU PCI ID adaptation"
+        - label: "#3663 Pipeline permanent-failure cache"
+        - label: "#2772 A+B sampler / vertex stride"
+        - label: "Shader Translator 2473 / first launch after upgrade"
+        - label: "GPU initialization state machine / fallback / Vulkan Adapter / PeerWatcher"
+        - label: "Kernel build configuration consistency"
+        - label: "Occasional display flicker (root cause unconfirmed)"
         - label: Not sure / not GPU related
   - type: textarea
     id: steps

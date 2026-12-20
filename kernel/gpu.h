@@ -31,6 +31,8 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
+// The Vulkan vendor and device IDs parsed from the device info's architecture name, if present.
+bool pci_ids(uint32_t* vendor_id, uint32_t* device_id);
 // --gpu-only NAME (repeatable): only these programs may see an accelerator.
 void allow_only(const char* program);
 bool restricted();

@@ -1159,11 +1159,7 @@ fn narrow_views_are_declared_where_the_profile_accesses_the_unit() {
     const ATOMIC_OR: u16 = 241;
     const NO16: &[VkFeature] = &[VkFeature::StorageBuffer16BitAccess];
     const NO8: &[VkFeature] = &[VkFeature::StorageBuffer8BitAccess];
-    const NO_NARROW: &[VkFeature] = &[
-        VkFeature::StorageBuffer16BitAccess,
-        VkFeature::StorageBuffer8BitAccess,
-    ];
-    let cases: [NarrowCase; 14] = [
+    let cases: [NarrowCase; 13] = [
         ("moltenvk-m3", &[], "store_half", 2, 0, false),
         ("moltenvk-m3", &[], "store_i8", 2, 0, false),
         ("moltenvk-m3", &[], "store_uchar3", 3, 0, false),
@@ -1174,14 +1170,13 @@ fn narrow_views_are_declared_where_the_profile_accesses_the_unit() {
         // An under-aligned leaf joins words: no unit holds it.
         ("moltenvk-m3", &[], "store_i16_bytes", 1, 0, true),
         ("moltenvk-m3", NO16, "store_half", 1, 0, true),
+        ("moltenvk-m3", NO16, "store_i8", 2, 0, false),
         ("moltenvk-m3", NO8, "store_half", 2, 0, false),
         ("moltenvk-m3", NO8, "store_i8", 1, 0, true),
-        // Without narrow storage access (below the runtime's floor, which requires both widths)
-        // every sub-word store joins its word; with 8-bit access alone a byte store does not.
-        ("runtime-floor", NO_NARROW, "store_half", 1, 0, true),
-        ("runtime-floor", NO_NARROW, "store_i8", 1, 0, true),
-        ("runtime-floor", NO16, "store_half", 1, 0, true),
-        ("runtime-floor", NO16, "store_i8", 2, 0, false),
+        // The runtime's floor has neither width's storage access (Adreno 6xx under Turnip has
+        // neither): every sub-word store joins its word.
+        ("runtime-floor", &[], "store_half", 1, 0, true),
+        ("runtime-floor", &[], "store_i8", 1, 0, true),
     ];
     let kernels = leaf_kernels();
     for (stem, removed, name, data_views, out_views, atomics) in cases {

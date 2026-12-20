@@ -9,6 +9,10 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
 
+import dev.idroid.panel.GpuInitPolicy.Attempt;
+import dev.idroid.panel.GpuInitPolicy.Driver;
+import dev.idroid.panel.GpuInitPolicy.DriverMode;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -17,6 +21,7 @@ import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Hardware rendering (gpu/README.md): the GPU's host, a process of this app beside iOS's.
@@ -55,14 +60,8 @@ final class Gpu {
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had ("system", "turnip", "panvk"). */
     private static final String DRIVER = "gpu-driver";
-
-    private enum Driver {
-        SYSTEM("system", "the device's driver"),
-        TURNIP("turnip", "Turnip"),
-        PANVK("panvk", "PanVK");
-        final String id, label;
-        Driver(String id, String label) { this.id = id; this.label = label; }
-    }
+    /** Monotonic init session id: every start()/probe() uses its own socket names. */
+    private static final AtomicInteger SESSION = new AtomicInteger();
 
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
@@ -111,59 +110,71 @@ final class Gpu {
         try {
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             if (!installBundle(c, BUNDLE, bundleDst)) return Collections.emptyList();
-            List<Driver> order = drivers(c, home);
+            List<Attempt> plan = attemptPlan(c, home);
+            // Opt-in GPU diagnostics: a file `gpu-diag` beside the root (the app's own files, no
+            // system file) makes every gpu-host and probe this app launches inherit
+            // M2V_GPU_DIAG=1. Absent by default, so normal runs emit no per-frame diagnostics.
+            boolean diag = new File(home, "gpu-diag").exists();
+            if (diag) Log.i(TAG, "GPU diagnostics on (gpu-diag): M2V_GPU_DIAG=1 for gpu-host");
             log.delete();
-            boolean stuck = false;
-            for (int pass = 0; pass < 2 && !stuck; pass++)
-            for (Driver drv : order) {
-                boolean small = pass == 1;
-                // The frames go to this app's window through the relay the package carries for a
-                // host of another user (the development boot's): for this one it only connects.
-                // For debugging, a file gpu-host.args beside the root, one argument a line: the
-                // host's options in place of -v (--trace: a line for each command buffer), after
-                // the driver's, so that they can change them.
+            final int session = SESSION.incrementAndGet();
+            final String baseSocket = socket(c);
+            final boolean[] stuck = {false};
+            final String[] sockets = new String[1];
+            GpuInitPolicy.InitResult result = GpuInitPolicy.initialise(session, plan, (a, st, i) -> {
+                if (stuck[0]) return false;
+                String attemptSocket = baseSocket + "-" + session + "-" + i;
+                sockets[0] = attemptSocket;
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
-                cmd.addAll(driver(c, drv));
+                cmd.addAll(driver(c, a.driver));
+                if (a.adapt) cmd.add("--adapt");
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-                // The pictures are the guest's panel (--mode): the app lays the panel out by
-                // them, and the identity says what the guest was told to draw.
                 if (display != null) {
                     Collections.addAll(cmd, "--mode", display.mode());
                 } else {
                     int[] panel = panel(home);
-                    if (panel != null)
-                        Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
+                    if (panel != null) Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                boolean restricted = small && drv != Driver.PANVK;
+                boolean restricted = restricted(c, a);
                 if (!restricted) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
-                String socket = socket(c);
-                cmd.add(socket);
+                cmd.add(attemptSocket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, small);
-                // It listens once it has its device: a moment where there is one.
-                if (listens(p, log, from, socket)) {
-                    Log.i(TAG, "the GPU's host is up (" + drv.label
-                            + (restricted ? ", for selected services" : "") + ")");
-                    remember(c, home, drv);
-                    if (restricted) {
-                        try {
-                            PosterCache.refresh(new File(home, "root"));
-                        } catch (IOException e) {
-                            Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
-                        }
-                        return serviceOptions(c, home, true, enableCamera);
+                try {
+                    Process p = launch(cmd, dir, log, a.small, diag);
+                    if (listens(p, log, from, attemptSocket)) {
+                        Log.i(TAG, "the GPU's host is up (" + attemptName(a)
+                                + (restricted ? ", for selected services" : "") + ")");
+                        return true;
                     }
-                    return options(c, home, small, enableCamera);
+                    boolean ended = end(p);
+                    Log.w(TAG, "the GPU's host did not start with " + attemptName(a));
+                    if (!ended) stuck[0] = true;
+                } catch (IOException | InterruptedException e) {
+                    Log.w(TAG, "gpu-host launch failed for " + attemptName(a), e);
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 }
-                boolean ended = end(p);
-                Log.w(TAG, "the GPU's host did not start with " + drv.label);
-                // One that has not ended may still hold the socket: no other is tried.
-                if (!ended) { stuck = true; break; }
+                return false;
+            });
+            if (result.ok && result.chosen != null) {
+                Attempt a = result.chosen;
+                String attemptSocket = sockets[0] != null ? sockets[0] : baseSocket;
+                boolean restricted = restricted(c, a);
+                remember(c, home, a);
+                if (restricted) {
+                    try {
+                        PosterCache.refresh(new File(home, "root"));
+                    } catch (IOException e) {
+                        Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
+                    }
+                    return serviceOptions(c, home, attemptSocket, true, enableCamera);
+                }
+                return options(c, home, attemptSocket, a.small, enableCamera);
             }
+            if (stuck[0]) Log.w(TAG, "a GPU host left its socket behind; no further attempt");
             Log.w(TAG, "no GPU's host (files/gpu-host.log): drawing on the CPU");
-        } catch (IOException | InterruptedException e) {
+        } catch (IOException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return Collections.emptyList();
@@ -174,8 +185,13 @@ final class Gpu {
     }
 
     static List<String> serviceOptions(Context c, File home, boolean restricted, boolean enableCamera) {
+        return serviceOptions(c, home, socket(c), restricted, enableCamera);
+    }
+
+    private static List<String> serviceOptions(Context c, File home, String socket, boolean restricted,
+                                               boolean enableCamera) {
         List<String> options = new ArrayList<>();
-        Collections.addAll(options, "--gpu", socket(c));
+        Collections.addAll(options, "--gpu", socket);
         // An earlier boot may have installed the ISP. Leave its files intact.
         // IOKit omits the camera if cameracaptured cannot use the GPU.
         boolean capture = enableCamera && hasCameraProvider(home);
@@ -216,31 +232,89 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
-            boolean stuck = false;
-            for (int pass = 0; pass < 2 && !stuck; pass++)
-            for (Driver drv : drivers(c, null)) {
-                boolean small = pass == 1;
+            boolean diag = new File(home, "gpu-diag").exists();
+            final int session = SESSION.incrementAndGet();
+            final String baseSocket = socket(c);
+            final boolean[] stuck = {false};
+            GpuInitPolicy.InitResult result = GpuInitPolicy.initialise(session, attemptPlan(c, home), (a, st, i) -> {
+                if (stuck[0]) return false;
+                String probeSocket = baseSocket + "-probe-" + session + "-" + i;
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
-                cmd.addAll(driver(c, drv));
-                String probeSocket = socket(c) + "-probe";
+                cmd.addAll(driver(c, a.driver));
+                if (a.adapt) cmd.add("--adapt");
                 Collections.addAll(cmd, "-v", probeSocket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, small);
-                boolean up = listens(p, log, from, probeSocket);
-                boolean ended = end(p);
-                if (up) {
-                    remember(c, home, drv);
-                    if (small && drv != Driver.PANVK) return Probe.SERVICES;
-                    return drv == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
+                try {
+                    Process p = launch(cmd, dir, log, a.small, diag);
+                    boolean up = listens(p, log, from, probeSocket);
+                    boolean ended = end(p);
+                    if (!ended) stuck[0] = true;
+                    if (up) return true;
+                } catch (IOException | InterruptedException e) {
+                    Log.w(TAG, "GPU probe launch failed for " + attemptName(a), e);
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 }
-                if (!ended) { stuck = true; break; }
+                return false;
+            });
+            if (result.ok && result.chosen != null) {
+                Attempt a = result.chosen;
+                remember(c, home, a);
+                if (a.driver == Driver.PANVK && a.small && !a.adapt) return Probe.EXPERIMENTAL;
+                if (a.adapt) return Probe.YES;
+                if (a.small && a.driver != Driver.PANVK) return Probe.SERVICES;
+                return a.driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
-        } catch (IOException | InterruptedException e) {
-            Log.w(TAG, "the GPU's host did not start", e);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "the GPU's host probe failed", e);
         }
         return Probe.REFUSED;
+    }
+
+    /** True where an attempt only accelerates selected services, as the local 1175 policy did. */
+    private static boolean restricted(Context c, Attempt a) {
+        return a.small && !a.adapt && a.driver != Driver.PANVK;
+    }
+
+    private static String attemptName(Attempt a) {
+        return a.driver.label + (a.adapt ? " through the 1.3 adapter" : a.small ? " small floor" : "");
+    }
+
+    private static GpuInitPolicy.Device deviceKind(Context c) {
+        if (c.getPackageManager().hasSystemFeature("android.hardware.type.watch"))
+            return GpuInitPolicy.Device.WATCH;
+        if (c.getResources().getConfiguration().smallestScreenWidthDp >= 600)
+            return GpuInitPolicy.Device.PAD;
+        return GpuInitPolicy.Device.PHONE;
+    }
+
+    private static boolean hasKbase() {
+        return new File("/dev/mali0").exists() || new File("/dev/mali").exists();
+    }
+
+    private static boolean shimPresent(Context c) {
+        return new File(new File(c.getApplicationInfo().nativeLibraryDir), SHIM).exists();
+    }
+
+    private static List<Attempt> attemptPlan(Context c, File home) {
+        List<Driver> order = drivers(c, home);
+        List<Attempt> plan = GpuInitPolicy.attempts(deviceKind(c), order, shimPresent(c), false, true);
+        if (home != null) {
+            List<String> record = Kernel.lines(new File(home, DRIVER));
+            GpuInitPolicy.promoteRemembered(plan, record, stamp(c));
+            if (new File(home, "gpu-adapt").exists()) {
+                // Experimental opt-in: try the 1.3 adapter first (fall through to the rest on failure).
+                for (int i = 0; i < plan.size(); i++) {
+                    if (plan.get(i).adapt) {
+                        Attempt adapt = plan.remove(i);
+                        plan.add(0, adapt);
+                        break;
+                    }
+                }
+            }
+        }
+        return plan;
     }
 
     private static boolean hasDriver(Context c, Driver drv) {
@@ -252,38 +326,27 @@ final class Gpu {
     }
 
     /**
-     * The drivers to try, in order: the device's own first, then bundled Mesa drivers
+     * The drivers to try, in order: the device's own first, then packaged Mesa drivers
      * (Turnip, PanVK); whichever last succeeded with this package and system goes first.
+     * Normal devices without the shim keep their existing order.
      */
     private static List<Driver> drivers(Context c, File home) {
         List<Driver> available = new ArrayList<>();
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
-        if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
-        if (home != null) {
-            String currentStamp = stamp(c);
-            if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp)) {
-                available.remove(Driver.TURNIP);
-                available.add(0, Driver.TURNIP);
-            } else {
-                List<String> saved = Kernel.lines(new File(home, DRIVER));
-                if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
-                    for (Driver d : available) {
-                        if (d.id.equals(saved.get(0))) {
-                            available.remove(d);
-                            available.add(0, d);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        return available;
+        boolean panvkPackaged = hasDriver(c, Driver.PANVK);
+        if (GpuInitPolicy.includePanvk(panvkPackaged, hasKbase(), DriverMode.AUTO))
+            available.add(Driver.PANVK);
+        if (home == null) return available;
+        String currentStamp = stamp(c);
+        List<String> saved = Kernel.lines(new File(home, DRIVER));
+        return GpuInitPolicy.orderDrivers(available, DriverMode.AUTO,
+                preferTurnip(home, currentStamp), saved, currentStamp);
     }
 
     static boolean preferTurnip(File home, String stamp) {
         List<String> record = Kernel.lines(new File(home, DRIVER));
-        return record.equals(java.util.Arrays.asList("turnip", stamp));
+        return record.size() >= 2 && record.get(0).equals("turnip") && record.get(1).equals(stamp);
     }
 
     static boolean carriesTurnip(Context c) {
@@ -308,10 +371,11 @@ final class Gpu {
         return o;
     }
 
-    /** Records the driver that took the device, with this package's and this system's stamp. */
-    private static void remember(Context c, File home, Driver drv) {
+    /** Records the attempt that took the device, with this package's and this system's stamp. */
+    private static void remember(Context c, File home, Attempt a) {
         if (home == null) return;
-        String record = drv.id + "\n" + stamp(c) + "\n";
+        String mode = a.adapt ? "adapt" : a.small ? "small" : "";
+        String record = a.driver.id + "\n" + stamp(c) + "\n" + mode + "\n";
         try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {
@@ -345,7 +409,7 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small, boolean diag) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -357,6 +421,7 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
+        if (diag) b.environment().put("M2V_GPU_DIAG", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
     }
@@ -427,8 +492,9 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home, boolean small, boolean enableCamera) {
-        List<String> o = serviceOptions(c, home, false, enableCamera);
+    private static List<String> options(Context c, File home, String socket, boolean small,
+                                        boolean enableCamera) {
+        List<String> o = serviceOptions(c, home, socket, false, enableCamera);
         Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1",

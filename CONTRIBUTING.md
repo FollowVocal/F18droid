@@ -1,70 +1,59 @@
-# Contributing to F18droid
+# Contributing and Branch Policy
 
-F18droid is an early alpha fork based on `tiann/iDroid`. Contributions are welcome, but
-please respect the license, upstream attribution and the security/privacy rules below.
+Thanks for considering a contribution. F18droid is an early-stage experimental fork
+based on [tiann/iDroid](https://github.com/tiann/iDroid) (GPL-3.0-or-later).
 
-## Ground rules
+## Scope
 
-1. **License:** F18droid is GPL-3.0-or-later; `metal2vulkan` and `reims-vgpu` are
-   GPL-2.0-or-later OR LGPL-3.0-or-later at the recipient's choice. Keep upstream
-   copyright, license and attribution notices intact. Do not add restrictions that
-   conflict with GPL/LGPL rights.
-2. **No secrets:** never commit keystores, signing passwords, tokens, API keys, local
-   absolute paths, device serials, private logs, or Apple proprietary firmware/system
-   images. `app/standalone.properties` must keep placeholder values (`CHANGE_ME`).
-3. **No automatic upstream overwrite:** `origin` is the F18droid fork and `upstream` is
-   `tiann/iDroid`. Do not merge or force-push upstream over accepted F18droid changes.
-4. **No APK releases here:** this repository is source-only for the public alpha. Do not
-   add APK files, release workflows that publish APKs, or automatic deployment workflows.
-5. **Scope changes carefully:** GPU, kernel, swap synchronization, initialization and
-   authentication/security/network boundaries require explicit owner review. Do not
-   silently delete compatibility features or change signing/security behaviour in a
-   documentation or packaging pull request.
-6. **Respect trademarks:** do not present F18droid as official iDroid or use upstream
-   iDroid reserved pictures as F18droid branding. See `TRADEMARKS.md`.
+- Keep changes small, testable and tied to a documented issue or baseline item.
+- Current public source baseline: **R116.8 / build 1196**
+  (public source tag `v0.1.0-alpha.1-r116.8`; retained `r116.5` and `v0.1.0-alpha.1`).
+- Do not submit changes intended to restore deferred wallpaper/Extended Range work,
+  enable PanVK, add upstream patches without review, or publish APKs/keys.
+- Respect the license boundaries: F18droid is GPL-3.0-or-later; `metal2vulkan` and
+  `reims-vgpu` are GPL-2.0-or-later OR LGPL-3.0-or-later; `libadrenotools` and
+  `linkernsbypass` are BSD-2-Clause. Preserve copyright/license/NOTICE files.
 
-## Branch policy
+## Branches and history
 
-- `main`: aligned with an owner-accepted source baseline (currently R116.5 / build 1171,
-  public source tag `r116.5`). No direct unreviewed force-pushes.
-- `dev` or feature branches (`feature/<short-name>`): normal development.
-- `experiment/<short-name>`: experimental patches, including GPU experiments that are not
-  part of the stable baseline.
-- Do not enable GitHub Actions that require private credentials or automatically publish
-  binaries/releases. Keep any future CI read-only and manually authorised.
+- Current development: `dev` or dedicated feature branches.
+- Experimental patches: `experiment/*` branches.
+- Stable `main`: aligned with accepted public/frozen baselines only; history is not
+  rewritten to hide private metadata that was never committed.
+- Do not rewrite already-public commits to scrub private author metadata; public
+  synchronization commits use the public GitHub noreply identity.
+- Do not force-push `main` or remove existing tags/releases.
 
-## Development workflow
+## Privacy and artifacts
 
-1. Fork or branch from `dev` (or `main` for a small documentation fix).
-2. Keep changes focused; include a clear description, affected components and test
-   evidence (device, Android version, GPU/driver, steps, logs if safe to share).
-3. If you change GPU sources, update the corresponding patch series under `gpu/patches/`
-   and keep `third_party/` snapshots and `SOURCE-MAPPING.md` consistent.
-4. If you change dependency versions, update the lockfiles and license inventories
-   (`licenses/RUST-CRATES.md`, `licenses/GO-NOTICES.txt`) as appropriate.
-5. Run host tests or static checks relevant to your change; report what could not be run.
-6. Sign off that you have the right to contribute the change under the project licenses
-   and that no confidential material is included.
+Never commit:
 
-## Reporting bugs
+- keystores, signing certificates, signing passwords, API keys or tokens;
+- personal email addresses or private Git author metadata;
+- local machine absolute paths, home directory names or private workspace configuration;
+- device serial numbers, account IDs, private logs or internal evidence;
+- unredacted screenshots, APK binaries, Guest data, Apple firmware/IPSW/system images;
+- unrelated historical build output or unlicensed third-party files.
 
-Use the GitHub issue templates under `.github/ISSUE_TEMPLATE/`. Include:
+When adding a third-party source or patch, include its exact upstream commit/version,
+license, NOTICE, and the corresponding-source instructions in `SOURCE-MAPPING.md` and
+`THIRD-PARTY-NOTICES.md`.
 
-- F18droid version / baseline (for this source, R116.5 / build 1171, `v0.1.0-alpha.1`, tag `r116.5`);
-- device model, SoC/GPU, Android version and Vulkan driver version if known;
-- exact reproduction steps and observed/expected behaviour;
-- install/upgrade path (fresh or in-place from a named build), whether GPU rendering was
-  enabled or CPU fallback occurred, and any relevant R116.5 GPU change if known;
-- redacted logs only — remove personal paths, serial numbers, account identifiers and
-  private data before posting.
+## GPU patches and source snapshots
 
-Security-sensitive issues should be reported privately through GitHub's repository
-security advisory feature where available; do not attach signing keys or personal data.
+- Patch files live under `gpu/patches/<component>/` and should be generated in
+  `git format-patch` format with a sanitized public author identity. Do not embed
+  private hostnames or email addresses.
+- The default R116.8 recipe is `gpu/r116.8-series.conf`; keep patch count/order and
+  pinned `Cargo.lock` in sync with the vendored snapshot under `third_party/`.
+- Before proposing a change, run the relevant source/patch checks:
+  `scripts/test-gpu-patches.sh series` and, where practical, the host tests described in
+  `BUILDING.md`.
+- Record only actual verification results. Never mark unexecuted device tests as PASS.
 
-## Upstream
+## Pull requests
 
-F18droid development follows the upstream `tiann/iDroid` architecture and retains its
-license and notices. Upstream documentation copies under `docs/upstream/` are kept for
-attribution and historical reference; if they conflict with this file or
-`docs/THIRD-PARTY-RIGHTS.md`, the F18droid public-release rules and the applicable
-licenses prevail.
+- Describe what changed and why, cited files/issue references, and verification evidence.
+- Note any known limitations, unverified GPUs/Vulkan paths, or follow-up work.
+- By contributing, you agree your contribution is licensed under the project's and
+  affected component's applicable open-source licenses.

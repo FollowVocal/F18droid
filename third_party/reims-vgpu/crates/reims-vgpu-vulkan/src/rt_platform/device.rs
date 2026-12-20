@@ -1511,12 +1511,31 @@ impl From<rt::Error> for Unopened {
     }
 }
 
+fn diag_init_failure(stage: &str, detail: &str) {
+    let on = std::env::var_os("M2V_GPU_DIAG").is_some_and(|v| !v.is_empty() && v != "0");
+    if on {
+        eprintln!("metal2vulkan DIAG init_fail stage={stage} detail=[{detail}]");
+    }
+}
+
 /// Makes the process's rt device (the module's docs), on a host of pages of `page_size` bytes,
 /// and logs it, then the answers rt chose its forms on there ([`RtForms`]), then, at warn, the
 /// library's build and the device's Shared memory type ([`BuildLine`]).
 pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
-    let instance = crate::os::rt_instance(&crate::os::rt_instance_extensions())?;
-    let listed = instance.physical_devices()?;
+    let instance = match crate::os::rt_instance(&crate::os::rt_instance_extensions()) {
+        Ok(instance) => instance,
+        Err(error) => {
+            diag_init_failure("instance_create", &error.to_string());
+            return Err(error.into());
+        }
+    };
+    let listed = match instance.physical_devices() {
+        Ok(listed) => listed,
+        Err(error) => {
+            diag_init_failure("physical_device_enumerate", &error.to_string());
+            return Err(error.into());
+        }
+    };
     let (_, raw) = instance.raw();
     let mut below = Vec::new();
     let mut candidates = Vec::new();
@@ -1528,7 +1547,10 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
             .unwrap_or_default();
         match physical.check() {
             Ok(floor) => candidates.push((physical, floor)),
-            Err(why) => below.push(format!("{name}: {why}")),
+            Err(why) => {
+                diag_init_failure("physical_device_floor", &format!("{name}: {why}"));
+                below.push(format!("{name}: {why}"))
+            }
         }
     }
     for line in &below {
@@ -1555,11 +1577,13 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
         })
         .collect();
     let Some(at) = crate::device_choice::chosen(&seen) else {
-        return Err(Unopened::NoDevice(if below.is_empty() {
+        let detail = if below.is_empty() {
             "the loader lists no physical device".to_owned()
         } else {
             below.join("; ")
-        }));
+        };
+        diag_init_failure("physical_device_select", &detail);
+        return Err(Unopened::NoDevice(detail));
     };
     let drm = seen.get(at).and_then(|s| s.drm);
     let luid = candidates.get(at).and_then(|(physical, _)| {
@@ -1589,7 +1613,13 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
     options.block_mappings = Some(Arc::clone(&allocations) as Arc<dyn rt::BlockMappings>);
     options.pipeline_cache_dir = crate::os::user_cache_directory().map(|dir| dir.join(CACHE));
     options.pipeline_cache_cap = Some(SHADER_CACHE_CAPACITY);
-    let device = rt::Device::new(physical, options)?;
+    let device = match rt::Device::new(physical, options) {
+        Ok(device) => device,
+        Err(error) => {
+            diag_init_failure("device_create", &error.to_string());
+            return Err(error.into());
+        }
+    };
     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
     #[cfg(any(target_os = "linux", target_os = "android"))]
