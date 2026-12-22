@@ -1,162 +1,202 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// R117.1.3.4 isolated MOCK/design prototype. NOT linked into ikernel.
+// R117.1.3.4A isolated MOCK/design prototype. NOT linked into ikernel.
+// Vendor commands are modelled, not executed. No Command Complete is fabricated.
 #pragma once
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include "bluetooth_build_profile.hpp"
 
 namespace idroid::bluetooth::r117_1_3_4 {
 
+// There is deliberately no "HandledUpstream" disposition: a simplified model is
+// never presented as a complete real upstream implementation.
 enum class VendorDisposition {
-  HandledUpstream,   // only 24B156 upstream path
-  Unsupported,       // known opcode, not approved for this build
-  Rejected,          // unknown opcode or malformed length; fail-closed
-  Unknown
+  Unsupported,           // 22G100 requests with no recovered handler semantics
+  Rejected,              // unknown command: fail-closed status 0x01
+  UpstreamReferenceMock  // MOCK model of a known 24B156 source branch only
 };
 
-struct VendorResult {
-  uint8_t opcode_lo = 0;
-  VendorDisposition disposition = VendorDisposition::Unknown;
-  uint8_t status = 0x01;            // HCI status; 0x01 = Unknown HCI Command
-  bool command_complete = false;    // never fabricated for unsupported/rejected
-  bool changes_scanning_state = false;
-  bool invoked_upstream_24b156 = false;
-  bool invoked_22g100_handler = false;
-  const char* handler_name = "none";
+enum class VendorEvidence { Unknown, StaticObserved, SourceConfirmed, RuntimeVerified };
+
+struct VendorCommand {
+  uint16_t opcode = 0;
+  const char* name = "UNKNOWN";
+  VendorDisposition disposition = VendorDisposition::Rejected;
+  std::optional<uint8_t> index = std::nullopt;
+  std::optional<uint64_t> handler = std::nullopt;
+  std::optional<uint8_t> payload_length = std::nullopt;
+  bool command_complete = false;  // never true in this prototype
+  uint8_t status = 0xFF;          // 0xFF = no HCI status is simulated
+  VendorEvidence evidence = VendorEvidence::Unknown;
+  // Reference-model details (24B156 only); none of these is a real execution.
+  bool upstream_source_branch_confirmed = false;
+  std::optional<uint8_t> confirmed_min_param_length = std::nullopt;
+  std::optional<uint8_t> confirmed_max_param_length = std::nullopt;
+  const char* upstream_source_state_change = "UNKNOWN";
+  bool upstream_state_change_confirmed = false;
+  const char* unconfirmed = "all parameter semantics, response data, completion type";
+  const char* source = "UNKNOWN";
+  // 22G100 static follow-up dataflow (still not parameter field names).
+  const char* static_note = "";
 };
 
-// 22G100 table recovered statically from bluetoothd:
-//   0xfe29 -> index 95 -> 0x10016acc0, fixed 3-byte payload, BD_VSC_HP_EDR_HDR
-//   0xff2a -> index 4  -> 0x100163624, fixed 3-byte payload, BD_VSC_WRITE_HI_PRIO_CONN
-// Neither is approved for controller execution in this round. The 22G100 table is
-// independent from 24B156; 0xfe29 is never forwarded to the 24B156 9-byte handler.
-class BluetoothVendor22G100 {
- public:
-  static constexpr uint16_t kHpEdrHdrOpcode = 0xfe29;
-  static constexpr uint16_t kWriteHiPrioConnOpcode = 0xff2a;
-  static constexpr std::size_t kHpEdrHdrLength = 3;
-  static constexpr std::size_t kWriteHiPrioConnLength = 3;
+using VendorTable = std::vector<VendorCommand>;
 
-  bool invoked = false;
-  bool scanning_state_mutated = false;
+inline const VendorCommand* findVendorCommand(const VendorTable& table, uint16_t opcode) {
+  for (const auto& c : table) if (c.opcode == opcode) return &c;
+  return nullptr;
+}
 
-  VendorResult dispatch(uint16_t opcode, const std::vector<uint8_t>& payload) {
-    invoked = true;
-    VendorResult r;
-    r.opcode_lo = static_cast<uint8_t>(opcode & 0xff);
-    r.status = 0x01;
-    r.command_complete = false;
-    r.changes_scanning_state = false;
-    r.invoked_22g100_handler = true;
-    switch (opcode) {
-      case kHpEdrHdrOpcode:
-        r.handler_name = "BD_VSC_HP_EDR_HDR";
-        if (payload.size() != kHpEdrHdrLength) {
-          r.disposition = VendorDisposition::Rejected;
-          r.status = 0x12;  // Invalid HCI Command Parameters
-          return r;
-        }
-        // Opcode/length identified statically, semantic fields not fully recovered.
-        r.disposition = VendorDisposition::Unsupported;
-        r.status = 0x01;
-        return r;
-      case kWriteHiPrioConnOpcode:
-        r.handler_name = "BD_VSC_WRITE_HI_PRIO_CONN";
-        if (payload.size() != kWriteHiPrioConnLength) {
-          r.disposition = VendorDisposition::Rejected;
-          r.status = 0x12;
-          return r;
-        }
-        r.disposition = VendorDisposition::Unsupported;
-        r.status = 0x01;
-        return r;
-      default:
-        // 0xfc01 / 0xfce2 / 0xfe37 / 0xfe3b have no confirmed 22G100 handler.
-        r.disposition = VendorDisposition::Rejected;
-        r.handler_name = "unknown_22g100_vendor_command";
-        return r;
-    }
-  }
-};
-
-// 24B156 keeps the original upstream behavior. This is a MOCK model only; the
-// production kernel's upstream implementation is not modified.
-class BluetoothVendor24B156 {
- public:
-  bool invoked = false;
-  bool scanning_state_mutated = false;
-  bool scanning = false;
-
-  VendorResult dispatch(uint16_t opcode, const std::vector<uint8_t>& payload) {
-    invoked = true;
-    VendorResult r;
-    r.opcode_lo = static_cast<uint8_t>(opcode & 0xff);
-    r.invoked_upstream_24b156 = true;
-    r.status = 0x00;
-    switch (opcode) {
-      case 0xfe29:
-        r.handler_name = "upstream_24b156_fe29_le_scan_enable";
-        if (payload.size() != 9) {
-          r.disposition = VendorDisposition::Rejected;
-          r.status = 0x12;
-          return r;
-        }
-        r.disposition = VendorDisposition::HandledUpstream;
-        r.command_complete = true;
-        r.changes_scanning_state = true;
-        scanning = payload[0] != 0;
-        scanning_state_mutated = true;
-        return r;
-      case 0xfc01:
-      case 0xfce2:
-      case 0xfe37:
-      case 0xfe3b:
-        r.disposition = VendorDisposition::HandledUpstream;
-        r.command_complete = true;
-        r.handler_name = "upstream_24b156_vendor";
-        return r;
-      default:
-        r.disposition = VendorDisposition::Rejected;
-        r.status = 0x01;
-        r.handler_name = "unknown_24b156_vendor";
-        return r;
-    }
-  }
-};
-
-class BluetoothVendorDispatcher {
- public:
-  explicit BluetoothVendorDispatcher(const BluetoothBuildProfile& profile)
-      : profile_(profile) {}
-
-  BluetoothVendor22G100 vendor22;
-  BluetoothVendor24B156 vendor24;
-
-  VendorResult dispatch(uint16_t opcode, const std::vector<uint8_t>& payload) {
-    if (!profile_.valid) {
-      VendorResult r;
+inline VendorCommand dispatchVendor(const VendorTable& table, uint16_t opcode,
+                                    const uint8_t* params = nullptr, size_t n = 0) {
+  (void)params;
+  const VendorCommand* c = findVendorCommand(table, opcode);
+  if (c) {
+    bool bad = false;
+    if (c->payload_length && n != static_cast<size_t>(*c->payload_length)) bad = true;
+    if (c->confirmed_min_param_length && n < static_cast<size_t>(*c->confirmed_min_param_length)) bad = true;
+    if (c->confirmed_max_param_length && n > static_cast<size_t>(*c->confirmed_max_param_length)) bad = true;
+    if (bad) {
+      VendorCommand r = *c;
       r.disposition = VendorDisposition::Rejected;
-      r.status = 0x01;
-      r.handler_name = "invalid_or_unknown_build";
+      r.status = 0x12;
+      r.command_complete = false;
       return r;
     }
-    if (profile_.build == BuildId::Build22G100) {
-      // STRICT ISOLATION: never touch vendor24 for 22G100.
-      return vendor22.dispatch(opcode, payload);
-    }
-    if (profile_.build == BuildId::Build24B156) {
-      return vendor24.dispatch(opcode, payload);
-    }
-    VendorResult r;
-    r.disposition = VendorDisposition::Rejected;
-    r.status = 0x01;
-    r.handler_name = "unknown_build";
-    return r;
+    return *c;
   }
+  VendorCommand unknown;
+  unknown.opcode = opcode;
+  unknown.disposition = VendorDisposition::Rejected;
+  unknown.status = 0x01;
+  unknown.command_complete = false;
+  return unknown;
+}
 
- private:
-  BluetoothBuildProfile profile_;
-};
+// 22G100 table: corrected attribution preserved. 0xfe29 is BD_VSC_HP_EDR_HDR
+// (handler 0x10016acc0, 3-byte payload), NOT WRITE_HI_PRIO_CONN.
+inline VendorTable vendorTable22G100() {
+  VendorTable t;
+  {
+    VendorCommand c;
+    c.opcode = 0xfe29;
+    c.name = "BD_VSC_HP_EDR_HDR";
+    c.disposition = VendorDisposition::Unsupported;
+    c.index = 95;
+    c.handler = 0x10016acc0;
+    c.payload_length = 3;
+    c.evidence = VendorEvidence::StaticObserved;
+    c.source = "22G100 bluetoothd table entry + handler 0x10016acc0";
+    c.static_note = "payload[0]=input object byte0, payload[1]=input object byte1, payload[2]=low byte of handler arg1; field names UNKNOWN";
+    t.push_back(c);
+  }
+  {
+    VendorCommand c;
+    c.opcode = 0xff2a;
+    c.name = "BD_VSC_WRITE_HI_PRIO_CONN";
+    c.disposition = VendorDisposition::Unsupported;
+    c.index = 4;
+    c.handler = 0x100163624;
+    c.payload_length = 3;
+    c.evidence = VendorEvidence::StaticObserved;
+    c.source = "22G100 bluetoothd table entry + handler 0x100163624";
+    c.static_note = "payload[0]=x0 byte0, payload[1]=x0 byte1, payload[2]=low byte of x1; field names UNKNOWN";
+    t.push_back(c);
+  }
+  // No 22G100 send-path evidence found for these four: stay UNKNOWN/Unsupported.
+  for (uint16_t op : {0xfc01u, 0xfce2u, 0xfe37u, 0xfe3bu}) {
+    VendorCommand c;
+    c.opcode = op;
+    c.name = "UNKNOWN_22G100";
+    c.disposition = VendorDisposition::Rejected;
+    c.status = 0x01;
+    c.evidence = VendorEvidence::Unknown;
+    c.source = "no 22G100 send path recovered; never inherited from 24B156";
+    t.push_back(c);
+  }
+  return t;
+}
+
+// 24B156 reference model: records what kernel/bluetooth.cpp actually does,
+// but returns UpstreamReferenceMock and never claims complete execution.
+inline VendorTable vendorTable24B156() {
+  VendorTable t;
+  {
+    VendorCommand c;
+    c.opcode = 0xfc01;
+    c.name = "UNKNOWN_24B156_FC01";
+    c.disposition = VendorDisposition::UpstreamReferenceMock;
+    c.evidence = VendorEvidence::SourceConfirmed;
+    c.source = "kernel/bluetooth.cpp:252";
+    c.upstream_source_branch_confirmed = true;
+    c.upstream_source_state_change = "write(address, sizeof address)";
+    c.upstream_state_change_confirmed = true;
+    c.unconfirmed = "parameter length/fields, real response, completion";
+    t.push_back(c);
+  }
+  {
+    VendorCommand c;
+    c.opcode = 0xfce2;
+    c.name = "UNKNOWN_24B156_FCE2";
+    c.disposition = VendorDisposition::UpstreamReferenceMock;
+    c.evidence = VendorEvidence::SourceConfirmed;
+    c.confirmed_min_param_length = 4;
+    c.confirmed_max_param_length = 251;
+    c.upstream_source_branch_confirmed = true;
+    c.upstream_source_state_change = "memcpy(data, p, n); event[2] += n";
+    c.upstream_state_change_confirmed = true;
+    c.source = "kernel/bluetooth.cpp:253-256";
+    c.unconfirmed = "meaning of data bytes, real response, completion";
+    t.push_back(c);
+  }
+  {
+    VendorCommand c;
+    c.opcode = 0xfe29;
+    c.name = "UNKNOWN_24B156_FE29";
+    c.disposition = VendorDisposition::UpstreamReferenceMock;
+    c.evidence = VendorEvidence::SourceConfirmed;
+    c.confirmed_min_param_length = 9;
+    c.confirmed_max_param_length = 9;
+    c.upstream_source_branch_confirmed = true;
+    c.upstream_source_state_change = "p[0]<=1 or 0x19 else status 0x12; scanning = p[0]!=0";
+    c.upstream_state_change_confirmed = true;
+    c.source = "kernel/bluetooth.cpp:257-263";
+    c.unconfirmed = "remaining 8 parameter bytes, real response, completion";
+    t.push_back(c);
+  }
+  {
+    VendorCommand c;
+    c.opcode = 0xfe37;
+    c.name = "UNKNOWN_24B156_FE37";
+    c.disposition = VendorDisposition::UpstreamReferenceMock;
+    c.evidence = VendorEvidence::SourceConfirmed;
+    c.confirmed_min_param_length = 12;
+    c.confirmed_max_param_length = 12;
+    c.upstream_source_branch_confirmed = true;
+    c.upstream_source_state_change = "none in branch (required(12) only)";
+    c.upstream_state_change_confirmed = true;
+    c.source = "kernel/bluetooth.cpp:264";
+    c.unconfirmed = "all 12 parameter fields, response, completion";
+    t.push_back(c);
+  }
+  {
+    VendorCommand c;
+    c.opcode = 0xfe3b;
+    c.name = "UNKNOWN_24B156_FE3B";
+    c.disposition = VendorDisposition::UpstreamReferenceMock;
+    c.evidence = VendorEvidence::SourceConfirmed;
+    c.confirmed_min_param_length = 1;
+    c.confirmed_max_param_length = 1;
+    c.upstream_source_branch_confirmed = true;
+    c.upstream_source_state_change = "event[2] += 248";
+    c.upstream_state_change_confirmed = true;
+    c.source = "kernel/bluetooth.cpp:265-267";
+    c.unconfirmed = "parameter meaning, real response, completion";
+    t.push_back(c);
+  }
+  return t;
+}
 
 }  // namespace idroid::bluetooth::r117_1_3_4
