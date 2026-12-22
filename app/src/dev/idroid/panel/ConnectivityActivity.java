@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import android.window.OnBackInvokedDispatcher;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.util.List;
+
+/**
+ * R117.1.1 unified, user-initiated connectivity permission UI.
+ * Each permission explains its purpose, can be declined, re-checks on resume, and never
+ * asks for location, BLUETOOTH_ADVERTISE or root/Shizuku. The page itself never blocks
+ * Guest startup: nothing is requested until the user taps a row/button.
+ */
+public final class ConnectivityActivity extends Activity {
+    private static final String PREFS = "connectivity_permissions";
+    private static final int REQ_WIFI = 201;
+    private static final int REQ_BT_SCAN = 202;
+    private static final int REQ_BT_CONNECT = 203;
+    private static final int REQ_PHONE = 204;
+
+    private Ui ui;
+    private int WHITE, GREY, GREEN, RED;
+    private TextView back, title;
+    private LinearLayout body;
+    private ScrollView scroll;
+    private boolean pendingScan;
+    private boolean pendingCellularRefresh;
+    private boolean pendingBluetoothRefresh;
+    private String scanMessage = "";
+
+    @Override protected void onCreate(Bundle saved) {
+        Ui.applyTheme(this);
+        Ui.applyIcon(this);
+        super.onCreate(saved);
+        ui = new Ui(this);
+        WHITE = ui.textPrimary;
+        GREY = ui.textSecondary;
+        GREEN = ui.ok;
+        RED = ui.error;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(ui.bg);
+        root.setFitsSystemWindows(true);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(8), dp(12), dp(16), dp(4));
+        back = new TextView(this);
+        back.setText("‹");
+        back.setTextSize(34);
+        back.setTextColor(GREEN);
+        back.setPadding(dp(8), 0, dp(12), dp(4));
+        back.setContentDescription(getString(R.string.back));
+        back.setOnClickListener(v -> finish());
+        bar.addView(back);
+        title = new TextView(this);
+        title.setTextSize(28);
+        title.setTextColor(WHITE);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setSingleLine();
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        bar.addView(title);
+        root.addView(bar);
+
+        scroll = new ScrollView(this);
+        body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(16), dp(8), dp(16), dp(24));
+        scroll.addView(body);
+        ui.column(body);
+        root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        setContentView(root);
+        if (Build.VERSION.SDK_INT >= 33) takeBack();
+        render();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        // Permission may have been granted or revoked in system Settings.
+        CellularLink.permissionChanged(this);
+        if (Build.VERSION.SDK_INT >= 31) BluetoothHostBridge.permissionChanged(this);
+        render();
+    }
+
+    @Override protected void onStop() {
+        BluetoothHostBridge.stopScan();
+        super.onStop();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString("scan_message", scanMessage);
+    }
+
+    @android.annotation.TargetApi(33)
+    private void takeBack() {
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::finish);
+    }
+
+    @Override @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        finish();
+    }
+
+    private void render() {
+        if (isFinishing() || isDestroyed()) return;
+        body.removeAllViews();
+        title.setText(R.string.connectivity_title);
+        ui.paragraph(body, getString(R.string.connectivity_intro));
+
+        LinearLayout perms = ui.card(body, getString(R.string.connectivity_permissions_heading));
+        permissionRow(perms, ConnectivityPermissionPolicy.WIFI_SCAN,
+                R.string.permission_wifi_title, R.string.permission_wifi_detail,
+                R.string.permission_wifi_rationale, REQ_WIFI, null);
+        permissionRow(perms, ConnectivityPermissionPolicy.BLUETOOTH_SCAN,
+                R.string.permission_bt_scan_title, R.string.permission_bt_scan_detail,
+                R.string.permission_bt_scan_rationale, REQ_BT_SCAN, null);
+        permissionRow(perms, ConnectivityPermissionPolicy.BLUETOOTH_CONNECT,
+                R.string.permission_bt_connect_title, R.string.permission_bt_connect_detail,
+                R.string.permission_bt_connect_rationale, REQ_BT_CONNECT, null);
+        permissionRow(perms, ConnectivityPermissionPolicy.PHONE_STATE,
+                R.string.permission_phone_title, R.string.permission_phone_detail,
+                R.string.permission_phone_rationale, REQ_PHONE, null);
+
+        LinearLayout wifi = ui.card(body, getString(R.string.connectivity_wifi_heading));
+        ui.row(wifi, getString(R.string.connectivity_wifi_scan),
+                getString(R.string.connectivity_wifi_scan_detail), v -> userScan());
+        if (!scanMessage.isEmpty())
+            ui.paragraph(body, scanMessage);
+        ui.row(wifi, getString(R.string.connectivity_wifi_state),
+                wifiStateSummary(), v -> { render(); });
+
+        LinearLayout cellular = ui.card(body, getString(R.string.connectivity_cellular_heading));
+        ui.row(cellular, getString(R.string.connectivity_cellular_state),
+                cellularSummary(), v -> {
+                    CellularLink.refresh();
+                    render();
+                });
+        ui.footer(cellular, getString(R.string.connectivity_cellular_note));
+
+        LinearLayout bt = ui.card(body, getString(R.string.connectivity_bluetooth_heading));
+        ui.row(bt, getString(R.string.connectivity_bluetooth_state),
+                bluetoothSummary(), v -> { if (BluetoothHostBridge.permitted(this)) render(); });
+        ui.row(bt, getString(R.string.connectivity_bluetooth_paired),
+                pairedSummary(), v -> { if (BluetoothHostBridge.permitted(this)) render(); });
+        ui.footer(bt, getString(R.string.connectivity_bluetooth_note));
+    }
+
+    private void permissionRow(LinearLayout group, String feature, int titleRes, int detailRes,
+                               int rationaleRes, int requestCode, Runnable afterGrant) {
+        boolean granted = isGranted(feature);
+        String permission = ConnectivityPermissionPolicy.permissionFor(feature, Build.VERSION.SDK_INT);
+        String state;
+        if (permission == null) state = getString(R.string.permission_unsupported);
+        else if (granted) state = getString(R.string.permission_granted);
+        else state = getString(R.string.permission_not_granted);
+        ui.row(group, getString(titleRes), getString(detailRes) + " · " + state, v -> {
+            if (permission == null) {
+                toast(getString(R.string.permission_unsupported));
+                return;
+            }
+            ask(feature, requestCode, rationaleRes, afterGrant);
+        });
+    }
+
+    private boolean isGranted(String feature) {
+        String permission = ConnectivityPermissionPolicy.permissionFor(feature, Build.VERSION.SDK_INT);
+        return permission != null
+                && checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean wasRequested(String feature) {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("requested_" + feature, false);
+    }
+
+    private void markRequested(String feature) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean("requested_" + feature, true).apply();
+    }
+
+    private void ask(String feature, int requestCode, int rationaleRes, Runnable afterGrant) {
+        String permission = ConnectivityPermissionPolicy.permissionFor(feature, Build.VERSION.SDK_INT);
+        if (permission == null) {
+            toast(getString(R.string.permission_unsupported));
+            return;
+        }
+        boolean granted = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+        boolean canShow = shouldShowRequestPermissionRationale(permission);
+        int decision = ConnectivityPermissionPolicy.decide(feature, Build.VERSION.SDK_INT,
+                granted, wasRequested(feature), canShow);
+        if (decision == ConnectivityPermissionPolicy.GRANTED) {
+            if (afterGrant != null) afterGrant.run();
+            render();
+            return;
+        }
+        if (decision == ConnectivityPermissionPolicy.UNSUPPORTED) {
+            toast(getString(R.string.permission_unsupported));
+            return;
+        }
+        if (decision == ConnectivityPermissionPolicy.OPEN_SETTINGS) {
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.permission_open_settings_title)
+                    .setMessage(R.string.permission_open_settings_detail)
+                    .setPositiveButton(R.string.permission_open_settings, (d, w) -> openAppSettings())
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show();
+            return;
+        }
+        // Explain the exact purpose first. Nothing is requested until the user taps Allow.
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.permission_rationale_title))
+                .setMessage(getString(rationaleRes))
+                .setPositiveButton(R.string.permission_allow, (d, w) -> {
+                    markRequested(feature);
+                    requestPermissions(new String[] { permission }, requestCode);
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void userScan() {
+        int state = WifiLink.requestScan(this);
+        if (state == WifiLink.SCAN_NEED_PERMISSION) {
+            pendingScan = true;
+            ask(ConnectivityPermissionPolicy.WIFI_SCAN, REQ_WIFI,
+                    R.string.permission_wifi_rationale, this::runScan);
+            return;
+        }
+        reportScan(state);
+    }
+
+    private void runScan() {
+        reportScan(WifiLink.requestScan(this));
+    }
+
+    private void reportScan(int state) {
+        if (state == WifiLink.SCAN_STARTED)
+            scanMessage = getString(R.string.connectivity_wifi_scan_started);
+        else if (state == WifiLink.SCAN_NEED_PERMISSION)
+            scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
+        else if (state == WifiLink.SCAN_UNSUPPORTED)
+            scanMessage = getString(R.string.connectivity_wifi_scan_unsupported);
+        else
+            scanMessage = getString(R.string.connectivity_wifi_scan_unavailable);
+        toast(scanMessage);
+        render();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean granted = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == REQ_PHONE) CellularLink.permissionChanged(this);
+        if (requestCode == REQ_BT_SCAN || requestCode == REQ_BT_CONNECT) {
+            if (Build.VERSION.SDK_INT >= 31) BluetoothHostBridge.permissionChanged(this);
+        }
+        if (requestCode == REQ_WIFI && pendingScan) {
+            pendingScan = false;
+            if (granted) runScan();
+            else scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
+        }
+        render();
+    }
+
+    private void openAppSettings() {
+        try {
+            Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (RuntimeException e) {
+            toast(getString(R.string.permission_open_settings_failed));
+        }
+    }
+
+    private String wifiStateSummary() {
+        if (!WifiLink.canScan(this)) return getString(R.string.connectivity_status_permission_required);
+        WifiLink link = WifiLink.currentForStatus();
+        return link == null ? getString(R.string.connectivity_status_unavailable) : link.statusSummary();
+    }
+
+    private String cellularSummary() {
+        File file = new File(Kernel.home(this), "cellular-state");
+        String text = readSmall(file);
+        if (text == null) return getString(R.string.connectivity_status_unavailable);
+        StringBuilder out = new StringBuilder();
+        for (String line : text.split("\n")) {
+            if (line.startsWith("permission=") || line.startsWith("sim=") || line.startsWith("service=")
+                    || line.startsWith("operator=") || line.startsWith("rat=") || line.startsWith("internet=")) {
+                if (out.length() > 0) out.append(" · ");
+                out.append(line);
+            }
+        }
+        return out.length() == 0 ? getString(R.string.connectivity_status_unavailable) : out.toString();
+    }
+
+    private String bluetoothSummary() {
+        if (!BluetoothHostBridge.supported(this)) return getString(R.string.permission_unsupported);
+        if (!BluetoothHostBridge.permitted(this)) return getString(R.string.connectivity_status_permission_required);
+        String snap = BluetoothHostBridge.refreshSnapshot(this);
+        String adapter = field(snap, "adapter");
+        String bonded = field(snap, "bonded");
+        return "adapter=" + adapter + " · bonded=" + bonded;
+    }
+
+    private String pairedSummary() {
+        if (!BluetoothHostBridge.permitted(this)) return getString(R.string.connectivity_status_permission_required);
+        List<BluetoothHostBridge.DeviceInfo> devices = BluetoothHostBridge.pairedDevices(this);
+        if (devices.isEmpty()) return getString(R.string.connectivity_bluetooth_none_paired);
+        StringBuilder out = new StringBuilder();
+        for (BluetoothHostBridge.DeviceInfo d : devices) {
+            if (out.length() > 0) out.append(", ");
+            out.append(d.name.isEmpty() ? d.address : d.name);
+        }
+        return out.toString();
+    }
+
+    private static String field(String snapshot, String key) {
+        if (snapshot == null) return "unavailable";
+        for (String line : snapshot.split("\n"))
+            if (line.startsWith(key + "=")) return line.substring(key.length() + 1);
+        return "unavailable";
+    }
+
+    private static String readSmall(File file) {
+        if (file == null || !file.isFile() || file.length() > 4096) return null;
+        try (FileInputStream in = new FileInputStream(file)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            return out.toString("UTF-8");
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private void toast(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    private int dp(float v) { return ui.dp(v); }
+}

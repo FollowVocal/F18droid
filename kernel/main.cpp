@@ -14,6 +14,7 @@
 #include <string>
 
 #include "battery.h"
+#include "bluetooth.h"
 #include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -47,7 +48,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--bluetooth-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -92,6 +93,7 @@ int main(int argc, char** argv) {
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
+  const char* bluetooth_socket = nullptr;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -144,6 +146,7 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) bluetooth_socket = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -180,6 +183,18 @@ int main(int argc, char** argv) {
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (bluetooth_socket) {
+    // R117.1.1: compile-and-launch wiring only. supported() still gates the virtual H4
+    // controller to the verified iPhone14,7 / 24B156 pair, so on the current 22G100
+    // Guest this disables the link and the previous idle bluetoothd path is unchanged.
+    bluetooth::socket_path = bluetooth_socket;
+    const auto& model = identity::get();
+    if (!bluetooth::supported(model.machine, model.os_build, bluetooth::socket_path))
+      bluetooth::socket_path = nullptr;
+    for (int j = 0; j < proc::g_nguest_env; ++j)
+      if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
+        bluetooth::socket_path = nullptr;
+  }
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。

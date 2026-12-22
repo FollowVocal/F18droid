@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_connectivity">Connectivity</string>
+    <string name="settings_connectivity_summary">Wi-Fi, Bluetooth and cellular permissions</string>
+    <string name="connectivity_title">Connectivity</string>
+    <string name="connectivity_intro">Permissions are requested only when you tap an item. You can decline any permission; features that need it stay unavailable. Location, Bluetooth advertising and root access are never requested.</string>
+    <string name="connectivity_permissions_heading">Permissions</string>
+    <string name="connectivity_wifi_heading">Wi-Fi</string>
+    <string name="connectivity_cellular_heading">Cellular</string>
+    <string name="connectivity_bluetooth_heading">Bluetooth</string>
+    <string name="permission_wifi_title">Nearby Wi-Fi devices</string>
+    <string name="permission_wifi_detail">Scan for nearby Wi-Fi networks when you ask</string>
+    <string name="permission_wifi_rationale">F18droid uses this permission only to scan nearby Wi-Fi networks after you tap Scan. It does not derive your location, and no scan is started automatically.</string>
+    <string name="permission_bt_scan_title">Bluetooth scanning</string>
+    <string name="permission_bt_scan_detail">Discover nearby Classic and BLE devices</string>
+    <string name="permission_bt_scan_rationale">This permission lets F18droid discover nearby Bluetooth Classic and BLE devices only after you tap a scan action. It is declared with neverForLocation and no location permission is requested.</string>
+    <string name="permission_bt_connect_title">Bluetooth connection</string>
+    <string name="permission_bt_connect_detail">Read adapter status, paired devices and GATT services</string>
+    <string name="permission_bt_connect_rationale">This permission lets F18droid read Bluetooth adapter and pairing status, connect to a device you choose, and enumerate or read and write GATT services. It does not make this device discoverable.</string>
+    <string name="permission_phone_title">Phone state</string>
+    <string name="permission_phone_detail">Read SIM, network type, signal and carrier metadata</string>
+    <string name="permission_phone_rationale">This permission lets F18droid show read-only cellular status: SIM state, service state, 2G/3G/4G/5G, signal level, roaming and carrier. It never changes your radio, SIM or eSIM.</string>
+    <string name="permission_granted">Granted</string>
+    <string name="permission_not_granted">Not granted</string>
+    <string name="permission_unsupported">Not supported on this Android version</string>
+    <string name="permission_rationale_title">Permission needed</string>
+    <string name="permission_allow">Allow</string>
+    <string name="permission_open_settings_title">Permission disabled</string>
+    <string name="permission_open_settings_detail">This permission was previously denied. Open the app settings to enable it explicitly. F18droid will not keep asking.</string>
+    <string name="permission_open_settings">Open settings</string>
+    <string name="permission_open_settings_failed">Cannot open app settings</string>
+    <string name="connectivity_wifi_scan">Scan Wi-Fi networks</string>
+    <string name="connectivity_wifi_scan_detail">User-triggered scan; requires Nearby Wi-Fi devices</string>
+    <string name="connectivity_wifi_scan_started">Scan requested. Results are shown by the Guest when the link is active.</string>
+    <string name="connectivity_wifi_scan_need_permission">Wi-Fi scanning is unavailable without permission</string>
+    <string name="connectivity_wifi_scan_unsupported">Wi-Fi scanning is not supported on this Android version</string>
+    <string name="connectivity_wifi_scan_unavailable">Wi-Fi scan could not start</string>
+    <string name="connectivity_wifi_state">Wi-Fi status</string>
+    <string name="connectivity_cellular_state">Cellular status</string>
+    <string name="connectivity_cellular_note">Values come from Android TelephonyManager only when Phone state is granted. Missing permission, SIM or service is shown as unavailable; no SIM or radio setting is changed.</string>
+    <string name="connectivity_bluetooth_state">Bluetooth status</string>
+    <string name="connectivity_bluetooth_paired">Paired devices</string>
+    <string name="connectivity_bluetooth_none_paired">None</string>
+    <string name="connectivity_bluetooth_note">This page does not turn Bluetooth on, start a scan or request discoverability. Scanning and GATT remain unavailable until the matching permissions are granted and the Guest bridge is enabled.</string>
+    <string name="connectivity_status_permission_required">Permission required</string>
+    <string name="connectivity_status_unavailable">Unavailable</string>
+</resources>

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_connectivity">連接與權限</string>
+    <string name="settings_connectivity_summary">Wi-Fi、藍牙與行動網路權限</string>
+    <string name="connectivity_title">連接與權限</string>
+    <string name="connectivity_intro">只有在你點擊對應項目時才會要求權限。你可以拒絕任何權限，依賴它的功能會保持無法使用。不會要求位置、藍牙廣播或 Root 權限。</string>
+    <string name="connectivity_permissions_heading">權限</string>
+    <string name="connectivity_wifi_heading">Wi-Fi</string>
+    <string name="connectivity_cellular_heading">行動網路</string>
+    <string name="connectivity_bluetooth_heading">藍牙</string>
+    <string name="permission_wifi_title">附近的 Wi-Fi 裝置</string>
+    <string name="permission_wifi_detail">由你主動觸發掃描附近 Wi-Fi 網路</string>
+    <string name="permission_wifi_rationale">F18droid 僅在你點擊掃描後使用此權限掃描附近 Wi-Fi 網路，不用於推斷位置，也不會自動掃描。</string>
+    <string name="permission_bt_scan_title">藍牙掃描</string>
+    <string name="permission_bt_scan_detail">發現附近的傳統藍牙與 BLE 裝置</string>
+    <string name="permission_bt_scan_rationale">此權限讓 F18droid 僅在你點擊掃描後發現附近的藍牙傳統與 BLE 裝置。已宣告 neverForLocation，不會要求位置權限。</string>
+    <string name="permission_bt_connect_title">藍牙連線</string>
+    <string name="permission_bt_connect_detail">讀取介面卡狀態、已配對裝置與 GATT 服務</string>
+    <string name="permission_bt_connect_rationale">此權限讓 F18droid 讀取藍牙介面卡與配對狀態，連線你選擇的裝置，並列出或讀寫 GATT 服務。不會讓本機可被發現。</string>
+    <string name="permission_phone_title">電話狀態</string>
+    <string name="permission_phone_detail">讀取 SIM、網路類型、訊號與電信業者資訊</string>
+    <string name="permission_phone_rationale">此權限讓 F18droid 顯示唯讀行動網路狀態：SIM 狀態、服務狀態、2G/3G/4G/5G、訊號等級、漫遊與電信業者。不會修改基頻、SIM 或 eSIM。</string>
+    <string name="permission_granted">已授權</string>
+    <string name="permission_not_granted">未授權</string>
+    <string name="permission_unsupported">目前 Android 版本不支援</string>
+    <string name="permission_rationale_title">需要權限</string>
+    <string name="permission_allow">允許</string>
+    <string name="permission_open_settings_title">權限已停用</string>
+    <string name="permission_open_settings_detail">此權限先前被拒絕。請在應用程式設定中手動開啟，F18droid 不會反覆彈出視窗。</string>
+    <string name="permission_open_settings">開啟設定</string>
+    <string name="permission_open_settings_failed">無法開啟應用程式設定</string>
+    <string name="connectivity_wifi_scan">掃描 Wi-Fi 網路</string>
+    <string name="connectivity_wifi_scan_detail">使用者主動觸發；需要「附近的 Wi-Fi 裝置」權限</string>
+    <string name="connectivity_wifi_scan_started">已要求掃描；連結啟用後由 Guest 顯示結果。</string>
+    <string name="connectivity_wifi_scan_need_permission">未授權，無法掃描 Wi-Fi</string>
+    <string name="connectivity_wifi_scan_unsupported">目前 Android 版本不支援 Wi-Fi 掃描</string>
+    <string name="connectivity_wifi_scan_unavailable">無法啟動 Wi-Fi 掃描</string>
+    <string name="connectivity_wifi_state">Wi-Fi 狀態</string>
+    <string name="connectivity_cellular_state">行動網路狀態</string>
+    <string name="connectivity_cellular_note">只有取得「電話狀態」權限後才會從 Android TelephonyManager 讀取；缺少權限、SIM 或無服務時顯示不可用，不修改 SIM 或射頻設定。</string>
+    <string name="connectivity_bluetooth_state">藍牙狀態</string>
+    <string name="connectivity_bluetooth_paired">已配對裝置</string>
+    <string name="connectivity_bluetooth_none_paired">無</string>
+    <string name="connectivity_bluetooth_note">此頁面不會開啟藍牙、啟動掃描或要求可被發現。只有授予相應權限並啟用 Guest 橋接後，掃描與 GATT 才可用。</string>
+    <string name="connectivity_status_permission_required">需要權限</string>
+    <string name="connectivity_status_unavailable">不可用</string>
+</resources>

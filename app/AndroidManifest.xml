@@ -14,19 +14,18 @@
     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- R117.1: Wi-Fi scan bridge. neverForLocation suppresses location derivation;
-         no ACCESS_FINE_LOCATION is declared. Scan results still depend on the user
-         granting this permission (the bridge catches SecurityException otherwise). -->
+    <!-- R117.1.1: Wi-Fi scan bridge. Runtime NEARBY_WIFI_DEVICES is requested only from the
+         user-initiated Connectivity page or Guest CMD_SCAN; neverForLocation and no location permission. -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
-    <!-- R117.1: Bluetooth discovery/GATT source is present but not yet wired into a
-         Host service; permissions are declared without runtime auto-request. -->
+    <!-- R117.1.1: minimal Bluetooth Host Bridge. Runtime BLUETOOTH_SCAN/CONNECT are requested
+         individually from the Connectivity page; BLUETOOTH_ADVERTISE is intentionally absent. -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <!-- R117.1: cellular metadata provider only. Never requested automatically; if the
+    <!-- R117.1.1: cellular metadata provider only. Never requested automatically; if the
          user has not granted it, CellularLink publishes an unavailable snapshot. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -89,6 +88,12 @@
             android:taskAffinity="${APPLICATION_ID}.settings"
             android:screenOrientation="portrait" />
         <activity
+            android:name=".ConnectivityActivity"
+            android:exported="false"
+            android:label="@string/connectivity_title"
+            android:theme="@style/Theme.Idroid"
+            android:screenOrientation="portrait" />
+        <activity
             android:name=".ServiceManagerActivity"
             android:exported="false"
             android:label="系统服务管理"
@@ -119,33 +124,37 @@
         <activity
             android:name=".InstallActivity"
             android:exported="true"
-            android:label="@string/ipa_target"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar"
-            android:taskAffinity=""
-            android:excludeFromRecents="true"
-            android:noHistory="true">
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <action android:name="android.intent.action.SEND_MULTIPLE" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/octet-stream" />
-                <data android:mimeType="application/zip" />
-                <data android:mimeType="application/x-zip-compressed" />
-                <data android:mimeType="application/x-ios-app" />
-                <data android:mimeType="application/x-itunes-ipa" />
-                <data android:mimeType="application/vnd.iphone" />
-            </intent-filter>
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.Idroid">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
                 <data android:mimeType="application/octet-stream" />
-                <data android:mimeType="application/zip" />
-                <data android:mimeType="application/x-zip-compressed" />
-                <data android:mimeType="application/x-ios-app" />
                 <data android:mimeType="application/x-itunes-ipa" />
-                <data android:mimeType="application/vnd.iphone" />
+                <data android:mimeType="application/x-ios-app" />
+                <data android:mimeType="application/ipa" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-itunes-ipa" />
+                <data android:mimeType="application/x-ios-app" />
+                <data android:mimeType="application/ipa" />
+            </intent-filter>
+        </activity>
+        <!-- Clipboard/URL handoff into iOS. -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Idroid"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
     </application>

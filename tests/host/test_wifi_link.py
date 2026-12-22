@@ -19,6 +19,7 @@ STUBS.update({
         public BroadcastReceiver receiver;
         public Context getApplicationContext() { return this; }
         public <T> T getSystemService(Class<T> type) { return type.cast(type.isInstance(cm) ? cm : wm); }
+        public int checkSelfPermission(String permission) { return 0; }
         public void registerReceiver(BroadcastReceiver r, IntentFilter f, int... flags) { receiver = r; }
         public void unregisterReceiver(BroadcastReceiver r) { if (receiver == r) receiver = null; }
     """,

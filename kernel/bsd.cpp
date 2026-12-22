@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "bsd_aio.h"
+#include "bluetooth.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
@@ -288,6 +289,13 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     }
     return host(fd);
+  }
+  if (bluetooth::socket_path &&
+      (!strcmp(host_path, bluetooth::kCommands) || !strcmp(host_path, bluetooth::kEvents))) {
+    bool commands = !strcmp(host_path, bluetooth::kCommands);
+    if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY))
+      return Sys::fail(d::EACCES_);
+    return host(bluetooth::open_endpoint(commands, lflags));
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);

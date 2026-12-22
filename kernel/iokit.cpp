@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "bluetooth.h"
 #include "commpage.h"
 #include "device_tree_value.h"
 #include "gpu.h"
@@ -937,6 +938,50 @@ void size_disk() {
   }
 }
 
+void add_bluetooth_services() {
+  if (!bluetooth::socket_path) return;
+  int platform = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (platform < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto publish = [&](Node n) {
+    n.id = ++top;
+    n.planes = 1;
+    n.props.t = Value::kDict;
+    n.parent = platform;
+    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  };
+  auto service = [&](const char* cls, const char* base = nullptr) -> Node& {
+    Node n;
+    n.name = n.cls = cls;
+    n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
+    if (base) n.chain.insert(n.chain.begin() + 1, base);
+    n.props.dict.emplace_back("IOClass", str(cls));
+    publish(std::move(n));
+    return g_nodes.back();
+  };
+  // iPhone14,7 / 24B156 service matches and HWIdentifiers from upstream #1684.
+  Value chip;
+  chip.t = Value::kNumber;
+  chip.num = 0x4387;
+  Value ids;
+  ids.t = Value::kDict;
+  ids.dict = {{"C", chip}, {"s", str("C2")}, {"P", str("Koa")}, {"V", str("USI")}};
+  service("AppleOLYHAL").props.dict.emplace_back("HWIdentifiers", std::move(ids));
+  service("AppleBluetoothModule");
+  service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");
+}
+
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
@@ -977,6 +1022,7 @@ void load() {
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
+  add_bluetooth_services();
   add_smc();
   add_haptics();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());

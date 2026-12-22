@@ -18,6 +18,7 @@ STUBS = {
     "android.content.Context": """
         public Context getApplicationContext() { return this; }
         public <T> T getSystemService(Class<T> type) { return null; }
+        public int checkSelfPermission(String permission) { return 0; }
     """,
     "android.net.Network": "",
     "android.net.NetworkCapabilities": """

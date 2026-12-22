@@ -186,6 +186,8 @@ public final class SettingsActivity extends Activity {
                 v -> go(Page.DISPLAY));
         ui.row(g, getString(R.string.settings_cat_controls), getString(R.string.settings_controls_summary),
                 v -> go(Page.CONTROLS));
+        ui.row(g, getString(R.string.settings_connectivity), getString(R.string.settings_connectivity_summary),
+                v -> startActivity(new Intent(this, ConnectivityActivity.class)));
         ui.row(g, getString(R.string.settings_cat_desktop), getString(R.string.settings_desktop_summary),
                 v -> go(Page.DESKTOP));
         ui.row(g, getString(R.string.settings_cat_advanced), getString(R.string.settings_advanced_summary),

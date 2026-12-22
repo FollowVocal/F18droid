@@ -11,7 +11,6 @@ final class CellularStatus {
     // Values mirror android.telephony.TelephonyManager / ServiceState / TelephonyDisplayInfo.
     static final int SIM_ABSENT = 1;
     static final int SIM_READY = 5;
-    static final int SIM_LOCKED = 2;      // PIN/PUK/network lock or not ready
     static final int STATE_IN_SERVICE = 0;
     static final int STATE_OUT_OF_SERVICE = 1;
     static final int STATE_EMERGENCY_ONLY = 2;
@@ -37,9 +36,28 @@ final class CellularStatus {
                 + "internet=unavailable\n";
     }
 
+    /** R117.1.1: explicit SIM selection metadata (never silently chooses a slot). */
+    static String unavailable(String permission, String selection, int slots) {
+        return unavailable(permission).replace("permission=" + clean(permission, "unknown") + "\n",
+                "permission=" + clean(permission, "unknown") + "\n"
+                        + "sim_selection=" + clean(selection, "unknown") + "\n"
+                        + "sim_slots=" + (slots >= 0 ? Integer.toString(slots) : "unknown") + "\n");
+    }
+
     static String snapshot(int simState, int serviceState, int networkType, int overrideNetworkType,
                            int signalLevel, boolean roaming, String operator, String transport,
                            boolean internetUp) {
+        return snapshot(simState, serviceState, networkType, overrideNetworkType, signalLevel,
+                roaming, operator, transport, internetUp, null, -1);
+    }
+
+    /**
+     * @param selection {@code null} for the original R117.1 key set, otherwise
+     *     none/single/default_data/ambiguous/unknown; ambiguous keeps fields unavailable.
+     */
+    static String snapshot(int simState, int serviceState, int networkType, int overrideNetworkType,
+                           int signalLevel, boolean roaming, String operator, String transport,
+                           boolean internetUp, String selection, int slots) {
         String sim;
         switch (simState) {
             case SIM_READY: sim = "ready"; break;
@@ -55,22 +73,29 @@ final class CellularStatus {
             case STATE_POWER_OFF: service = "power_off"; break;
             default: service = "unavailable"; break;
         }
-        String rat = radioTechnology(overrideNetworkType, networkType);
-        String signal = signalLevel >= 0 && signalLevel <= 4
+        boolean ambiguous = "ambiguous".equals(selection);
+        String rat = ambiguous ? "unavailable" : radioTechnology(overrideNetworkType, networkType);
+        String signal = !ambiguous && signalLevel >= 0 && signalLevel <= 4
                 ? Integer.toString(signalLevel) : "unavailable";
-        boolean serviceKnown = serviceState >= 0 && serviceState <= 3;
-        boolean hasOperator = operator != null && !operator.trim().isEmpty();
-        return "version=1\n"
-                + "available=" + (serviceKnown ? "true" : "false") + "\n"
-                + "permission=granted\n"
-                + "sim=" + sim + "\n"
-                + "service=" + service + "\n"
-                + "rat=" + rat + "\n"
-                + "signal=" + signal + "\n"
-                + "roaming=" + (serviceKnown ? (roaming ? "true" : "false") : "unavailable") + "\n"
-                + "operator=" + (hasOperator ? clean(operator.trim(), "unavailable") : "unavailable") + "\n"
-                + "transport=" + clean(transport, "unavailable") + "\n"
-                + "internet=" + (internetUp ? "up" : "down") + "\n";
+        boolean serviceKnown = !ambiguous && serviceState >= 0 && serviceState <= 3;
+        boolean hasOperator = !ambiguous && operator != null && !operator.trim().isEmpty();
+        StringBuilder out = new StringBuilder();
+        out.append("version=1\n")
+                .append("available=").append(serviceKnown ? "true" : "false").append('\n')
+                .append("permission=granted\n");
+        if (selection != null) {
+            out.append("sim_selection=").append(clean(selection, "unknown")).append('\n')
+                    .append("sim_slots=").append(slots >= 0 ? Integer.toString(slots) : "unknown").append('\n');
+        }
+        out.append("sim=").append(ambiguous ? "unavailable" : sim).append('\n')
+                .append("service=").append(ambiguous ? "unavailable" : service).append('\n')
+                .append("rat=").append(rat).append('\n')
+                .append("signal=").append(signal).append('\n')
+                .append("roaming=").append(serviceKnown ? (roaming ? "true" : "false") : "unavailable").append('\n')
+                .append("operator=").append(hasOperator ? clean(operator.trim(), "unavailable") : "unavailable").append('\n')
+                .append("transport=").append(clean(transport, "unavailable")).append('\n')
+                .append("internet=").append(internetUp ? "up" : "down").append('\n');
+        return out.toString();
     }
 
     /** Android's display override can say 5G where the raw data type still reports LTE. */

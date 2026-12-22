@@ -11,6 +11,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "bluetooth.h"
 #include "darwin.h"
 #include "identity.h"
 #include "log.h"
@@ -87,7 +88,10 @@ const Entry kEntries[] = {
     // bluetoothd looks here whether to start its chip. There is none, and answered 0 it gives up
     // ("chip boot failure"), exits, and launchd starts it again, for as long as the system runs, with
     // securityd, runningboardd and its clients busy each time. In a virtual machine it stays, idle.
-    {"kern.hv_vmm_present", {0}, [] { return i32(strcmp(g_exe_path, "/usr/sbin/bluetoothd") == 0); }},
+    {"kern.hv_vmm_present", {0}, [] {
+      return i32(identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
+    }},
+    {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},

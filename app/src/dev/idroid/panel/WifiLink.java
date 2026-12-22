@@ -142,6 +142,58 @@ final class WifiLink {
         if (link != null) link.shutdown();
     }
 
+    static final String SCAN_PERMISSION = "android.permission.NEARBY_WIFI_DEVICES";
+    static final int SCAN_STARTED = 0;
+    static final int SCAN_NEED_PERMISSION = 1;
+    static final int SCAN_UNSUPPORTED = 2;
+    static final int SCAN_UNAVAILABLE = 3;
+
+    /**
+     * R117.1.1: scanning requires a user-granted NEARBY_WIFI_DEVICES runtime permission.
+     * API < 33 is reported unsupported instead of falling back to location permission.
+     */
+    static boolean canScan(Context c) {
+        return Build.VERSION.SDK_INT >= 33
+                && c.checkSelfPermission(SCAN_PERMISSION) == 0;
+    }
+
+    /** Called only from an explicit user action (permission page or Guest CMD_SCAN). */
+    @SuppressWarnings("deprecation")
+    static int requestScan(Context c) {
+        if (Build.VERSION.SDK_INT < 33) return SCAN_UNSUPPORTED;
+        if (c.checkSelfPermission(SCAN_PERMISSION) != 0) return SCAN_NEED_PERMISSION;
+        WifiLink cur = instance;
+        if (cur == null) return SCAN_UNAVAILABLE;
+        WifiManager wm = cur.app.getSystemService(WifiManager.class);
+        if (wm == null) return SCAN_UNAVAILABLE;
+        try {
+            boolean ok = wm.startScan();
+            cur.publishScans();
+            return ok ? SCAN_STARTED : SCAN_UNAVAILABLE;
+        } catch (SecurityException e) {
+            return SCAN_NEED_PERMISSION;
+        }
+    }
+
+    /** Read-only status used by the permission page; never triggers a scan. */
+    static WifiLink currentForStatus() {
+        return instance;
+    }
+
+    String statusSummary() {
+        synchronized (lock) {
+            if (!started) return "unavailable";
+            if (last == null) return "link=starting · scan=unknown";
+            int associated = 0;
+            if (last.length >= 12)
+                associated = ByteBuffer.wrap(last).order(ByteOrder.LITTLE_ENDIAN).getInt(8);
+            int scans = 0;
+            if (lastScans != null && lastScans.length >= 12)
+                scans = ByteBuffer.wrap(lastScans).order(ByteOrder.LITTLE_ENDIAN).getInt(8);
+            return "associated=" + (associated != 0 ? "true" : "false") + " · scans=" + scans;
+        }
+    }
+
     /** Nudges the link to re-send when Android's default IPv4 route changes (e.g. VPN or cellular). */
     static void refresh() {
         WifiLink cur = instance;
@@ -726,11 +778,13 @@ final class WifiLink {
         b.getInt(); // arg
 
         if (op == CMD_SCAN) {
+            if (!canScan(app)) return;  // denied/revoked: never fabricate scan results
             WifiManager wm = app.getSystemService(WifiManager.class);
             if (wm != null) {
                 try {
                     wm.startScan();
                 } catch (SecurityException ignored) {
+                    return;
                 }
             }
             publishScans();

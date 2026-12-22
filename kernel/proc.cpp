@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "bluetooth.h"
 #include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -265,6 +266,9 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = "CI_LOSSY_COMPRESSED_INTERMEDIATES=0";
   }
   if (g_panel_env) out[n++] = g_panel_env;
+  // Only the guest bluetoothd gets the VIRT transport, and only when main.cpp kept the
+  // verified Bluetooth link enabled (null on the current 22G100 target).
+  if (bluetooth::socket_path && bluetooth::daemon(gpath)) out[n++] = bluetooth::kTransport;
   return n;
 }
 

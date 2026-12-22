@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_connectivity">接続と権限</string>
+    <string name="settings_connectivity_summary">Wi-Fi・Bluetooth・モバイル通信の権限</string>
+    <string name="connectivity_title">接続と権限</string>
+    <string name="connectivity_intro">権限は項目をタップしたときだけ要求されます。どの権限も拒否でき、必要な機能は利用不可のままになります。位置情報、Bluetooth アドバタイズ、Root は要求しません。</string>
+    <string name="connectivity_permissions_heading">権限</string>
+    <string name="connectivity_wifi_heading">Wi-Fi</string>
+    <string name="connectivity_cellular_heading">モバイル通信</string>
+    <string name="connectivity_bluetooth_heading">Bluetooth</string>
+    <string name="permission_wifi_title">近くの Wi-Fi デバイス</string>
+    <string name="permission_wifi_detail">ユーザー操作時のみ近くの Wi-Fi をスキャン</string>
+    <string name="permission_wifi_rationale">F18droid はスキャンをタップしたときだけ近くの Wi-Fi ネットワークをスキャンするためにこの権限を使います。位置情報の推定には使わず、自動スキャンも行いません。</string>
+    <string name="permission_bt_scan_title">Bluetooth スキャン</string>
+    <string name="permission_bt_scan_detail">近くの Classic と BLE デバイスを検出</string>
+    <string name="permission_bt_scan_rationale">この権限はスキャン操作をタップしたときだけ近くの Bluetooth Classic / BLE デバイスを検出するために使います。neverForLocation を宣言し、位置情報権限は要求しません。</string>
+    <string name="permission_bt_connect_title">Bluetooth 接続</string>
+    <string name="permission_bt_connect_detail">アダプタ状態、ペアリング済みデバイス、GATT サービスを読み取る</string>
+    <string name="permission_bt_connect_rationale">この権限は Bluetooth アダプタとペアリング状態の読み取り、選択したデバイスへの接続、GATT サービスの列挙と読み書きに使います。この端末を検出可能にはしません。</string>
+    <string name="permission_phone_title">電話の状態</string>
+    <string name="permission_phone_detail">SIM、ネットワーク種別、信号、通信事業者の情報を読み取る</string>
+    <string name="permission_phone_rationale">この権限は SIM 状態、サービス状態、2G/3G/4G/5G、信号レベル、ローミング、通信事業者の読み取り専用表示に使います。無線、SIM、eSIM の設定は変更しません。</string>
+    <string name="permission_granted">許可済み</string>
+    <string name="permission_not_granted">未許可</string>
+    <string name="permission_unsupported">この Android バージョンでは非対応</string>
+    <string name="permission_rationale_title">権限が必要です</string>
+    <string name="permission_allow">許可</string>
+    <string name="permission_open_settings_title">権限が無効です</string>
+    <string name="permission_open_settings_detail">この権限は以前に拒否されました。アプリ設定で明示的に有効にしてください。F18droid は繰り返し要求しません。</string>
+    <string name="permission_open_settings">設定を開く</string>
+    <string name="permission_open_settings_failed">アプリ設定を開けません</string>
+    <string name="connectivity_wifi_scan">Wi-Fi をスキャン</string>
+    <string name="connectivity_wifi_scan_detail">ユーザー操作で実行。「近くの Wi-Fi デバイス」が必要</string>
+    <string name="connectivity_wifi_scan_started">スキャンを要求しました。リンク有効時に Guest が結果を表示します。</string>
+    <string name="connectivity_wifi_scan_need_permission">権限がないため Wi-Fi をスキャンできません</string>
+    <string name="connectivity_wifi_scan_unsupported">この Android バージョンは Wi-Fi スキャン非対応です</string>
+    <string name="connectivity_wifi_scan_unavailable">Wi-Fi スキャンを開始できません</string>
+    <string name="connectivity_wifi_state">Wi-Fi 状態</string>
+    <string name="connectivity_cellular_state">モバイル通信状態</string>
+    <string name="connectivity_cellular_note">「電話の状態」が許可された場合のみ Android TelephonyManager から読み取ります。権限、SIM、サービスがない場合は利用不可と表示し、SIM や無線設定は変更しません。</string>
+    <string name="connectivity_bluetooth_state">Bluetooth 状態</string>
+    <string name="connectivity_bluetooth_paired">ペアリング済みデバイス</string>
+    <string name="connectivity_bluetooth_none_paired">なし</string>
+    <string name="connectivity_bluetooth_note">このページは Bluetooth をオンにしたり、スキャンを開始したり、検出可能を要求したりしません。対応する権限が許可され Guest ブリッジが有効になるまで、スキャンと GATT は利用できません。</string>
+    <string name="connectivity_status_permission_required">権限が必要</string>
+    <string name="connectivity_status_unavailable">利用不可</string>
+</resources>
