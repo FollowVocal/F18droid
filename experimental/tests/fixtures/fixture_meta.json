@@ -1,0 +1,10 @@
+{
+  "test_only": true,
+  "owner_key": false,
+  "note": "Generated from an ephemeral test seed; not an owner key and not a real authorization token.",
+  "kernel_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "host_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "generation": 7,
+  "serial": 4242,
+  "now_epoch": 1798027200
+}

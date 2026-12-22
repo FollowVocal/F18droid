@@ -390,6 +390,19 @@ def main():
                         help="refuse a kernel manifest built from or packaged with a dirty source tree")
     args = parser.parse_args()
 
+    # R117.1.4: production packaging must never accept an experimental manifest.
+    manifest_path = args.manifest or os.path.join(os.path.abspath(args.build_dir),
+                                                  "kernel-build-config.json")
+    if os.path.isfile(manifest_path):
+        try:
+            pre_manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
+        except Exception as exc:
+            fail("unreadable kernel manifest %s: %s" % (manifest_path, exc))
+        if isinstance(pre_manifest, dict) and (
+                pre_manifest.get("experimental") is True or
+                str(pre_manifest.get("schema", "")).startswith("idroid-experimental")):
+            fail("experimental kernel manifest rejected by production packaging: " + manifest_path)
+
     source = os.path.abspath(args.source)
     build_dir = os.path.abspath(args.build_dir)
     installed_kernel = (os.path.abspath(args.installed_kernel) if args.installed_kernel
