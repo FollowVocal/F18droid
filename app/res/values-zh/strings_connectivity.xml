@@ -65,4 +65,5 @@
     <string name="connectivity_wifi_scan_reused_cache_unknown">已复用最近的真实扫描结果，未重复启动 Android 扫描。</string>
     <string name="connectivity_wifi_scan_stale">Android 通知未更新结果。已保留此前的真实扫描列表，且没有把它标记为新扫描。</string>
     <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED：Android 系统节流，未返回新的扫描结果。这不是本地调度节流；已保留此前的真实结果。</string>
+    <string name="connectivity_wifi_scan_change_wifi_missing">Wi-Fi 扫描配置错误：此构建缺少 CHANGE_WIFI_STATE。扫描已禁用；Wi-Fi 状态、Guest Internet 与 DNS 仍可正常工作。</string>
 </resources>

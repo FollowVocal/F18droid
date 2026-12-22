@@ -314,6 +314,14 @@ public final class ConnectivityActivity extends Activity {
             reportScan(WifiLink.SCAN_UNSUPPORTED);
             return;
         }
+        if (state == WifiScanPolicy.CHANGE_WIFI_STATE_MISSING) {
+            reportScan(WifiLink.SCAN_CONFIG_ERROR);
+            return;
+        }
+        if (state == WifiScanPolicy.WIFI_SERVICE_UNAVAILABLE) {
+            reportScan(WifiLink.SCAN_UNAVAILABLE);
+            return;
+        }
         if (state == WifiScanPolicy.LOCATION_SERVICES_OFF) {
             reportScan(WifiLink.SCAN_LOCATION_OFF);
             showLocationOffDialog();
@@ -383,7 +391,11 @@ public final class ConnectivityActivity extends Activity {
 
     private void reportBlockedScan() {
         int state = WifiLink.scanState(this);
-        if (state == WifiScanPolicy.LOCATION_SERVICES_OFF) reportScan(WifiLink.SCAN_LOCATION_OFF);
+        if (state == WifiScanPolicy.CHANGE_WIFI_STATE_MISSING)
+            reportScan(WifiLink.SCAN_CONFIG_ERROR);
+        else if (state == WifiScanPolicy.WIFI_SERVICE_UNAVAILABLE)
+            reportScan(WifiLink.SCAN_UNAVAILABLE);
+        else if (state == WifiScanPolicy.LOCATION_SERVICES_OFF) reportScan(WifiLink.SCAN_LOCATION_OFF);
         else if (state == WifiScanPolicy.UNSUPPORTED) reportScan(WifiLink.SCAN_UNSUPPORTED);
         else reportScan(WifiLink.SCAN_NEED_PERMISSION);
     }
@@ -408,12 +420,14 @@ public final class ConnectivityActivity extends Activity {
             scanUi.postDelayed(scanUiRefresh, 1500L);
         } else if (state == WifiLink.SCAN_NEED_PERMISSION) {
             int scanState = WifiLink.scanState(this);
-            if (scanState == WifiScanPolicy.NEED_NEARBY_WIFI)
+            if (scanState == WifiScanPolicy.NEARBY_WIFI_REQUIRED)
                 scanMessage = getString(R.string.connectivity_wifi_scan_need_nearby);
-            else if (scanState == WifiScanPolicy.NEED_FINE_LOCATION)
+            else if (scanState == WifiScanPolicy.FINE_LOCATION_REQUIRED)
                 scanMessage = getString(R.string.connectivity_wifi_scan_need_fine);
             else
                 scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
+        } else if (state == WifiLink.SCAN_CONFIG_ERROR) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_change_wifi_missing);
         } else if (state == WifiLink.SCAN_LOCATION_OFF) {
             scanMessage = getString(R.string.connectivity_wifi_scan_location_off);
         } else if (state == WifiLink.SCAN_THROTTLED) {

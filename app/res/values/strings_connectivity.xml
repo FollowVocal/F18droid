@@ -45,6 +45,7 @@
     <string name="connectivity_wifi_scan_location_off">Location permission is granted, but system location services are off. Turn on system location and scan again. Wi-Fi status and network connectivity are unaffected.</string>
     <string name="connectivity_wifi_scan_throttled">Scan requests are too frequent or the system returned no fresh results. The previous real results were kept; try again later.</string>
     <string name="connectivity_wifi_scan_unsupported">Wi-Fi scanning is not supported on this Android version</string>
+    <string name="connectivity_wifi_scan_change_wifi_missing">Wi-Fi scan configuration error: CHANGE_WIFI_STATE is missing from this build. Scanning is disabled; Wi-Fi status, Guest Internet and DNS keep working.</string>
     <string name="connectivity_wifi_scan_unavailable">Wi-Fi scan could not start or returned no fresh result</string>
     <string name="connectivity_location_settings_title">System location services are off</string>
     <string name="connectivity_location_settings_open">Open location settings</string>

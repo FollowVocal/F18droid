@@ -65,4 +65,5 @@
     <string name="connectivity_wifi_scan_reused_cache_unknown">最近の実際のスキャン結果を再利用しました。Android スキャンは再実行していません。</string>
     <string name="connectivity_wifi_scan_stale">Android から更新結果の通知はありませんでした。以前の実際の結果を保持し、新しいスキャンとは表示しません。</string>
     <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED：Android のスキャン制限により新しい結果が返されませんでした。ローカルなスケジュール制限ではなく、以前の実際の結果を保持しています。</string>
+    <string name="connectivity_wifi_scan_change_wifi_missing">Wi-Fi スキャンの設定エラー：このビルドには CHANGE_WIFI_STATE がありません。スキャンは無効ですが、Wi-Fi 状態、Guest インターネット、DNS は引き続き動作します。</string>
 </resources>

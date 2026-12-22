@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.location.LocationManager;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
@@ -176,10 +177,29 @@ final class WifiLink {
     static final int SCAN_COALESCED = 6;
     static final int SCAN_REUSED_CACHE = 7;
     static final int SCAN_SYSTEM_THROTTLED = 8;
+    static final int SCAN_CONFIG_ERROR = 9;
+
+    /** True once a scan was READY in this process, to distinguish revocation from first denial. */
+    private static volatile boolean hadScanPermission;
 
     static boolean hasPermission(Context c, String permission) {
         try {
             return c.checkSelfPermission(permission) == 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Normal install permission check (CHANGE_WIFI_STATE): PackageManager reports it
+     * granted only when the APK Manifest declares it. Never triggers a runtime prompt.
+     */
+    static boolean hasInstallPermission(Context c, String permission) {
+        try {
+            PackageManager pm = c.getPackageManager();
+            if (pm == null) return false;
+            return pm.checkPermission(permission, c.getPackageName())
+                    == PackageManager.PERMISSION_GRANTED;
         } catch (RuntimeException e) {
             return false;
         }
@@ -205,13 +225,21 @@ final class WifiLink {
      * Full scan readiness. R117.1.2.1 separates base Wi-Fi state (no location needed)
      * from scanning: startScan()/getScanResults() require ACCESS_FINE_LOCATION on every
      * supported API, plus NEARBY_WIFI_DEVICES on API 33+ and location services enabled.
+     * R117.1.2.3 also checks the Manifest/install permission CHANGE_WIFI_STATE and the
+     * presence of WifiManager, so a missing declaration is reported before startScan().
      */
     static int scanState(Context c) {
-        boolean nearby = !WifiScanPolicy.requiresNearbyWifi(Build.VERSION.SDK_INT)
+        int sdk = Build.VERSION.SDK_INT;
+        boolean nearby = !WifiScanPolicy.requiresNearbyWifi(sdk)
                 || hasPermission(c, WifiScanPolicy.NEARBY_WIFI_DEVICES);
-        boolean fine = !WifiScanPolicy.requiresFineLocation(Build.VERSION.SDK_INT)
+        boolean fine = !WifiScanPolicy.requiresFineLocation(sdk)
                 || hasPermission(c, WifiScanPolicy.ACCESS_FINE_LOCATION);
-        return WifiScanPolicy.evaluate(Build.VERSION.SDK_INT, nearby, fine, locationServicesEnabled(c));
+        boolean changeWifi = hasInstallPermission(c, WifiScanPolicy.CHANGE_WIFI_STATE);
+        boolean wifiService = c.getSystemService(WifiManager.class) != null;
+        int state = WifiScanPolicy.evaluate(sdk, nearby, fine, locationServicesEnabled(c),
+                changeWifi, wifiService, hadScanPermission);
+        if (state == WifiScanPolicy.READY) hadScanPermission = true;
+        return state;
     }
 
     static boolean canScan(Context c) {
@@ -222,8 +250,21 @@ final class WifiLink {
     static int requestScan(Context c) {
         int state = scanState(c);
         if (state == WifiScanPolicy.UNSUPPORTED) return SCAN_UNSUPPORTED;
-        if (state == WifiScanPolicy.NEED_NEARBY_WIFI
-                || state == WifiScanPolicy.NEED_FINE_LOCATION) return SCAN_NEED_PERMISSION;
+        if (state == WifiScanPolicy.CHANGE_WIFI_STATE_MISSING) {
+            Log.i(SCAN_LOG_TAG, "SCAN_PERMISSION_MISSING source=user_foreground state="
+                    + WifiScanPolicy.stateName(state) + " requestAtMs="
+                    + SystemClock.elapsedRealtime() + " resultGeneration=-1");
+            return SCAN_CONFIG_ERROR;
+        }
+        if (state == WifiScanPolicy.WIFI_SERVICE_UNAVAILABLE) return SCAN_UNAVAILABLE;
+        if (state == WifiScanPolicy.NEARBY_WIFI_REQUIRED
+                || state == WifiScanPolicy.FINE_LOCATION_REQUIRED
+                || state == WifiScanPolicy.PERMISSION_REVOKED) {
+            Log.i(SCAN_LOG_TAG, "SCAN_PERMISSION_MISSING source=user_foreground state="
+                    + WifiScanPolicy.stateName(state) + " requestAtMs="
+                    + SystemClock.elapsedRealtime() + " resultGeneration=-1");
+            return SCAN_NEED_PERMISSION;
+        }
         if (state == WifiScanPolicy.LOCATION_SERVICES_OFF) return SCAN_LOCATION_OFF;
         WifiLink cur = instance;
         if (cur == null) return SCAN_UNAVAILABLE;
@@ -785,13 +826,63 @@ final class WifiLink {
         return pos;
     }
 
+    private static String safeExceptionMessage(Throwable t) {
+        if (t == null) return "none";
+        String msg = t.getMessage();
+        if (msg == null) return "null";
+        msg = msg.replace('\n', ' ').replace('\r', ' ');
+        return msg.length() > 160 ? msg.substring(0, 160) : msg;
+    }
+
+    private static String completionStatusName(int status) {
+        switch (status) {
+            case WifiScanResultGate.RESULT_FRESH: return "RESULT_FRESH";
+            case WifiScanResultGate.RESULT_EMPTY_FRESH: return "RESULT_EMPTY_FRESH";
+            case WifiScanResultGate.RESULT_CACHE: return "RESULT_CACHE";
+            case WifiScanResultGate.RESULT_SYSTEM_THROTTLED: return "RESULT_SYSTEM_THROTTLED";
+            case WifiScanResultGate.RESULT_STALE_IGNORED: return "RESULT_STALE_IGNORED";
+            case WifiScanResultGate.RESULT_CACHE_REUSED: return "RESULT_CACHE_REUSED";
+            case WifiScanResultGate.RESULT_TIMEOUT: return "RESULT_TIMEOUT";
+            case WifiScanResultGate.RESULT_CANCELLED: return "RESULT_CANCELLED";
+            case WifiScanResultGate.RESULT_START_FAILED: return "RESULT_START_FAILED";
+            case WifiScanResultGate.RESULT_LOCAL_THROTTLED: return "RESULT_LOCAL_THROTTLED";
+            case WifiScanResultGate.RESULT_DEFERRED: return "RESULT_DEFERRED";
+            case WifiScanResultGate.RESULT_NONE: return "RESULT_NONE";
+            default: return "UNKNOWN_" + status;
+        }
+    }
+
+    private void logScanStartResult(String category, long requestId, int source,
+                                    long requestAtMs, long dispatchAtMs,
+                                    long baselineTimestampMs, int resultGeneration,
+                                    String startScanReturn, Throwable error,
+                                    int completionStatus) {
+        String exceptionType = error == null ? "none" : error.getClass().getName();
+        String exceptionMessage = error == null ? "none" : safeExceptionMessage(error);
+        Log.i(SCAN_LOG_TAG, category
+                + " requestId=" + requestId
+                + " source=" + WifiScanResultGate.sourceName(source)
+                + " requestAtMs=" + requestAtMs
+                + " dispatchAtMs=" + dispatchAtMs
+                + " baselineTimestampMs=" + baselineTimestampMs
+                + " resultGeneration=" + resultGeneration
+                + " startScanReturn=" + startScanReturn
+                + " exceptionType=" + exceptionType
+                + " exceptionMessage=" + exceptionMessage
+                + " completionStatus=" + completionStatusName(completionStatus));
+    }
+
     private int startScan(int source) {
         long now = SystemClock.elapsedRealtime();
         WifiScanResultGate.RequestDecision d = scanGate.request(source, now);
         long requestId = d.request == null ? -1L : d.request.id;
+        long requestAtMs = d.request == null ? now : d.request.requestAtMs;
+        long baselineTimestampMs = d.request == null ? -1L : d.request.baselineTimestampMs;
+        int resultGeneration = d.generation;
         Log.i(SCAN_LOG_TAG, "req src=" + WifiScanResultGate.sourceName(source)
                 + " id=" + requestId + " decision=" + WifiScanResultGate.decisionName(d.decision)
-                + " gen=" + d.generation);
+                + " requestAtMs=" + requestAtMs + " baselineTimestampMs=" + baselineTimestampMs
+                + " gen=" + resultGeneration);
         if (d.decision == WifiScanResultGate.DECISION_USER_THROTTLED) {
             synchronized (lock) {
                 lastScanStatus = "throttled";
@@ -826,8 +917,12 @@ final class WifiLink {
         }
 
         WifiManager wm = app.getSystemService(WifiManager.class);
+        long dispatchAtMs = SystemClock.elapsedRealtime();
         if (wm == null) {
-            scanGate.onPlatformStartResult(requestId, false, now);
+            scanGate.onPlatformStartResult(requestId, false, dispatchAtMs);
+            logScanStartResult("SCAN_START_REJECTED", requestId, source, requestAtMs,
+                    dispatchAtMs, baselineTimestampMs, resultGeneration,
+                    "wifi_service_unavailable", null, d.request.completionStatus);
             synchronized (lock) {
                 lastScanStatus = "unavailable";
             }
@@ -837,13 +932,20 @@ final class WifiLink {
             // startScan() returning true only accepts the request; the receiver plus
             // ScanResult.timestamp proves whether fresh results actually arrived.
             boolean accepted = wm.startScan();
-            scanGate.onPlatformStartResult(requestId, accepted, SystemClock.elapsedRealtime());
+            dispatchAtMs = SystemClock.elapsedRealtime();
+            scanGate.onPlatformStartResult(requestId, accepted, dispatchAtMs);
             if (!accepted) {
+                logScanStartResult("SCAN_START_REJECTED", requestId, source, requestAtMs,
+                        dispatchAtMs, baselineTimestampMs, resultGeneration,
+                        "false", null, d.request.completionStatus);
                 synchronized (lock) {
                     lastScanStatus = "unavailable";
                 }
                 return SCAN_UNAVAILABLE;
             }
+            logScanStartResult("SCAN_START_ACCEPTED", requestId, source, requestAtMs,
+                    dispatchAtMs, baselineTimestampMs, resultGeneration,
+                    "true", null, d.request.completionStatus);
             synchronized (lock) {
                 lastScanStatus = "awaiting";
             }
@@ -851,7 +953,15 @@ final class WifiLink {
             mainHandler.postDelayed(scanTimeout, SCAN_TIMEOUT_MS);
             return SCAN_STARTED;
         } catch (SecurityException e) {
-            scanGate.onPlatformStartResult(requestId, false, SystemClock.elapsedRealtime());
+            dispatchAtMs = SystemClock.elapsedRealtime();
+            scanGate.onPlatformStartResult(requestId, false, dispatchAtMs);
+            logScanStartResult("SCAN_START_SECURITY_EXCEPTION", requestId, source,
+                    requestAtMs, dispatchAtMs, baselineTimestampMs, resultGeneration,
+                    "exception", e, d.request.completionStatus);
+            Log.w(SCAN_LOG_TAG, "SCAN_PERMISSION_MISSING requestId=" + requestId
+                    + " source=" + WifiScanResultGate.sourceName(source)
+                    + " state=" + WifiScanPolicy.stateName(scanState(app))
+                    + " exceptionType=" + e.getClass().getName());
             synchronized (lock) {
                 lastScanStatus = "permission";
             }
@@ -932,7 +1042,8 @@ final class WifiLink {
             int generation = scanGate.invalidateForPermission(SystemClock.elapsedRealtime());
             // Permission revoked: withdraw stale entries instead of leaving them as current.
             publishScanTable(Collections.emptyList(), "permission", generation);
-            Log.i(SCAN_LOG_TAG, "broadcast denied; scan table cleared gen=" + generation);
+            Log.i(SCAN_LOG_TAG, "SCAN_PERMISSION_MISSING broadcast=denied; scan table cleared gen="
+                    + generation);
             return;
         }
         List<ScanResult> filtered = filterScanResults(raw);
@@ -940,8 +1051,22 @@ final class WifiLink {
         int outcome = scanGate.acceptBroadcast(SystemClock.elapsedRealtime(),
                 resultsUpdated, !filtered.isEmpty(), newest, readGeneration);
         int generation = scanGate.currentGeneration();
-        Log.i(SCAN_LOG_TAG, "broadcast outcome=" + outcome + " updated=" + resultsUpdated
-                + " count=" + filtered.size() + " gen=" + generation);
+        String category;
+        if (outcome == WifiScanResultGate.RESULT_FRESH
+                || outcome == WifiScanResultGate.RESULT_EMPTY_FRESH) {
+            category = "SCAN_RESULT_FRESH";
+        } else if (outcome == WifiScanResultGate.RESULT_CACHE) {
+            category = "SCAN_RESULT_CACHE";
+        } else if (outcome == WifiScanResultGate.RESULT_THROTTLED) {
+            category = "SCAN_SYSTEM_THROTTLED";
+        } else if (outcome == WifiScanResultGate.RESULT_STALE_IGNORED) {
+            category = "SCAN_RESULT_STALE";
+        } else {
+            category = "SCAN_RESULT_NONE";
+        }
+        Log.i(SCAN_LOG_TAG, category + " outcome=" + outcome + " updated=" + resultsUpdated
+                + " count=" + filtered.size() + " newestTimestampMs=" + newest
+                + " gen=" + generation);
         if (outcome == WifiScanResultGate.RESULT_FRESH) {
             publishScanTable(filtered, "updated", generation);
         } else if (outcome == WifiScanResultGate.RESULT_EMPTY_FRESH) {
@@ -994,7 +1119,7 @@ final class WifiLink {
             // Generation check and commit are atomic: an older snapshot finishing late
             // cannot replace a newer scan table or reuse an older IDWS sequence.
             if (!scanGate.acceptPublication(generation)) {
-                Log.i(SCAN_LOG_TAG, "publication rejected stale gen=" + generation);
+                Log.i(SCAN_LOG_TAG, "SCAN_RESULT_STALE publication rejected gen=" + generation);
                 return;
             }
             int seq = ++scanSeq;
@@ -1013,6 +1138,8 @@ final class WifiLink {
         boolean[] denied = new boolean[1];
         readCurrentScanResults(denied);
         publishScanTable(Collections.emptyList(), "permission", generation);
+        Log.i(SCAN_LOG_TAG, "SCAN_PERMISSION_MISSING permission_revoked=true scan table cleared gen="
+                + generation);
     }
 
     /** Called by ConnectivityActivity.onResume to withdraw stale results after a revocation. */

@@ -176,7 +176,9 @@ class BluetoothPermissionTest(unittest.TestCase):
         # R117.1.2.1: scan-only ACCESS_FINE_LOCATION is declared; COARSE stays absent.
         self.assertIn('android.permission.ACCESS_FINE_LOCATION', manifest)
         self.assertNotIn('android.permission.ACCESS_COARSE_LOCATION', manifest)
-        self.assertNotIn('android.permission.CHANGE_WIFI_STATE', manifest)
+        # R117.1.2.3: CHANGE_WIFI_STATE is required by WifiManager.startScan().
+        self.assertIn('android.permission.CHANGE_WIFI_STATE', manifest)
+        self.assertNotIn('android.permission.ACCESS_BACKGROUND_LOCATION', manifest)
 
 
 class CellularNetworkStateTest(unittest.TestCase):

@@ -65,4 +65,5 @@
     <string name="connectivity_wifi_scan_reused_cache_unknown">已重用最近的真實掃描結果，未重複啟動 Android 掃描。</string>
     <string name="connectivity_wifi_scan_stale">Android 通知未更新結果。已保留先前的真實掃描清單，且未標記為新掃描。</string>
     <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED：Android 系統節流，未回傳新的掃描結果。這不是本地排程節流；已保留先前的真實結果。</string>
+    <string name="connectivity_wifi_scan_change_wifi_missing">Wi-Fi 掃描設定錯誤：此建置缺少 CHANGE_WIFI_STATE。掃描已停用；Wi-Fi 狀態、Guest Internet 與 DNS 仍可正常運作。</string>
 </resources>

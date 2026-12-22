@@ -134,7 +134,10 @@ class ConnectivityPermissionFlowTest(unittest.TestCase):
         self.assertIn("android.permission.ACCESS_FINE_LOCATION", manifest)
         self.assertNotIn("android.permission.ACCESS_COARSE_LOCATION", manifest)
         self.assertNotIn("android.permission.BLUETOOTH_ADVERTISE", manifest)
-        self.assertNotIn("android.permission.CHANGE_WIFI_STATE", manifest)
+        # R117.1.2.3: CHANGE_WIFI_STATE is required by WifiManager.startScan().
+        self.assertIn("android.permission.CHANGE_WIFI_STATE", manifest)
+        self.assertNotIn("android.permission.ACCESS_BACKGROUND_LOCATION", manifest)
+        self.assertNotIn("moe.shizuku.manager.permission", manifest)
         self.assertIn("ConnectivityActivity", manifest)
         strings = read("app/res/values/strings_connectivity.xml")
         for key in ("permission_wifi_rationale", "permission_bt_scan_rationale",

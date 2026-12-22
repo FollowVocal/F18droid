@@ -89,10 +89,12 @@ class WifiScanSourceContracts(unittest.TestCase):
         manifest = read("app/AndroidManifest.xml")
         for token in ('android.permission.NEARBY_WIFI_DEVICES"',
                       'android:usesPermissionFlags="neverForLocation"',
-                      'android.permission.ACCESS_FINE_LOCATION"'):
+                      'android.permission.ACCESS_FINE_LOCATION"',
+                      'android.permission.CHANGE_WIFI_STATE"'):
             require_in(manifest, token, "manifest")
         for token in ("ACCESS_COARSE_LOCATION", "ACCESS_BACKGROUND_LOCATION",
-                      "CHANGE_WIFI_STATE", "moe.shizuku.manager.permission"):
+                      "moe.shizuku.manager.permission",
+                      "android.permission.BLUETOOTH_ADVERTISE"):
             require_not_in(manifest, token, "manifest")
         for locale in ("values", "values-zh", "values-ja", "values-b+zh+Hant"):
             strings = read(f"app/res/{locale}/strings_connectivity.xml")

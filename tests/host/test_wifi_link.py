@@ -18,6 +18,10 @@ STUBS.update({
         public final android.net.wifi.WifiManager wm = new android.net.wifi.WifiManager();
         public final android.location.LocationManager lm = new android.location.LocationManager();
         public BroadcastReceiver receiver;
+        public String getPackageName() { return "dev.idroid.panel.preview"; }
+        public android.content.pm.PackageManager getPackageManager() {
+            return new android.content.pm.PackageManager();
+        }
         public Context getApplicationContext() { return this; }
         public <T> T getSystemService(Class<T> type) {
             if (type.isInstance(cm)) return type.cast(cm);
@@ -36,6 +40,13 @@ STUBS.update({
         public static int e(String tag, String message) { return 0; }
     """,
     "android.content.ContentResolver": "",
+    "android.content.pm.PackageManager": """
+        public static final int PERMISSION_GRANTED = 0;
+        public static final int PERMISSION_DENIED = -1;
+        public int checkPermission(String permission, String packageName) {
+            return PERMISSION_GRANTED;
+        }
+    """,
     "android.content.BroadcastReceiver": "public void onReceive(Context c, Intent i) {}",
     "android.content.Intent": """
         public String getAction() { return "scan"; }

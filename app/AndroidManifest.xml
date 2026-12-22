@@ -14,6 +14,10 @@
     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- R117.1.2.3: WifiManager.startScan() requires CHANGE_WIFI_STATE (normal install
+         permission, never requested at runtime). It is declared only for scanning;
+         F18droid does not toggle Wi-Fi or change saved Wi-Fi configuration. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <!-- R117.1.1/R117.1.2.1: base nearby Wi-Fi access (API 33+), neverForLocation.
          Basic Wi-Fi state needs no location permission. -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
