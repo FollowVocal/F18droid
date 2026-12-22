@@ -24,16 +24,17 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * R117.1.1 minimal Bluetooth Android Host Bridge.
+ * LEGACY / TRANSITION: R117.1.1 BluetoothHostBridge (not the upstream architecture).
  *
- * Deliberately independent of CarPlay, Bluetooth audio, discoverability and
- * BLUETOOTH_ADVERTISE: only status, paired devices, Classic/LE discovery, bonding state,
- * GATT connect/disconnect, service discovery and characteristic/descriptor I/O.
- * Every entry point requires the user-granted BLUETOOTH_SCAN + BLUETOOTH_CONNECT pair;
- * denied/revoked permissions return an explicit error and never fabricate results.
+ * R117.1.3.1 keeps this file only for the existing read-only ConnectivityActivity UI.
+ * The new Host endpoint is {@link BluetoothLink}; active scan/pair/GATT entry points below
+ * are deliberately blocked so the two Bluetooth implementations cannot run in parallel.
+ * Do not add new BLE/Classic functionality here; migration is tracked in
+ * R117.1.3.1-LEGACY-BRIDGE.md.
  */
 final class BluetoothHostBridge {
     private static final String TAG = "iDroidBtBridge";
+    static final String ARCHITECTURE = "LEGACY_TRANSITION_READ_ONLY";
     static final BluetoothHostState state = new BluetoothHostState();
 
     interface Listener {
@@ -153,8 +154,10 @@ final class BluetoothHostBridge {
         try { return d.getName(); } catch (SecurityException e) { return ""; }
     }
 
-    /** Pairing state is reported by the adapter; no discoverable/ADVERTISE request is used. */
+    /** LEGACY / TRANSITION: pairing is not part of R117.1.3.1 and is blocked. */
     static boolean pair(Context c, String address) {
+        return false;
+        /* historical implementation retained for migration reference only
         BluetoothAdapter adapter = adapter(c);
         if (adapter == null || address == null || !BluetoothAdapter.checkBluetoothAddress(address))
             return false;
@@ -173,6 +176,7 @@ final class BluetoothHostBridge {
             Log.w(TAG, "Pairing request failed");
             return false;
         }
+        */
     }
 
     static String bondState(Context c, String address) {
@@ -189,8 +193,11 @@ final class BluetoothHostBridge {
         }
     }
 
-    /** Starts Classic inquiry or a BLE scan. Caller is an explicit user action. */
+    /** LEGACY / TRANSITION: blocked in R117.1.3.1; new scans belong to BluetoothLink. */
     static boolean startScan(Context c, boolean classic, Listener listener) {
+        if (listener != null) listener.onError("legacy_read_only");
+        return false;
+        /* historical implementation retained for migration reference only
         if (!permitted(c)) {
             if (listener != null) listener.onError("permission");
             return false;
@@ -215,6 +222,7 @@ final class BluetoothHostBridge {
         activeListener = listener;
         if (classic) return startClassicScan(activeApp, adapter);
         return startLeScan(adapter);
+        */
     }
 
     private static boolean startClassicScan(Context app, BluetoothAdapter adapter) {
@@ -335,6 +343,9 @@ final class BluetoothHostBridge {
     }
 
     static BluetoothGattClient connectGatt(Context c, String address, BluetoothGattClient.Callback cb) {
+        if (cb != null) cb.onError("legacy_read_only");
+        return null;
+        /* historical implementation retained for migration reference only
         if (!permitted(c)) {
             if (cb != null) cb.onError("permission");
             return null;
@@ -354,6 +365,7 @@ final class BluetoothHostBridge {
             return null;
         }
         return BluetoothGattClient.connect(c, device, cb);
+        */
     }
 
     /** Re-checks permissions on resume: revoked access immediately drops scans/GATT state. */

@@ -6,7 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Pure state machine for the minimal Bluetooth Host Bridge (R117.1.1).
+ * LEGACY / TRANSITION: pure state machine for the R117.1.1 Bluetooth Host Bridge.
+ * Retained only for the read-only ConnectivityActivity status view in R117.1.3.1.
  * Mirrors Android adapter/bond/GATT states without importing Android types so the
  * bridge lifecycle, pairing transitions and error recovery are covered offline (MOCK).
  */

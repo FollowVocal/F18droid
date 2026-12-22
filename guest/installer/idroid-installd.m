@@ -33,6 +33,7 @@
 #include <mach-o/loader.h>
 #include <notify.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "adhoc_sign.h"
@@ -52,6 +53,16 @@
 + (instancetype)server;
 - (BOOL)showControlCenter:(BOOL)show;
 - (BOOL)showNotificationCenter:(BOOL)show;
+@end
+
+// R117.1.3.1: only the Guest BluetoothManager is switched off; the Android radio is
+// owned by Android. The stock manager connects to bluetoothd asynchronously.
+@interface IDroidBluetoothManager : NSObject
++ (instancetype)sharedInstance;
++ (void)setSharedInstanceQueue:(dispatch_queue_t)queue;
+- (BOOL)available;
+- (BOOL)powered;
+- (BOOL)setPowered:(BOOL)powered;
 @end
 
 @interface MCMContainer : NSObject
@@ -475,8 +486,44 @@ static void scan(void) {
   }
 }
 
+static void turnOffWhenReady(IDroidBluetoothManager *manager, dispatch_queue_t queue, int tries) {
+  if ([manager available]) {
+    if ([manager powered]) [manager setPowered:NO];
+  } else if (tries > 0) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), queue, ^{
+      turnOffWhenReady(manager, queue, tries - 1);
+    });
+  }
+}
+
+// The kernel publishes kern.idroid.bluetooth=0 while the 22G100 H4 gate is closed, so
+// this helper is a no-op on a Guest without virtual H4 (the idle bluetoothd fallback stays).
+static void turnOffGuestBluetooth(void) {
+  int supported = 0;
+  size_t size = sizeof supported;
+  if (sysctlbyname("kern.idroid.bluetooth", &supported, &size, NULL, 0) || !supported) return;
+  static dispatch_queue_t queue;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ queue = dispatch_queue_create("dev.idroid.bluetooth", DISPATCH_QUEUE_SERIAL); });
+  dispatch_async(queue, ^{
+    static IDroidBluetoothManager *manager;
+    if (!manager) {
+      dlopen("/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager", RTLD_LAZY);
+      Class cls = NSClassFromString(@"BluetoothManager");
+      if (![cls respondsToSelector:@selector(setSharedInstanceQueue:)] ||
+          ![cls respondsToSelector:@selector(sharedInstance)]) return;
+      [cls setSharedInstanceQueue:queue];
+      manager = [cls sharedInstance];
+    }
+    if ([manager respondsToSelector:@selector(available)] && [manager respondsToSelector:@selector(powered)] &&
+        [manager respondsToSelector:@selector(setPowered:)])
+      turnOffWhenReady(manager, queue, 15);
+  });
+}
+
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
+  if (command == 'B') { turnOffGuestBluetooth(); return; }
   if (command == 'D') { checkNetwork(); return; }
   if (command == 'C' || command == 'N') {
     // SpringBoard presents these in the current interface orientation, without touching the app.

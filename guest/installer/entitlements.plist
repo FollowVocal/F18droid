@@ -13,5 +13,7 @@
   <key>com.apple.private.MobileContainerManager.allowed</key><true/>
   <key>com.apple.lsapplicationworkspace.rebuildappdatabases</key><true/>
   <key>com.apple.private.coreservices.canmaplsdatabase</key><true/>
+  <!-- R117.1.3.1: Guest BluetoothManager off quick action ('B'). -->
+  <key>com.apple.bluetooth.system</key><true/>
 </dict>
 </plist>

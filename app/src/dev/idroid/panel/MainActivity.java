@@ -28,6 +28,7 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
+    private final BluetoothPower bluetooth = new BluetoothPower(this);
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
     private int maxVolume;
@@ -569,6 +570,7 @@ public final class MainActivity extends Activity {
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
         if (fpsOverlay != null) fpsOverlay.setForeground(resumed && !small, small);
+        bluetooth.focus(resumed && hasWindowFocus() && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();
@@ -613,11 +615,13 @@ public final class MainActivity extends Activity {
         WindowBrightness.apply(this);
         applyImmersiveMode();
         refreshPanelInsets();
+        bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        bluetooth.focus(false);
         if (panel != null) panel.cancelTouches();
         returnKey.cancel();
         View decor = getWindow().peekDecorView();
@@ -677,6 +681,13 @@ public final class MainActivity extends Activity {
             returnKey.cancel();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
+        bluetooth.focus(resumed && hasFocus && !isInPictureInPictureMode());
+    }
+
+    @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        bluetooth.input();
     }
 
     @Override
@@ -800,6 +811,15 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        if (request == BluetoothPower.PERMISSION && bluetooth != null)
+            bluetooth.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == BluetoothPower.ENABLE && bluetooth != null)
+            bluetooth.enableResult(result == RESULT_OK);
     }
 
     /**
@@ -827,6 +847,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        bluetooth.stop();
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
