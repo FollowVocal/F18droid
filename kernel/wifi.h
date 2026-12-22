@@ -52,6 +52,9 @@ struct Report {
 };
 static_assert(sizeof(Report) == 84);
 
+// Stable guest en0 MAC address (also published by iokit's network services).
+inline constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+
 // One nearby AP in an 'IDWS' scan batch (u32 'IDWS', u32 scan_seq, u32 count, ScanEntry[count]).
 struct ScanEntry {
   int32_t rssi;
