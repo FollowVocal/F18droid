@@ -61,6 +61,7 @@ final class Kernel {
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
+        CellularLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         final File home = home(c);
         final File root = new File(home, "root");

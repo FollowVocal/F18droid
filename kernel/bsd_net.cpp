@@ -35,6 +35,7 @@
 #include "kevent.h"
 #include "log.h"
 #include "net_policy.h"
+#include "network_route.h"
 #include "proc.h"
 #include "torch.h"
 #include "wifi.h"
@@ -47,6 +48,30 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
+// R117.1: read the transport/cost flags NetworkLink publishes in each
+// network-v4 record. Only a record matching the current IPv4 source may
+// describe the active path (no borrowing across Wi-Fi/cellular handover).
+NetworkRoute network_route() {
+  NetworkRoute route{net_ipv4_source()};
+  if (!route.addr) return route;
+  char file[path::kMax + 32];
+  int flen = snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  if (flen < 0 || static_cast<size_t>(flen) >= sizeof file) return route;
+  if (FILE* f = fopen(file, "rb")) {
+    uint32_t entry[4];
+    while (fread(entry, sizeof entry, 1, f) == 1) {
+      if (entry[0] != route.addr) continue;
+      route.mask = entry[1];
+      route.gateway = entry[2];
+      route.flags = ntohl(entry[3]);
+      route.published = true;
+      break;
+    }
+    fclose(f);
+  }
+  return route;
+}
+
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
