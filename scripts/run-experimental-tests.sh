@@ -1,10 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# R117.1.4 offline test runner. No device/adb/install/deploy.
+# R117.1.4A offline test runner. No device/adb/install/deploy.
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-OUT="$ROOT/build/experimental/r117.1.4/tests"
+OUT="$ROOT/build/experimental/r117.1.4A/tests"
 mkdir -p "$OUT"
 
 echo "[1/4] legacy 50 mock tests"
@@ -38,15 +38,17 @@ java -cp "$OUT/host-classes" dev.idroid.panel.ExperimentalHostTests experimental
   > "$OUT/host-tests.log" 2>&1
 tail -1 "$OUT/host-tests.log"
 
-echo "[4/4] Static / build verification"
+echo "[4/4] Static / build verification (1214 Host + 1215 rollback)"
 python3 scripts/verify-experimental-build.py > "$OUT/verify.log" 2>&1
 cat "$OUT/verify-results.txt" >> "$OUT/verify.log"
 
 python3 - "$OUT" <<'PY'
 import os, re, sys
 out = sys.argv[1]
-required = """ExperimentalKernelBuildTest ExperimentalHostBuildTest ExperimentalManifestBindingTest ExperimentalKernelHashMismatchTest ExperimentalHostHashMismatchTest Ed25519ValidSignatureTest Ed25519InvalidSignatureTest Ed25519TamperedPayloadTest AuthorizationMachineMismatchTest AuthorizationBuildMismatchTest AuthorizationDarwinMismatchTest AuthorizationExpiredTest AuthorizationNotYetValidTest AuthorizationPermissionEscalationTest AuthorizationReplayTest AuthorizationRevocationTest AuthorizationGenerationMismatchTest AuthorizationKernelHashMismatchTest AuthorizationDuplicateJsonKeyTest AuthorizationUnknownFieldTest AuthorizationCorruptedTokenTest ProductionGateIsolationTest ProductionHostGateStillClosedTest UnknownBuildFailClosedTest ExperimentalTransportDefaultClosedTest ExperimentalTransportRevocationTest ExperimentalTransportShutdownTest ExperimentalTransportGenerationTest ExperimentalTransportNoRetryTest ExperimentalNoFakeHciSuccessTest ExperimentalNoVendorFakeSuccessTest ExperimentalLogIntegrityTest ExperimentalManifestIsolationTest ProductionBuildRejectsExperimentalManifestTest ExperimentalBuildRejectsProductionManifestTest ExperimentalOutputPathIsolationTest ExperimentalPackageIdentityTest ExperimentalSigningCertificateTest ExperimentalVersionCodeTest ExperimentalNoDevBDeploymentTest""".split()
+old_required = """ExperimentalKernelBuildTest ExperimentalHostBuildTest ExperimentalManifestBindingTest ExperimentalKernelHashMismatchTest ExperimentalHostHashMismatchTest Ed25519ValidSignatureTest Ed25519InvalidSignatureTest Ed25519TamperedPayloadTest AuthorizationMachineMismatchTest AuthorizationBuildMismatchTest AuthorizationDarwinMismatchTest AuthorizationExpiredTest AuthorizationNotYetValidTest AuthorizationPermissionEscalationTest AuthorizationReplayTest AuthorizationRevocationTest AuthorizationGenerationMismatchTest AuthorizationKernelHashMismatchTest AuthorizationDuplicateJsonKeyTest AuthorizationUnknownFieldTest AuthorizationCorruptedTokenTest ProductionGateIsolationTest ProductionHostGateStillClosedTest UnknownBuildFailClosedTest ExperimentalTransportDefaultClosedTest ExperimentalTransportRevocationTest ExperimentalTransportShutdownTest ExperimentalTransportGenerationTest ExperimentalTransportNoRetryTest ExperimentalNoFakeHciSuccessTest ExperimentalNoVendorFakeSuccessTest ExperimentalLogIntegrityTest ExperimentalManifestIsolationTest ProductionBuildRejectsExperimentalManifestTest ExperimentalBuildRejectsProductionManifestTest ExperimentalOutputPathIsolationTest ExperimentalPackageIdentityTest ExperimentalSigningCertificateTest ExperimentalVersionCodeTest ExperimentalNoDevBDeploymentTest""".split()
 extra_required = "ExperimentalAuthorizationStrictSchemaTest"
+new_required = """Stable1215BuildTest Stable1215SignatureTest Stable1215ProductionIsolationTest Experimental1214ManifestBindingTest Experimental1214NoProductionGateTest Rollback1215VersionOrderingTest""".split()
+all_req = old_required + [extra_required] + new_required
 merged = {}
 order = []
 for fn in ("cpp-tests.log", "host-tests.log", "verify-results.txt"):
@@ -59,23 +61,22 @@ for fn in ("cpp-tests.log", "host-tests.log", "verify-results.txt"):
         if name in ("ExperimentalManifestBindingUnitTest",):
             continue
         if name not in merged: order.append(name)
-        # worst status wins if duplicate
         rank = {"PASS": 0, "BLOCKED": 1, "FAIL": 2}
         if name not in merged or rank[status] > rank[merged[name][0]]:
             merged[name] = (status, detail)
-missing = [n for n in required if n not in merged]
-missing_extra = [] if extra_required in merged else [extra_required]
-all_req = required + [extra_required]
+missing = [n for n in all_req if n not in merged]
 passed = sum(1 for n in all_req if merged.get(n, ("MISSING",))[0] == "PASS")
 blocked = sum(1 for n in all_req if merged.get(n, ("MISSING",))[0] == "BLOCKED")
 failed = sum(1 for n in all_req if merged.get(n, ("MISSING",))[0] == "FAIL")
 legacy = [l.strip() for l in open(os.path.join(out, "prototype-50.log"), encoding="utf-8") if l.startswith("SUMMARY")]
+verdict = "ARTIFACTS_READY_FOR_DEPLOYMENT_REVIEW" if (not missing and passed == len(all_req) and blocked == 0 and failed == 0) else "NOT_READY"
 with open(os.path.join(out, "COMBINED-SUMMARY.md"), "w", encoding="utf-8") as f:
-    f.write("# R117.1.4 offline test summary\n\n")
+    f.write("# R117.1.4A offline test summary\n\n")
     f.write("- legacy: `%s`\n" % (legacy[-1] if legacy else "MISSING"))
-    f.write("- required new tests listed by spec: %d\n" % len(required))
-    f.write("- extra test added to reach 41: `%s`\n" % extra_required)
-    f.write("- new tests PASS=%d BLOCKED=%d FAIL=%d MISSING=%d\n\n" % (passed, blocked, failed, len(missing)+len(missing_extra)))
+    f.write("- original R117.1.4 required tests: %d (+1 extra schema test)\n" % len(old_required))
+    f.write("- new R117.1.4A required tests: %d\n" % len(new_required))
+    f.write("- total required new-stage checks: %d\n" % len(all_req))
+    f.write("- PASS=%d BLOCKED=%d FAIL=%d MISSING=%d\n\n" % (passed, blocked, failed, len(missing)))
     f.write("| Test | Status | Detail |\n|---|---|---|\n")
     for n in all_req:
         st, dt = merged.get(n, ("MISSING", "not executed"))
@@ -86,8 +87,8 @@ with open(os.path.join(out, "COMBINED-SUMMARY.md"), "w", encoding="utf-8") as f:
         for n in extras:
             st, dt = merged[n]
             f.write("| %s | %s | %s |\n" % (n, st, dt.replace("|", "/")))
-    f.write("\nFINAL_VERDICT=NOT_READY (Host APK blocked by versionCode conflict)\n")
-print("combined: required=%d pass=%d blocked=%d failed=%d missing=%d extras=%d" %
-      (len(all_req), passed, blocked, failed, len(missing)+len(missing_extra), len(extras)))
-sys.exit(0 if not missing and not missing_extra and failed == 0 and blocked == 0 else 1)
+    f.write("\nFINAL_VERDICT=%s\n" % verdict)
+print("combined: required=%d pass=%d blocked=%d failed=%d missing=%d extras=%d verdict=%s" %
+      (len(all_req), passed, blocked, failed, len(missing), len(extras), verdict))
+sys.exit(0 if verdict == "ARTIFACTS_READY_FOR_DEPLOYMENT_REVIEW" else 1)
 PY
