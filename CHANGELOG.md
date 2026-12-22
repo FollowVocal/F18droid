@@ -1,184 +1,76 @@
 # Changelog
 
-## R116.8 GPU Compatibility Update — build 1196 public source synchronization
+> 状态标签：**已实现** = 源码存在；**已离线验证** = 主机测试/静态检查通过；**已实机验证** = 有 DEV-A 或所有者真机记录；**尚未验证 / NOT TESTED / PENDING** = 没有完成对应验证。离线测试不构成真机兼容性通过，未列出的设备/功能不视为支持。
 
-Public `main` (source tag `v0.1.0-alpha.1-r116.8`) is synchronised to the frozen
-R116.8 / build 1196 source baseline. This update consolidates the R116.6–R116.8 GPU
-work and supersedes `r116.5` on `main`; `r116.5` and `v0.1.0-alpha.1` remain available.
-No APK, GitHub Release or other binary is published by this update.
+## R116.10.6 — Display Defaults Reset, Navigation Bar Insets & Feedback Repository Fix
 
-### GPU initialization, fallback and driver compatibility
+**状态：已实现；主机离线验证通过；尚未构建新 APK；真机验证待进行。**
 
-- **GPU initialization state machine and automatic fallback:** `GpuInitPolicy.java` and
-  `Gpu.java` model each initialization attempt with an isolated session/socket and try
-  the configured driver/floor sequence, closing failed attempts before the next one.
-- **Vulkan Adapter:** `gpu/host/vulkan_adapt.c`, `vulkan_adapt.h`,
-  `vulkan_adapt_fns.inc` and `vulkan_shim.c` build `libidroid_vulkan.so`; `--adapt`
-  exposes Vulkan 1.1/1.2 drivers to metal2vulkan as 1.3. The Adapter is available as an
-  explicit opt-in (`gpu-adapt` / `--adapt`) **and** is part of the ordinary
-  initialization failure fallback path; it is not "manual only". Full real-device
-  validation of low-version Vulkan conversion paths is still pending.
-- **PeerWatcher:** `gpu/host/peer_watch.hpp` adds an epoll thread (`peer-watch`) that
-  detects guest disconnect/hang-up and wakes blocked waits for cleanup, with a polling
-  fallback if the watcher thread fails.
-- **GPU host diagnostics:** optional `M2V_GPU_DIAG=1` capability/initialization-failure
-  diagnostics (`gpu-diag` app-private marker); no change to default logging.
+- 新增 **Restore Display Defaults / 恢复默认显示设置**（Settings → Display）：确认对话框后以单个 SharedPreferences 事务恢复 `display_mode=auto`、`pixel-perfect=false`、390 pt 默认宽度与 `scale=auto`；保留省电模式 AUTO 倍率逻辑，不删除 Guest 数据、不清理 Shader Cache、不改导航栏/输入法/GPU/壁纸偏好；恢复后刷新 Settings 并通知 `PanelView` 重算布局、清理旧触摸状态；界面大小与渲染质量提示需重启 Guest。
+- 新增 `DisplayDefaults.java`、`NavigationInsets.java`；调整 `MainActivity.applyPanelInsets()`、`Device.phoneDisplay()` / `rememberNavigationInsets()`、`PhoneDisplay.usablePanel()`、`PanelView.layoutScreen()`，尝试兼容 ColorOS Android 17 手势导航 insets，避免重复扣除并保留旧行为回退。
+- 反馈入口修正：`AppInfo.OFFICIAL_REPO = FollowVocal/F18droid`、`FEEDBACK_URL = https://github.com/FollowVocal/F18droid/issues`；`AppInfo.UPSTREAM_REPO = tiann/iDroid` 与上游源码链接保持不变；补齐日文反馈资源，新增静态 URL 测试 `test_17_feedback_repository_url`。
+- 离线验证：PhoneDisplayTest 105、DisplayModeTest 1310、DisplaySettingTest 7、DisplayDefaultsTest 52、NavigationInsetsTest 32、NavigationLayoutTest 62、Settings UI 17/17、identitytest 8/8、翻译检查、完整 javac 170 class 均通过。
+- 尚未验证：R116.10.6 修复未进入正式 APK；Persistent Navigation Bar 在 ColorOS 上的实际有效区域、显示恢复默认真机点击与重启行为均需新候选 APK 复验。上游 `#4302` 提供不同 insets 处理思路，尚未移植。
 
-### Rendering and pipeline compatibility
+## R116.10.4 — Final Device Regression Preparation (1207)
 
-- **Shader Translator `SEMANTICS_VERSION = 2473`** in metal2vulkan, isolating this
-  baseline's shader cache from earlier experimental versions. The first launch after
-  upgrading may recompile some shaders; do not manually clear the cache.
-- **#3061:** `storageBuffer16BitAccess` is optional for Adreno 6xx instead of a hard
-  initialization requirement.
-- **#3663:** cache permanent graphics pipeline creation failures to avoid repeated
-  stalls; **#2772 A+B:** inline sampler and vertex stride compatibility experiments
-  combined in the translator with Lavapipe validation tests.
-- **#3445:** reims-vgpu retains command-buffer handler blocks via `_Block_copy` and
-  covers handler lifetime/reentrancy in tests.
-- **#3658:** kernel publishes GPU vendor-id and device-id on a virtual IOKit parent.
-- The R116.5 fixes remain included: #1989 Surface Block release retry, #2413
-  threadgroup pointer PHI, #2495 command waiter milestone, #2768 metallib wrapper
-  without `MDSZ`, #2840 viewport transform selector, FPS overlay and desktop settings
-  entry fix.
+**状态：已实现（测试准备与构建）；离线验收通过；1207 随后在 DEV-A 实机回归；未公开发布。**
 
-### Kernel build configuration
+- 修正 1206 独立签名实验包的签名不连续问题：使用原 Preview 签名 `preview-test.jks` 重建 1207 实验 APK（`F18droid-v0.1.116.10.3-display-experimental.apk`），包名 `org.f18droid.panel.preview`，证书 SHA-256 与 R116.10-RC1 一致。
+- 保留 1196–1206、R116.10-RC1、1204 INPUTTRACE/HID_DRAIN、1206 独立签名实验 APK、GPU Checker 与 `preview-test.jks`；未覆盖历史 APK。
+- 完成显示/输入/GPU 测试矩阵、设备分配、日志命名（`F18droid-logs-`，兼容 `idroid-logs-`）、回滚方案与隐私验收文档；未修改 GPU/输入/显示生产源码。
+- 已离线验证：PhoneDisplayTest 105、DisplayModeTest 1310、DisplaySettingTest 7、Settings UI 15/15、identitytest 8/8、翻译检查、完整 javac 168 class；1207 APK 签名、zipalign、ABI、组件与隐私扫描通过。
+- 实机记录（R116.10.5 DEV-A，1207）：安装/启动/显示模式/Pixel-perfect/生命周期与 Spotlight 输入大部分通过；**Persistent Navigation Bar DM-06 异常**；多指、Pixel-perfect 406pt/2× 触摸、完整稳定性、逐 Format GPU 矩阵 = **NOT TESTED**。
 
-- Fixed Swap macros are declared in `kernel/swap-build-config.cmake`
-  (`SWAP_PACE_EXPERIMENT=1`, `SWAP_DIAG_DETAIL=0`) and compiled via target definitions
-  instead of shell inheritance.
-- `scripts/build.sh` builds into a dedicated `build/kernel-android` directory;
-  `scripts/verify-kernel-build.py` records and verifies actual compile flags, binary
-  hash, source/component provenance and installed payload; `scripts/build-apk.sh`
-  refuses a mismatched kernel build manifest.
+## R116.10.3 — Display Experimental Build (1206)
 
-### Source and build
+**状态：已实现并构建独立实验 APK；离线验收通过；未实机验证（NOT TESTED）。**
 
-- `third_party/metal2vulkan/` updated to `853d7dab1b78...` (upstream `ea3ae5c` +
-  patches `0001`–`0058`, pinned `Cargo.lock` SHA-256
-  `fe49a80ce607c42d1c207be076f2a88dad622a4d0fc7e4edf21fe3b4dbd501fa`).
-- `third_party/reims-vgpu/` updated to `06040cfa599a...` (upstream `abc5591f` +
-  prepare + patches `0001`–`0042`; pinned lockfile unchanged at SHA-256
-  `e7894f16e379bf7d746cc7b3ce66ccee82789b8d4e87a8e0c2c45dffc146fdbd`; vendored
-  `vendor/qemu` remains at submodule commit `cb715e98`).
-- Added complete `third_party/libadrenotools/` source at `8fae8ce254df...` with its
-  `linkernsbypass` submodule source at `aa3975893d83...`; BSD-2-Clause license texts
-  added under `licenses/libadrenotools/` and `licenses/linkernsbypass/`.
-- Added sanitized patches `metal2vulkan/0053`–`0058` and `reims-vgpu/0031`–`0042`.
-- Replaced `gpu/r116.5-series.conf` with `gpu/r116.8-series.conf` and updated
-  `scripts/gpu-sources.sh`; source-preparation verification reproduces both R116.8
-  snapshots file-for-file.
-- Updated README, BUILDING, SOURCE-MAPPING, MODIFICATIONS, KNOWN-ISSUES, GPU support
-  matrix, third-party/license notices, Rust crate inventory, issue templates and the
-  public identity templates for R116.8 / build 1196.
+- 基于 `r116.10.2-upstream-display` 构建 1206 独立签名实验 APK（`org.f18droid.panel.preview`，`versionName=0.1.116.10.3-display-experimental`），使用独立实验证书，不改 Preview 签名。
+- 验收 Auto/Fit/Fill/Native、Pixel-perfect、406 pt、`usablePanel`、`hairlineSnap`、`snapToHostRim`、F1/F2/F3 与隐私组件；APK 64 条目、ARM64 库、kernel PACE=1/DIAG=0、GPU Bundle 与 RC1 逐字节一致。
+- 明确未修改 GPU Feature 白名单、Maintenance8、Metal2Vulkan、`#1587`、AegirPoster、F1/F2/F3、Guest kbd/UIKit、HID、固定 Swap；未推送/未公开发布。
+- 后续 R116.10.4 因签名连续性重建为 1207；1206 文件原样保留。
 
-### Known limits / not included in this update
+## R116.10.2 — Upstream Display Integration (#1860 / #1896)
 
-- Intermittent display flicker root cause is **not confirmed**; owner reported no
-  obvious recurrence after an ordinary restart, but no full resolution is claimed.
-- No direct 1171 → 1196 real-device upgrade record; compatibility is static only.
-- Some GPU models, low-version Vulkan conversion paths, some PeerWatcher device
-  scenarios, and Metal2Vulkan host tests with toolchain differences or unresolved
-  failures remain unverified/not passed. PanVK is not officially integrated.
-- Wallpaper and Extended Range work remains deferred.
-- No APK, signing key, internal log/screenshot, binary Release or `alpha.2` tag is
-  added. The public source preview tag is `v0.1.0-alpha.1-r116.8`.
+**状态：已实现；离线验证通过；随后在 1207 DEV-A 实机覆盖主要显示路径；导航栏 insets 真机仍有异常。**
 
-## R116.5 / build 1171 — public source synchronization
+- 整合上游 `#1860` 物理比例高度与 `#1896` Pixel-perfect / 406 pt：`PhoneDisplay` 支持 320/346/390/406/460/520 pt、物理比例高度与偶数 Points 高度；新增 `pixel-perfect` 偏好，默认关闭。
+- `Device.phoneDisplay()` 统一 Settings 预览、Kernel `--phone-display` 与 GPU 几何；`PhoneDisplay.usablePanel()` 扣除 Persistent Navigation Bar insets；`MainActivity.applyPanelInsets()` 缓存 insets 供后台启动线程使用。
+- `DisplayMode.hairlineSnap()` 对应上游 hairline 补偿；`PanelView` 使用同一显示矩形绘制与触摸归一化；保留 Auto/Fit/Fill/Native；手动 `--panel` 兼容，非法 `--panel` 继续拒绝。
+- 修复 `#1860` review 提出的显式 `--panel` 与导航栏有效区域两个边界问题（离线）。
+- 离线验证：PhoneDisplayTest 105、DisplayModeTest 1310、DisplaySettingTest 7、Settings UI 15/15、identitytest 8/8、翻译、完整 javac 168 class。
+- 尚未验证/后续：不同 DPI、SurfaceControl 裁切、系统边缘手势、insets 时序需真机；未移植上游 360 pt、Auto 宽度、旋转/`surfaceScale`、顶部手势条与 `RimTouch`。
 
-Public `main` (tag `r116.5`) is synchronised to the frozen R116.5 / build 1171 source
-baseline. This is the first public source update since the R114 / 378 import.
+## R116.10.1 — Display Mode + Shader Fallback Research
 
-### App and display
+**状态：显示模式已实现并离线验证；Shader 降级仅研究/离线验证，未合入生产配置；尚未真机验证。**
 
-- Added the FPS overlay (`FpsOverlay.java`, `MainActivity.java`, `PanelView.java`,
-  `DisplayLink.java`, `Ui.java`) and string resources.
-- Fixed the desktop settings shortcut entry (`shortcuts_classic.xml` substitution in
-  `scripts/build-apk.sh` and related app changes), including the legacy launcher path.
+- 新显示模式 Auto / Fit / Fill / Native 与 Settings → Display 持久化（`display_mode`）；Auto 沿用历史 Fit 算术；Fill 等比例放大裁切、不拉伸；Native 1:1 居中（大于视图时回落 Fit）。
+- 不修改 Guest 原生分辨率、GPU Viewport 或固定 Swap 参数；黑边根因在源码层定位为旧 `PanelView` 固定 Guest 比例 Fit 居中。
+- Shader `#1587` 隔离研究与离线验证：证明 nearest pixel-coordinate sampler + 动态常量整数偏移子集的数学等价、SPIR-V 编译/验证与线性反例；目标 Spotlight `cnnConvWinograd` Kernel 适用性 **UNKNOWN**，未修改正式 GPU Feature 白名单、Maintenance8 或 Metal2Vulkan。
+- 未构建 APK、未分配 versionCode、未修改历史 APK。
 
-### GPU host and GPU libraries
+## R116.10 — UI Refresh, F1/F2/F3 Input Fixes, Log Naming & Privacy Build Prep
 
-- **#1989 Surface Block release**: `gpu/host/gpu-host.cpp` retries previously refused
-  surface-block releases when a context closes.
-- **#2413 Threadgroup Pointer PHI**: `metal2vulkan` lowers threadgroup global addresses
-  on pointer PHI edges and extends regression coverage.
-- **#2495 Command Waiter**: `metal2vulkan-runtime` wakes command-buffer waiters at their
-  requested milestone instead of conflating scheduled and completed states.
-- **#2768 Metallib Wrapper**: `reims-vgpu` sizes metallib bitcode from the wrapper when
-  `MDSZ` metadata is absent.
-- **#2840 Viewport Transform Selector**: `reims-vgpu` accepts the camera viewport
-  transform selector in the guest bundle.
-- **Shader Cache semantics version 2470** (`metal2vulkan` `a1ab39e5d`): avoids cache
-  collisions with older experimental branches; the first launch after upgrading may
-  recompile some shaders.
+**状态：已实现；主机离线验证通过；F1/F2/F3 与输入链路随后在 1207 DEV-A 实机验证（多指 NOT TESTED）；隐私构建仅预审。**
 
-### Source and build
+- 合并 Settings 分类页与本地化 `#2780`、统一 Material AlertDialog `#2048`，新增无设备 Settings UI 兼容性测试。
+- 合并 F1/F2/F3（保留原始提交，`--no-ff`）：F1 final UP/CANCEL 清理剩余真实触摸 slot；F2 生命周期边界取消活动触摸；F3 同步触摸 slot 与连接代次（`PanelLink.connectionGeneration` / `PanelView.linkGeneration`）。
+- 日志归档统一为 `F18droid-logs-YYYYMMDD-HHMMSS.zip` / `F18droid-logs/`，新增 `scripts/f18droid-logs.py` 与旧 `idroid-logs-*.zip` 读取兼容；LogShare 命名与旧日志兼容测试通过。
+- 可选 `IDROID_PRIVACY_BUILD=1` 路径映射预审（默认关闭）及 5 项预检测试；未修改 GPU 白名单、Maintenance8、Metal2Vulkan、AegirPoster、HID 线格式与固定 Swap。
+- 离线验证：Settings UI 13/13、PanelOutbox/Stress、hidpacktest、inputlifetest、翻译、LogShare 56 项、旧日志兼容 7 项、Privacy 5 项、完整 javac 161 class；未分配正式 versionCode、未发布 APK。
+- 实机补充（DEV-A 1207）：普通触摸、CANCEL、Spotlight、软键盘中英文、删除、前后台/重启恢复通过；多指 = **NOT TESTED**；Persistent Navigation Bar 异常。
 
-- `third_party/metal2vulkan/` updated to `a1ab39e5d` (upstream `ea3ae5c` + patches
-  `0001`–`0052`, with pinned `Cargo.lock`).
-- `third_party/reims-vgpu/` updated to `f009ca7` (upstream `abc5591f` + prepare +
-  patches `0001`–`0030`; vendored `vendor/qemu` content remains at submodule commit
-  `cb715e98`).
-- Added patches `metal2vulkan/0049`–`0052` and `reims-vgpu/0029`–`0030`; the R116.5
-  snapshot now applies the complete reims-vgpu series instead of the R114 subset.
-- Replaced `gpu/r114-series.conf` with `gpu/r116.5-series.conf` and updated
-  `scripts/gpu-sources.sh` to use it; removed the R114 worktree-local diagnostic delta
-  from the default public recipe.
-- Updated build, source-mapping, GPU support matrix, known-issues, third-party and issue
-  template documentation for R116.5 / build 1171.
+## R116.9 — GPU Compatibility Development
 
-### Not included in this update
+**状态：已实现并移植；主机/离线验证通过；实机验证待定（PENDING）。**
 
-- R116.1 wallpaper and splash experiments.
-- Historical Swap Pace and Deferred Release experiments.
-- The 1169 First-Alpha experimental implementation and unmerged GPU experimental
-  patches.
-- No APK, GitHub Release or `alpha.2` tag is created by this update. The public source
-  tag is `r116.5`; `v0.1.0-alpha.1` remains unchanged.
+- 从 R116.8 / 1196 基线移植 8 项 A 类 GPU 修复并保留独立提交/补丁：GPU 客户端握手不持全局锁（#2610）、host 控制连接关闭等待（#3065）、signal backtrace 行计数 clamp（#2966）、Metal2Vulkan scalar fragment color 直接使用已知成员值、1D texture array 单层视图按 1D 处理、reims-vgpu pipeline identity、`setAlphaTestReferenceValue:` 转发、接受 `setPrimitiveRestartEnabled:`。
+- 构建 1197 候选（`F18droid-v0.1.0-alpha.1-preview-r116.9.apk`）；`verify-kernel-build`、reims bundle、GPU host/shim、签名与逐条目差异验收通过；GpuInitPolicyTest、gpulocktest、test_gpu_control_wait、vulkanadapttest、Metal2Vulkan 定向测试通过。
+- 已知限制：Metal2Vulkan 全量运行仍有历史/工具链校验失败（2586 passed / 38 failed / 18 ignored），未宣称全量通过；PanVK 未集成；隐私构建实验未进入 1197；8 项修复的设备场景、1196 继承 GPU 初始化/Adapter/PeerWatcher 交互与闪屏回归 = **PENDING**；GPU 低版本路径与广泛兼容性未验证。
 
-## R115.1 — public repository build consistency
+## 早期内部基线归档
 
-- Added `gpu/r114-series.conf` and updated `scripts/gpu-sources.sh` so the default R114
-  GPU source preparation path reproduces the exact R114 snapshots: metal2vulkan
-  48 patches + pinned `third_party/metal2vulkan/Cargo.lock`; reims-vgpu upstream
-  `abc5591f` + prepare + patches `0001`–`0023` + `0028` + `reims-vgpu-r114-diag.diff`.
-  Historical patches `0024`–`0027` remain in `gpu/patches/reims-vgpu/` but are not
-  applied by default.
-- Verified source-preparation consistency from a fresh public clone (file-by-file
-  comparison against R114 snapshots); no full clean-host APK build or APK change.
-
-## v0.1.0-alpha.1 — R114/378 public source candidate
-
-- Public source repository established as an official GitHub fork of `tiann/iDroid`
-  retaining the forked-from relationship and upstream history/attribution.
-- `main` points to the sanitized R114/378 full source tree (based on
-  `tiann/iDroid` main at the time of import plus one public import commit).
-- Includes the complete metal2vulkan R114 source snapshot and its 48-patch series, plus
-  the exact R114 reims-vgpu snapshot at `abc5591f` (prepare + patches 0001–0023 + 0028 + five-file diagnostic delta; patches 0024–0027 are retained in the series but not applied in the snapshot).
-- Includes GPL/LGPL texts, Go notices, Rust crate SPDX inventory, third-party rights
-  notes, build guide, architecture notes and F18droid-specific issue templates.
-- Public-source sanitization/adaptation: `app/standalone.properties` uses `CHANGE_ME`
-  placeholders and the anime icon; installer build path uses the F18droid-owned vector
-  `assets/f18droid-installer-logo.svg`; upstream logo references in `site/` and
-  `assets/idroid-*.svg` are retained only as upstream reference and not deployed; root
-  GitHub Actions workflows that could auto-build/publish APKs or use credentials were
-  removed.
-- No runtime compatibility/GPU/kernel/swap/auth/network code was changed relative to
-  R114/378. No APK or release artifact is published in this repository.
-
-## 0.367-research (versionCode 367, internal F18droid candidate)
-
-- Project and Android app unified under the F18droid name and applicationId
-  `org.f18droid.panel`; centralized identity configuration introduced.
-- F18droid branding in UI, onboarding, about page, errors and zh/ja/en strings; upstream
-  tiann/iDroid attribution and GPL license retained.
-- Internal Intent actions made packageName-relative to avoid identity conflicts.
-- Owned guest components rebuilt with iOS 18.0 deployment target; reims-graphics still
-  at 27.0 for later review.
-- Host tests and BootGuardTest fixed; single iOS18 profile retained with old iOS27
-  profile rejected.
-
-## 0.366-research (versionCode 366, internal candidate)
-
-- Removed upstream update checks and iOS27 product support; independent applicationId,
-  app name, signing and centralized configuration introduced.
+- **0.367-research（versionCode 367）：** 项目/应用统一更名 F18droid、集中身份配置、本地化品牌文案、独立 Intent action、host 脚本与 BootGuardTest 修复；未完成实机验收。
+- **0.366-research：** 移除上游更新检查与 iOS27 产品入口，建立独立 applicationId/应用名/签名集中配置。

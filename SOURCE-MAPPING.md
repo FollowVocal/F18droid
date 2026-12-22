@@ -121,3 +121,14 @@ privacy/license audit was performed separately (R116.8-G reports).
 Read `gpu/README.md` and keep `gpu/r116.8-series.conf`, `gpu/patches/*`, `third_party/*`
 and this document in sync. Patches must use a public author identity and must never
 contain local paths, personal emails, serial numbers or credentials.
+
+## 7. R116.10 public source import (local import branch, not yet published)
+
+- Public baseline: `263144ad0dd359bc0048fb0d504a78b6c87becbb` (R116.8 / build 1196).
+- Local import branch: `r116.10-public-source` (prepared in R116.10.7.3; not pushed to any remote).
+- Reviewed private source range: `c1efcb69aae21eb9757e16f3c4f14cfa2e88161c` → `26741bf72dbd11e0e0e1b636cb4a9fcfe46bedaf` (**99 paths: 47 added, 52 modified, 0 deleted** in the private range). The import covers all 99 reviewed paths on the public baseline without replacing the public tree or importing private Git history. Relative to the public R116.8 baseline, `.github/ISSUE_TEMPLATE/bug.yml` is a new file (the public baseline carries `bug_report.yml`), so the final public diff is **48 A / 51 M / 0 D (99 paths)**; no public file is deleted.
+- Signing template: `app/standalone.properties` remains the unchanged public baseline template (versionCode 1196, `SIGNING_STORE=build/local-test.keystore`, `SIGNING_ALIAS=local-test`, placeholder `CHANGE_ME` passwords). The internal R61 research signing configuration is **not** imported.
+- Public-only material retained unchanged from the baseline: `LICENSE`, `THIRD-PARTY-NOTICES.md`, `third_party/`, `licenses/`, upstream copyright notices, and the GitHub fork relationship (`FollowVocal/F18droid` fork of `tiann/iDroid`).
+- Private feature commits referenced for audit only (not imported as Git objects or private history): F1 `aeef71588f3f4c2f40eecb9aa7cde5335bb6e042`, F2 `47131c74b76d481cfa2becfaae3644a3fc615067`, F3 `f3b0c99f225acf6fe060cf62bae333d07d16595f`, merge `c2ec886c96aa2da864edf9dce03f72d4748b75cf`.
+- Licensing: all upstream and third-party license files remain exactly as in the public baseline; no third-party license terms or notices are removed or replaced by this import.
+- Public lint normalization: CRLF line endings in `gpu/host/control_wait.hpp` converted to LF, and trailing spaces on blank lines removed in 8 added `app/res/values-b+zh+Hant/*.xml` files (no text or logic changes). `git diff --check` is clean.

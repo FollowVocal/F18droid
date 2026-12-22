@@ -8,8 +8,15 @@
 set -e
 cd "$(dirname "$0")/.."
 O=build/guest-installer
+PRIV=""
+if [ "${IDROID_PRIVACY_BUILD:-0}" = 1 ]; then
+  SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+  DEV=$(xcode-select -p)
+  PRIV="-ffile-prefix-map=$(pwd -P)=/idroid -ffile-prefix-map=$SDK=/iphoneos-sdk -ffile-prefix-map=$DEV=/toolchain"
+fi
 mkdir -p "$O"
-xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -g -Wall -fobjc-arc \
+# shellcheck disable=SC2086
+xcrun -sdk iphoneos clang $PRIV -arch arm64e -miphoneos-version-min=18.0 -O1 -g -Wall -fobjc-arc \
   -framework Foundation guest/installer/idroid-installd.m -o "$O/idroid-installd"
 rm -rf "$O/idroid-installd.dSYM"
 codesign -f -s - --entitlements guest/installer/entitlements.plist "$O/idroid-installd" 2>/dev/null
@@ -22,7 +29,9 @@ cp guest/share/Info.plist "$app/"
 icon="$O/AppIcon.icon"
 mkdir -p "$icon/Assets"
 cp guest/share/icon.json "$icon/"
-cp assets/f18droid-installer-logo.svg "$O/Logo.svg"
+sed -e '/^<rect /d' -e 's/width="400" height="400"/width="1024" height="1024"/' \
+  -e 's/viewBox="-200 -200 400 400"/viewBox="-146 -146 292 292"/' \
+  site/idroid-logo.svg > "$O/Logo.svg"
 sed '/#F5F5F7/d' "$O/Logo.svg" > "$icon/Assets/Robot.svg"
 sed '/#3DDC84/d' "$O/Logo.svg" > "$icon/Assets/Details.svg"
 xcrun actool "$icon" --compile "$app" --platform iphoneos --minimum-deployment-target 26.0 \
@@ -31,7 +40,8 @@ xcrun actool "$icon" --compile "$app" --platform iphoneos --minimum-deployment-t
 /usr/libexec/PlistBuddy -c "Merge $O/icons.plist" "$app/Info.plist"
 cp guest/share/Extension.plist "$ext/Info.plist"
 build_share() {
-  xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
+  # shellcheck disable=SC2086
+  xcrun -sdk iphoneos clang $PRIV -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \
     -framework Foundation -framework UIKit -framework UniformTypeIdentifiers -framework ImageIO \
     -framework CoreGraphics -framework QuartzCore -larchive guest/share/main.m guest/share/Preview.m "$@"
 }

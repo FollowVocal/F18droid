@@ -209,6 +209,8 @@
     <string name="settings_licenses">ライセンス</string>
     <string name="about_body">F18droid は tiann/iDroid（GPL-3.0-or-later）に基づく非公式・非営利の Darwin ユーザーランド互換性研究ブランチで、現在は iOS 18.6.2 に注力しています。Android アプリ内でこの端末のプロセッサ上で iPhone の iOS 18.6.2 を実行し、上流のリリースサービスへのアップデート確認は行いません。F18droid は Apple、Google、および上流 iDroid 作者とは無関係であり、承認も受けていません。</string>
     <string name="about_source">ソースコード</string>
+    <string name="about_feedback">フィードバック</string>
+    <string name="about_feedback_detail">F18droid の公式 GitHub で問題を報告</string>
     <string name="about_firmware">iOS ファームウェアは Apple のソフトウェアであり、Apple のサーバーからダウンロードされ Apple のライセンスのもとで使用されます。iDroid 自体には一切含まれていません。iDroid は Apple および Google とは無関係です。</string>
     <string name="about_trademark">F18droid は本研究ブランチの名称です。上流 iDroid の名称とロゴは上流プロジェクトに帰属し、出典表示のみに使用しています（TRADEMARKS.md を参照）。</string>
     <string name="licenses_body">F18droid は iDroid に基づくフリーソフトウェアです。GNU 一般公衆利用許諾書（GPL）バージョン 3 または（任意で）それ以降のバージョンの条件のもとで再配布・改変できます。無保証で提供されます。</string>

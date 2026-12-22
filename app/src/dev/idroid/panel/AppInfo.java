@@ -15,6 +15,9 @@ import android.net.Uri;
 final class AppInfo {
     static final String UPSTREAM_REPO = "tiann/iDroid";
     static final String SOURCE = "https://github.com/" + UPSTREAM_REPO;
+    /** This branch's own repository and issue tracker, separate from the upstream attribution. */
+    static final String OFFICIAL_REPO = "FollowVocal/F18droid";
+    static final String FEEDBACK_URL = "https://github.com/FollowVocal/F18droid/issues";
 
     private AppInfo() { }
 

@@ -33,7 +33,10 @@ public final class ServiceManagerActivity extends Activity {
     private int WHITE, GREY;
 
     private static final String[] FILTERS = {"ALL","CORE","OPTIONAL","ON_DEMAND","EXPERIMENTAL","ISOLATED"};
-    private static final String[] FILTER_LABELS = {"全部","核心保护","可选本地(待验证)","按需","实验","隔离"};
+    private static final int[] FILTER_LABEL_RES = {R.string.service_manager_filter_all,
+        R.string.service_manager_filter_core, R.string.service_manager_filter_optional,
+        R.string.service_manager_filter_on_demand, R.string.service_manager_filter_experimental,
+        R.string.service_manager_filter_isolated};
 
     @Override protected void onCreate(Bundle saved) {
         Ui.applyTheme(this);
@@ -48,15 +51,15 @@ public final class ServiceManagerActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(8), dp(12), dp(16), dp(4));
         TextView back = new TextView(this); back.setText("‹"); back.setTextSize(34); back.setTextColor(ui.ok);
-        back.setPadding(dp(8), 0, dp(12), dp(4)); back.setOnClickListener(v -> finish()); bar.addView(back);
-        TextView title = new TextView(this); title.setText("系统服务管理"); title.setTextSize(26);
+        back.setPadding(dp(8), 0, dp(12), dp(4)); back.setContentDescription(getString(R.string.back)); back.setOnClickListener(v -> finish()); bar.addView(back);
+        TextView title = new TextView(this); title.setText(R.string.service_manager_title); title.setTextSize(26);
         title.setTextColor(WHITE); title.setTypeface(Typeface.DEFAULT_BOLD); bar.addView(title);
         root.addView(bar);
         TextView note = new TextView(this);
-        note.setText("只读审计视图 · 22G100 · 未完成依赖与实机验证的服务不提供开关。配置修改需 Guest 停止后由启动流程应用。");
+        note.setText(R.string.service_manager_note);
         note.setTextColor(GREY); note.setTextSize(13); note.setPadding(dp(16), dp(4), dp(16), dp(8));
         root.addView(note);
-        search = new EditText(this); search.setHint("搜索中文名或原始 Label"); search.setTextColor(WHITE);
+        search = new EditText(this); search.setHint(R.string.service_manager_search_hint); search.setTextColor(WHITE);
         search.setHintTextColor(GREY); search.setSingleLine(true);
         search.addTextChangedListener(new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence s,int a,int b,int c){}
@@ -68,7 +71,7 @@ public final class ServiceManagerActivity extends Activity {
         tabs.setPadding(dp(8), dp(4), dp(8), dp(4));
         for (int i = 0; i < FILTERS.length; i++) {
             final String key = FILTERS[i];
-            TextView t = new TextView(this); t.setText(FILTER_LABELS[i]); t.setTextSize(12); t.setTextColor(ui.ok);
+            TextView t = new TextView(this); t.setText(FILTER_LABEL_RES[i]); t.setTextSize(12); t.setTextColor(ui.ok);
             t.setPadding(dp(8), dp(6), dp(8), dp(6));
             t.setOnClickListener(v -> { filter = key; applyFilter(); });
             tabs.addView(t);
@@ -92,7 +95,7 @@ public final class ServiceManagerActivity extends Activity {
             JSONArray arr = root.getJSONArray("services");
             for (int i = 0; i < arr.length(); i++) all.add(arr.getJSONObject(i));
         } catch (Exception e) {
-            Toast.makeText(this, "注册表读取失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, getString(R.string.service_manager_load_failed, String.valueOf(e.getMessage())), Toast.LENGTH_LONG).show();
         }
         applyFilter();
     }
@@ -106,36 +109,45 @@ public final class ServiceManagerActivity extends Activity {
             if (!q.isEmpty() && !hay.contains(q)) continue;
             shown.add(s);
         }
-        count.setText("显示 " + shown.size() + " / 共 " + all.size() + " 项 · 未验证服务仅可查看");
+        count.setText(getString(R.string.service_manager_count, shown.size(), all.size()));
         adapter.notifyDataSetChanged();
     }
 
     private void details(JSONObject s) {
         StringBuilder b = new StringBuilder();
-        b.append("原始 Label: ").append(s.optString("id")).append("\n");
-        b.append("分类: ").append(categoryLabel(s.optString("category"))).append("\n");
-        b.append("当前注册状态: ").append(s.optBoolean("in_current_cache") ? "已注册" : "未注册/禁用").append("\n");
-        b.append("plist 文件: ").append(s.optBoolean("plist_file_exists") ? "存在" : "缺失（不可误报为已恢复）").append("\n");
-        b.append("原始 RunAtLoad/KeepAlive/LaunchEvents: ")
-         .append(s.optBoolean("orig_run_at_load")).append(" / ")
-         .append(s.optBoolean("orig_keep_alive")).append(" / ")
-         .append(s.optBoolean("orig_launch_events")).append("\n");
-        b.append("历史裁切登记: ").append(s.optBoolean("in_fwprep_disabled_list") ? "在 fwprep disabled 列表" : "否").append("\n");
-        b.append("运行状态: 未知（当前版本未接入 Guest 进程查询）\n");
-        b.append("实机验证: ").append(s.optBoolean("device_verified") ? "已通过" : "未验证").append("\n");
-        b.append("是否允许用户修改: ").append(s.optString("category").equals("OPTIONAL") ? "待单项实机验证后才开放" : "否").append("\n");
-        b.append("原始路径: ").append(s.optString("plist_path")).append("\n");
-        b.append("\n当前为只读审计界面，不提供任意 launchctl 命令或受保护服务开关。");
-        new android.app.AlertDialog.Builder(this).setTitle(s.optString("id"))
-            .setMessage(b.toString()).setPositiveButton("关闭", null).show();
+        b.append(getString(R.string.service_manager_detail_label, s.optString("id")));
+        b.append(getString(R.string.service_manager_detail_category, categoryLabel(s.optString("category"))));
+        b.append(getString(R.string.service_manager_detail_registered,
+                getString(s.optBoolean("in_current_cache") ? R.string.service_manager_registered
+                        : R.string.service_manager_unregistered_disabled)));
+        b.append(getString(R.string.service_manager_detail_plist,
+                getString(s.optBoolean("plist_file_exists") ? R.string.service_manager_plist_exists
+                        : R.string.service_manager_plist_missing)));
+        b.append(getString(R.string.service_manager_detail_flags,
+                s.optBoolean("orig_run_at_load"), s.optBoolean("orig_keep_alive"),
+                s.optBoolean("orig_launch_events")));
+        b.append(getString(R.string.service_manager_detail_disabled,
+                getString(s.optBoolean("in_fwprep_disabled_list") ? R.string.service_manager_in_disabled_list
+                        : R.string.service_manager_no)));
+        b.append(getString(R.string.service_manager_runtime_unknown));
+        b.append(getString(R.string.service_manager_detail_verified,
+                getString(s.optBoolean("device_verified") ? R.string.service_manager_verified
+                        : R.string.service_manager_unverified)));
+        b.append(getString(R.string.service_manager_detail_editable,
+                getString("OPTIONAL".equals(s.optString("category")) ? R.string.service_manager_optional_pending
+                        : R.string.service_manager_no)));
+        b.append(getString(R.string.service_manager_detail_path, s.optString("plist_path")));
+        b.append(getString(R.string.service_manager_readonly_note));
+        Dialogs.builder(this).setTitle(s.optString("id"))
+            .setMessage(b.toString()).setPositiveButton(R.string.service_manager_close, null).show();
     }
 
-    private static String categoryLabel(String c) {
-        if ("CORE".equals(c)) return "核心保护 CORE";
-        if ("OPTIONAL".equals(c)) return "可选本地 OPTIONAL";
-        if ("ON_DEMAND".equals(c)) return "按需 ON_DEMAND";
-        if ("EXPERIMENTAL".equals(c)) return "实验 EXPERIMENTAL";
-        if ("ISOLATED".equals(c)) return "隔离 ISOLATED";
+    private String categoryLabel(String c) {
+        if ("CORE".equals(c)) return getString(R.string.service_manager_cat_core);
+        if ("OPTIONAL".equals(c)) return getString(R.string.service_manager_cat_optional);
+        if ("ON_DEMAND".equals(c)) return getString(R.string.service_manager_cat_on_demand);
+        if ("EXPERIMENTAL".equals(c)) return getString(R.string.service_manager_cat_experimental);
+        if ("ISOLATED".equals(c)) return getString(R.string.service_manager_cat_isolated);
         return c;
     }
 
@@ -154,9 +166,12 @@ public final class ServiceManagerActivity extends Activity {
             a.setText(s.optString("id")); a.setTextColor(WHITE); a.setTextSize(15);
             a.setSingleLine(true); a.setEllipsize(TextUtils.TruncateAt.MIDDLE); row.addView(a);
             TextView b = new TextView(ServiceManagerActivity.this);
-            String state = (s.optBoolean("in_current_cache") ? "已注册" : "未注册")
-                + (s.optBoolean("plist_file_exists") ? " · plist存在" : " · plist缺失")
-                + (s.optBoolean("device_verified") ? " · 已实机验证" : " · 未验证");
+            String state = getString(s.optBoolean("in_current_cache") ? R.string.service_manager_row_registered
+                        : R.string.service_manager_row_unregistered)
+                + " · " + getString(s.optBoolean("plist_file_exists") ? R.string.service_manager_row_plist_exists
+                        : R.string.service_manager_row_plist_missing)
+                + " · " + getString(s.optBoolean("device_verified") ? R.string.service_manager_row_verified
+                        : R.string.service_manager_row_unverified);
             b.setText(categoryLabel(s.optString("category")) + " · " + state);
             b.setTextColor(GREY); b.setTextSize(12); row.addView(b);
             return row;

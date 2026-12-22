@@ -1,29 +1,17 @@
-# Support and Scope
+# Support Scope
 
-F18droid is an **experimental compatibility layer** for running iOS environments on
-ARM64 Android devices. It targets early test hardware, not production devices.
+- Project / Android app: **F18droid**
+- Device: **iPhone14,7** (iPhone 14)
+- Profile: `iPhone14,7-ios18`
+- OS: iOS 18.6.2 / Build 22G100 / Darwin 24.6.0
 
-- Supported public source baseline: **R116.8 / build 1196**
-  (public source tag `v0.1.0-alpha.1-r116.8`; retained `r116.5` and `v0.1.0-alpha.1`).
-- This repository provides **source only**. There is no public APK download and no
-  GitHub Release binary. Closed-alpha APKs are handled separately under owner
-  authorization.
-- Before reporting an issue, read [`KNOWN-ISSUES.md`](KNOWN-ISSUES.md),
-  [`docs/GPU-SUPPORT-MATRIX.md`](docs/GPU-SUPPORT-MATRIX.md) and
-  [`docs/BUG-REPORT-TEMPLATE.md`](docs/BUG-REPORT-TEMPLATE.md).
-- Use the GitHub issue forms under `.github/ISSUE_TEMPLATE/`. Redact serial numbers,
-  local paths, account IDs, private logs and credentials.
-- **Never attach** APK files, signing keys/keystores, passwords, tokens, Apple firmware,
-  IPSW/system images or private logs.
+不提供 iOS27 固件下载、配置、安装或启动入口；宿主不连接上游 Release API。未来可能扩展 iPadOS18/tvOS18，但本轮不支持。仅用于离线、授权的兼容性研究。
 
-Upstream iDroid links (reference only; do not expect upstream to support F18droid changes):
+## Feedback
 
-- https://github.com/tiann/iDroid
-- https://github.com/tiann/iDroid/issues
-- https://github.com/tiann/iDroid/discussions
+F18droid user reports and log attachments go to the official F18droid issue tracker:
 
-F18droid does not provide a support SLA or guarantee that a particular GPU, Android
-version, application or Apple firmware combination will work. R116.8 improves GPU
-compatibility and initialization/fallback robustness, but does not claim universal GPU
-support, fully solved flicker, or completed validation of low-version Vulkan conversion
-paths.
+- https://github.com/FollowVocal/F18droid/issues
+- Read `KNOWN-ISSUES.md` and search existing issues first; attach a `F18droid-logs-*.zip` archive when possible.
+
+The upstream tiann/iDroid tracker is for upstream iDroid, not for F18droid builds. Upstream source attribution remains at https://github.com/tiann/iDroid.

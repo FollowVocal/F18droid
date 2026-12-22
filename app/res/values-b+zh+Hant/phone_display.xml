@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_display">顯示</string>
+
+    <string name="display_next_boot">下次在 iPhone 上啓動時生效。</string>
+
+    <string name="phone_zoom">界面大小</string>
+
+    <string name="phone_quality">渲染質量</string>
+
+    <string name="phone_points">寬 %1$d 點 · 點數越少，界面越大</string>
+
+    <string name="phone_next_boot">已保存。在安卓應用設置中強行停止 iDroid，再重新打開即可生效。默認寬度爲 390 點，倍率爲 3×。</string>
+
+    <string name="phone_quality_auto">自動 · 啓動時安卓處於省電模式用 2×，否則用 3×</string>
+
+    <string name="phone_pixel_perfect">像素對點顯示</string>
+    <string name="phone_pixel_perfect_detail">視窗夠大時，iPhone 畫面會以 1:1 比例置中顯示，周圍留黑邊。視窗較小時，畫面會縮小以符合視窗大小。</string>
+
+    <string name="settings_restore_display_defaults">恢復預設顯示設定</string>
+    <string name="settings_restore_display_defaults_detail">將顯示模式、介面大小與渲染品質恢復為預設值。</string>
+    <string name="settings_restore_display_title">恢復預設顯示設定？</string>
+    <string name="settings_restore_display_message">這將恢復顯示模式、介面大小與渲染品質的預設值，不會刪除 Guest 資料或其他設定。</string>
+    <string name="settings_restore_display_cancel">取消</string>
+    <string name="settings_restore_display_restore">恢復</string>
+    <string name="settings_restore_display_done">已恢復預設顯示設定。介面大小與渲染品質將在下次啟動 iPhone 時生效。</string>
+</resources>

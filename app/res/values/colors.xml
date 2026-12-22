@@ -34,4 +34,10 @@
     <color name="light_glass_top">#F7FFFFFF</color>
     <color name="light_glass_bottom">#F2E4F3EA</color>
     <color name="light_glass_line">#552E9D6B</color>
+
+    <!-- Dialog text and filled input fields (dark default and light green theme). -->
+    <color name="dialog_message">#FFD1D1D6</color>
+    <color name="dialog_input_fill">#FF2C2C2E</color>
+    <color name="light_dialog_message">#FF436356</color>
+    <color name="light_dialog_input_fill">#FFF1F8F4</color>
 </resources>

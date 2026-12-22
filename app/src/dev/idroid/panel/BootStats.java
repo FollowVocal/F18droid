@@ -10,6 +10,18 @@ final class BootStats {
     boolean failed, gpu, serviceGpu;
     Process child;
 
+    // Value-less ikernel flags from kernel/main.cpp; every other option takes one value.
+    static int optionWidth(String arg) {
+        if ("--keyboard".equals(arg) || "--mouse".equals(arg) || "--gamepad".equals(arg)) return 7;
+        if ("--direct-lookup".equals(arg)) return 1;
+        return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
+                || "--tweaks".equals(arg) || "--avc-decoder".equals(arg)
+                || "--hevc-decoder".equals(arg) || "--vp9-decoder".equals(arg)
+                || "--av1-decoder".equals(arg) || "--pacga-trap".equals(arg)
+                || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
+                || "--no-frame-pace".equals(arg) ? 1 : 2;
+    }
+
     // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp).
     static boolean requestsGpu(java.util.List<String> command) {
         for (int i = 1; i + 1 < command.size() && command.get(i).startsWith("-"); i += 2) {

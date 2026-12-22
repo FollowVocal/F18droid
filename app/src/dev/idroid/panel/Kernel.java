@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import android.content.Context;
-import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -132,11 +131,9 @@ final class Kernel {
         PhoneDisplay display = null;
         android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
         int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
-        // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
-        PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
+        // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率（含宿主机物理比例与导航栏扣除）。
         try {
-            display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
-                    power != null && power.isPowerSaveMode()).effective(extra);
+            display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid phone display option", e);
         }
@@ -149,7 +146,7 @@ final class Kernel {
                 prefs.edit().putInt("boot-scale", scale).commit();
             else Log.w(TAG, "could not refresh MobileGestalt scale");
         }
-        if (display != null && !extra.contains("--phone-display")) {
+        if (display != null && !PhoneDisplay.overrides(extra)) {
             cmd.add("--phone-display");
             cmd.add(display.spec());
         }

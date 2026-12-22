@@ -7,4 +7,14 @@
     <string name="phone_points">宽 %1$d 点 · 点数越少，界面越大</string>
     <string name="phone_next_boot">已保存。在安卓应用设置中强行停止 iDroid，再重新打开即可生效。默认宽度为 390 点，倍率为 3×。</string>
     <string name="phone_quality_auto">自动 · 启动时安卓处于省电模式用 2×，否则用 3×</string>
+    <string name="phone_pixel_perfect">逐像素显示</string>
+    <string name="phone_pixel_perfect_detail">窗口足够大时，iPhone 画面按 1:1 居中显示，留出黑边。窗口较小时，画面会缩小以适应窗口。</string>
+
+    <string name="settings_restore_display_defaults">恢复默认显示设置</string>
+    <string name="settings_restore_display_defaults_detail">将显示模式、界面大小和渲染质量恢复为默认值。</string>
+    <string name="settings_restore_display_title">恢复默认显示设置？</string>
+    <string name="settings_restore_display_message">这将恢复显示模式、界面大小和渲染质量的默认值，不会删除 Guest 数据或其他设置。</string>
+    <string name="settings_restore_display_cancel">取消</string>
+    <string name="settings_restore_display_restore">恢复</string>
+    <string name="settings_restore_display_done">已恢复默认显示设置。界面大小和渲染质量将在下次启动 iPhone 时生效。</string>
 </resources>

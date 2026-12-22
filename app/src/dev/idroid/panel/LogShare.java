@@ -29,6 +29,9 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
+    /** Archive name prefix and the directory every entry lives under (R116.10 naming). */
+    static final String ARCHIVE_PREFIX = "F18droid-logs-";
+    static final String ROOT = "F18droid-logs/";
     private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log", "fwprep-verify.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {
@@ -45,7 +48,7 @@ final class LogShare {
         if (old != null) for (File f : old) f.delete();  // an archive is shared once
 
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
+        File zip = new File(dir, ARCHIVE_PREFIX + stamp + ".zip");
         File home = Kernel.home(c);
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
@@ -99,7 +102,7 @@ final class LogShare {
     }
 
     private static void text(ZipOutputStream out, String name, String text) throws IOException {
-        out.putNextEntry(new ZipEntry(name));
+        out.putNextEntry(new ZipEntry(ROOT + name));
         out.write(text.getBytes("UTF-8"));
         out.closeEntry();
     }
@@ -109,7 +112,7 @@ final class LogShare {
         if (!f.isFile()) return;
         try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
             long len = r.length(), from = Math.max(0, len - max);
-            out.putNextEntry(new ZipEntry(name));
+            out.putNextEntry(new ZipEntry(ROOT + name));
             if (from > 0) out.write(("[the first " + from + " of " + len + " bytes are left out]\n").getBytes("UTF-8"));
             r.seek(from);
             if (from > 0) while (r.getFilePointer() < len && r.read() != '\n') { }  // from a line's start
@@ -144,7 +147,7 @@ final class LogShare {
         } finally {
             p.destroy();
         }
-        out.putNextEntry(new ZipEntry("logcat.txt"));
+        out.putNextEntry(new ZipEntry(ROOT + "logcat.txt"));
         if (total <= ring.length) out.write(ring, 0, (int) total);
         else {
             int at = (int) (total % ring.length);

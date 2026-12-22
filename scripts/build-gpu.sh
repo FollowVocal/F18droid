@@ -49,7 +49,7 @@ build_lib() {
     cp "$RVG/target/$T/release/libreims_vgpu_c.so" "$DIST/lib/libreims_vgpu.so"
     cp "$RVG/target/$T/release/reims-vgpu-compile" "$DIST/bin/"
     cp "$RVG/crates/reims-vgpu-c/include/reims_vgpu.h" "$DIST/include/"
-    "$CC_aarch64_linux_android" -std=c11 -Wall -Wextra -Werror -pedantic -I "$DIST/include" \
+    "$CC_aarch64_linux_android" ${IDROID_PRIV_CFLAGS:-} -std=c11 -Wall -Wextra -Werror -pedantic -I "$DIST/include" \
         "$RVG/crates/reims-vgpu-c/tests/c/harness.c" -L "$DIST/lib" -lreims_vgpu \
         -Wl,-rpath,'$ORIGIN/../lib' -o "$DIST/bin/harness"
     echo "built $DIST"
@@ -60,8 +60,11 @@ build_bundle() {
     local SDK MIN=${IOS_MIN:-27.0} JOBS=${JOBS:-10} OBJ=$GPU_OUT/bundle/obj
     SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     mkdir -p "$OBJ"
+    local PRIV_SDK=""
+    [ "${IDROID_PRIVACY_BUILD:-0}" = 1 ] && PRIV_SDK="-ffile-prefix-map=$SDK=/iphoneos-sdk"
     local COMMON="-arch arm64e -isysroot $SDK -miphoneos-version-min=$MIN -std=c++17 -Os -Wall -Wextra -Werror \
-      -Wno-unused-parameter -I $COMPAT -I $SRC/src -I $RVG/crates/reims-vgpu-graphics/include"
+      -Wno-unused-parameter $PRIV_SDK ${IDROID_PRIV_CFLAGS:-} \
+      -I $COMPAT -I $SRC/src -I $RVG/crates/reims-vgpu-graphics/include"
     local OBJC="-fobjc-arc -Wno-unguarded-availability-new -Wno-deprecated-declarations \
       -Wno-objc-protocol-method-implementation -include $COMPAT/RgfxIOSPrefix.h \
       -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis"
@@ -118,7 +121,7 @@ build_host() {
     mkdir -p "$H/bin" "$H/lib"
     cp "$DIST/lib/libreims_vgpu.so" "$H/lib/"
     cp "$DIST/bin/reims-vgpu-compile" "$H/bin/"
-    "$CXX_aarch64_linux_android" -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    "$CXX_aarch64_linux_android" ${IDROID_PRIV_CFLAGS:-} -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -I "$DIST/include" -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
         -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$H/bin/gpu-host" \
         -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
@@ -129,7 +132,7 @@ build_host() {
 build_record() {
     local H=$GPU_OUT/host
     mkdir -p "$H/bin"
-    "$CC_aarch64_linux_android" -std=c11 -O2 -Wall -Wextra -Werror -I "$DIST/include" \
+    "$CC_aarch64_linux_android" ${IDROID_PRIV_CFLAGS:-} -std=c11 -O2 -Wall -Wextra -Werror -I "$DIST/include" \
         -I "$RVG/crates/reims-vgpu-graphics/include" "$REPO/gpu/record/record-device.c" \
         -o "$H/bin/record-device" -L "$DIST/lib" -lreims_vgpu -Wl,-rpath,'$ORIGIN/../lib'
     echo "built $H/bin/record-device"
@@ -159,16 +162,17 @@ build_shim() {
     mkdir -p "$D"
     logged "$A-cmake.log" cmake -S "$GPU_SRC/libadrenotools" -B "$A" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29
+        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+        ${IDROID_PRIV_CFLAGS:+"-DCMAKE_C_FLAGS=$IDROID_PRIV_CFLAGS"} ${IDROID_PRIV_CFLAGS:+"-DCMAKE_CXX_FLAGS=$IDROID_PRIV_CFLAGS"}
     logged "$A-ninja.log" ninja -C "$A"
     for hook in main_hook hook_impl file_redirect_hook gsl_alloc_hook; do
         "$NDK_BIN/llvm-strip" -o "$D/lib$hook.so" "$A/src/hook/lib$hook.so"
     done
     # The shim, its one symbol exported (the C++ runtime it links stays its own), named
     # libvulkan.so.1: gpu-host.cpp (use_driver) says why. vulkan_adapt.c is compiled into it.
-    "$CC_aarch64_linux_android" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+    "$CC_aarch64_linux_android" ${IDROID_PRIV_CFLAGS:-} -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
         -I "$GPU_SRC/libadrenotools/include" -c "$REPO/gpu/host/vulkan_shim.c" -o "$A/vulkan_shim.o"
-    "$CC_aarch64_linux_android" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC \
+    "$CC_aarch64_linux_android" ${IDROID_PRIV_CFLAGS:-} -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC \
         -c "$REPO/gpu/host/vulkan_adapt.c" -o "$A/vulkan_adapt.o"
     "$CXX_aarch64_linux_android" -shared -o "$A/libidroid_vulkan.so" "$A/vulkan_shim.o" "$A/vulkan_adapt.o" \
         -Wl,-soname,libvulkan.so.1 -Wl,--version-script,"$REPO/gpu/host/vulkan_shim.map" \

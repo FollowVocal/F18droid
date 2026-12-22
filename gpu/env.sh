@@ -25,6 +25,14 @@ case ${IDROID_HOST_OS:-$(uname -s)} in
         NDK_CC=aarch64-linux-android33-clang
         NDK_CXX=aarch64-linux-android33-clang++ ;;
 esac
+# Experimental build-privacy remap (R116.9-B, opt-in; not part of 1197):
+# keep Rust and C/C++ source, build and toolchain paths out of debug info, panic
+# locations and __FILE__ strings when requested.
+if [ "${IDROID_PRIVACY_BUILD:-0}" = 1 ]; then
+  IDROID_TOOL_ROOT=$(cd "$(dirname "$NDK")" 2>/dev/null && pwd || dirname "$NDK")
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$IDROID_TOOL_ROOT=/toolchain --remap-path-prefix=$NDK=/ndk --remap-path-prefix=$GPU_SRC=/gpu-src --remap-path-prefix=$REPO=/idroid"
+  export IDROID_PRIV_CFLAGS="-ffile-prefix-map=$IDROID_TOOL_ROOT=/toolchain -ffile-prefix-map=$NDK=/ndk -ffile-prefix-map=$GPU_SRC=/gpu-src -ffile-prefix-map=$REPO=/idroid"
+fi
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/$NDK_CC
 export CC_aarch64_linux_android=$NDK_BIN/$NDK_CC
 export CXX_aarch64_linux_android=$NDK_BIN/$NDK_CXX

@@ -319,9 +319,50 @@ public final class MainActivity extends Activity {
 
     @android.annotation.TargetApi(30)
     private void applyPanelInsets(View root, WindowInsets insets) {
-        android.graphics.Insets nav = keepsNavigationBar()
-                ? insets.getInsets(WindowInsets.Type.navigationBars()) : android.graphics.Insets.NONE;
-        root.setPadding(nav.left, 0, nav.right, nav.bottom);
+        int width = root.getWidth() > 0 ? root.getWidth()
+                : getResources().getDisplayMetrics().widthPixels;
+        int height = root.getHeight() > 0 ? root.getHeight()
+                : getResources().getDisplayMetrics().heightPixels;
+        int[] nav = resolvedNavigationInsets(insets, width, height);
+        Device.rememberNavigationInsets(nav[0], nav[1], nav[2]);
+        if (root.getPaddingLeft() != nav[0] || root.getPaddingRight() != nav[1]
+                || root.getPaddingBottom() != nav[2]) {
+            if (panel != null) panel.cancelTouches();  // old coordinates must not stay live
+            root.setPadding(nav[0], 0, nav[1], nav[2]);
+            if (panel != null) panel.post(panel::refreshLayout);
+        }
+    }
+
+    /**
+     * Uses the visible navigation-bar inset when the ROM reports it; otherwise tries the
+     * frame inset ignoring visibility, the last real cached inset and the mandatory gesture
+     * inset, validating each against this window so a stale value is never deducted twice.
+     */
+    @android.annotation.TargetApi(30)
+    private int[] resolvedNavigationInsets(WindowInsets insets, int width, int height) {
+        boolean keepNav = keepsNavigationBar();
+        if (!keepNav) return new int[]{0, 0, 0};
+        android.graphics.Insets live = insets.getInsets(WindowInsets.Type.navigationBars());
+        android.graphics.Insets frame = insets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.navigationBars());
+        android.graphics.Insets gesture = insets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.mandatorySystemGestures());
+        return NavigationInsets.resolve(true,
+                new int[]{live.left, live.right, live.bottom},
+                new int[]{frame.left, frame.right, frame.bottom},
+                Device.cachedNavigationInsets(),
+                new int[]{gesture.left, gesture.right, gesture.bottom},
+                width, height);
+    }
+
+    /** Re-applies the current window's navigation-bar padding, e.g. after returning from Settings. */
+    private void refreshPanelInsets() {
+        if (Build.VERSION.SDK_INT < 30) return;
+        View root = contentRoot();
+        if (root == null) return;
+        WindowInsets insets = root.getRootWindowInsets();
+        if (insets != null) applyPanelInsets(root, insets);
+        else root.requestApplyInsets();
     }
 
     /** Adds the FPS badge to an existing container. Called only while the FPS setting is on. */
@@ -446,7 +487,10 @@ public final class MainActivity extends Activity {
         if (hide != shownBarsApplied) {  // the setting changed: the panel's padding follows it
             shownBarsApplied = hide;
             View decor = getWindow().peekDecorView();
-            if (decor != null) decor.requestApplyInsets();
+            if (decor != null) {
+                decor.requestApplyInsets();
+                decor.post(this::refreshPanelInsets);
+            }
         }
     }
 
@@ -547,25 +591,34 @@ public final class MainActivity extends Activity {
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
+        } else if (panel != null) {
+            panel.refreshLayout();
         }
         if (fpsOverlay != null) fpsOverlay.updateBounds();
+        refreshPanelInsets();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         resumed = true;
-        if (panel != null) syncFpsOverlay();
+        if (panel != null) {
+            panel.setDisplayMode(DisplaySetting.load(this));
+            panel.refreshLayout();
+            syncFpsOverlay();
+        }
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();
+        refreshPanelInsets();
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        if (panel != null) panel.cancelTouches();
         returnKey.cancel();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
@@ -618,7 +671,9 @@ public final class MainActivity extends Activity {
                 quickActions.show();
             }
             applyImmersiveMode();
+            refreshPanelInsets();
         } else {
+            if (panel != null) panel.cancelTouches();
             returnKey.cancel();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
@@ -780,6 +835,8 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        // Release any finger still on the panel while the link is alive, then stop it.
+        panel.cancelTouches();
         link.stop();
         if (homeReady != null) homeReady.stop();
         link = new PanelLink(panel, this);

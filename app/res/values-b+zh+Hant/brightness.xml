@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">F18droid 亮度</string>
+
+    <string name="panel_brightness_follow">跟隨系統亮度</string>
+
+</resources>

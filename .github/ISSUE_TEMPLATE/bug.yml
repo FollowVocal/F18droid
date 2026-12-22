@@ -1,0 +1,76 @@
+# The one form for an issue. The logs are what make a report something we can act on: an
+# issue without them is closed at once, until its author replies with them.
+name: Bug report
+description: F18droid fails, hangs or crashes. With its logs.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before you report**
+
+        - Most stuck first boots are answered already: read the [known issues](https://github.com/FollowVocal/F18droid/blob/main/KNOWN-ISSUES.md) first.
+        - Search [every issue, closed ones too](https://github.com/FollowVocal/F18droid/issues?q=is%3Aissue). For the same problem, add your logs to the issue that is there.
+        - F18droid is a closed-alpha compatibility experiment. Do not attach APKs, firmware, Apple system images, account details or device serial numbers.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I use a currently authorised F18droid closed-alpha build and did not replace its signing key or package name.
+          required: true
+        - label: I read the known issues and searched the issues, closed ones too.
+          required: true
+        - label: I can provide logs collected after the problem and before opening the app again.
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: The version the settings show, plus the package name and versionCode if known.
+      placeholder: "0.1.116.10.3-display-experimental (1207)"
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Phone, processor, Android version
+      placeholder: "OPPO PMX110, MediaTek Dimensity, Android 17 / ColorOS"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where it goes wrong
+      options:
+        - Installing or upgrading the APK
+        - Starting F18droid or booting the Guest
+        - Display, interface size or navigation bar
+        - Touch, Spotlight or keyboard input
+        - GPU or rendering
+        - Settings or log export
+        - Something else
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you did, what you saw, what you expected. A screenshot or a recording helps.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Open F18droid → **Settings** → **Input & Logs** → **Export input-related logs**, or **Advanced** → **Share logs**, and drop the ZIP file here. Share them after the problem and before opening the app again: each boot overwrites the log. A report without them is closed until they are added.
+      placeholder: Drop F18droid-logs-*.zip here (older idroid-logs-*.zip files are still accepted)
+    validations:
+      required: true

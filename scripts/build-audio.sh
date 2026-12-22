@@ -6,8 +6,15 @@
 set -e
 cd "$(dirname "$0")/.."
 O=build/guest-audio/iDroidAudio.driver
+PRIV=""
+if [ "${IDROID_PRIVACY_BUILD:-0}" = 1 ]; then
+  SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+  DEV=$(xcode-select -p)
+  PRIV="-ffile-prefix-map=$(pwd -P)=/idroid -ffile-prefix-map=$SDK=/iphoneos-sdk -ffile-prefix-map=$DEV=/toolchain"
+fi
 rm -rf "$O" && mkdir -p "$O"
-xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
+# shellcheck disable=SC2086
+xcrun -sdk iphoneos clang $PRIV -arch arm64e -miphoneos-version-min=18.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
   -framework CoreFoundation -framework CoreAudio -lobjc guest/audio/idroid_audio.c -o "$O/iDroidAudio"
 rm -rf "$O/iDroidAudio.dSYM"
 # dyld loads nothing unsigned; any signature does (ad hoc, in the binary).

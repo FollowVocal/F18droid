@@ -25,10 +25,18 @@ BUILD_DIR=build/kernel-android
 # other components' outputs (for example build/android/fwprep), so it must not
 # be removed here.
 rm -rf "$BUILD_DIR"
+# Opt-in build-privacy prefix map (R116.9-B scheme, R116.10 opt-in integration):
+# keep compiler debug/source, generated-file and toolchain paths out of the host checkout.
+SRC_PREFIX_MAP=""
+if [ "${IDROID_PRIVACY_BUILD:-0}" = 1 ]; then
+  TOOL_ROOT=$(cd "$NDK/.." && pwd)
+  SRC_PREFIX_MAP="-ffile-prefix-map=$TOOL_ROOT=/toolchain -ffile-prefix-map=$NDK=/ndk -ffile-prefix-map=$PWD=/idroid"
+fi
 cmake -S . -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 \
-  -DCMAKE_C_FLAGS= -DCMAKE_CXX_FLAGS=
+  "-DCMAKE_C_FLAGS=$SRC_PREFIX_MAP" "-DCMAKE_CXX_FLAGS=$SRC_PREFIX_MAP" \
+  ${SRC_PREFIX_MAP:+"-DCMAKE_ASM_FLAGS=$SRC_PREFIX_MAP"}
 cmake --build "$BUILD_DIR"
 
 LLVM_NM=""

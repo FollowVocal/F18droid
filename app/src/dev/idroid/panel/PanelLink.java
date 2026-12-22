@@ -63,6 +63,8 @@ final class PanelLink {
     private int port = PORT;
     private volatile Socket socket;
     private boolean firstTouch;
+    /** Incremented on every connect and disconnect; lets callbacks ignore older transitions. */
+    private volatile int connectionGeneration;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private Thread reader, writer;
@@ -81,6 +83,11 @@ final class PanelLink {
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
         writer.start();
+    }
+
+    /** Generation of the current or last completed connection attempt. */
+    int generation() {
+        return connectionGeneration;
     }
 
     void stop() {
@@ -222,6 +229,7 @@ final class PanelLink {
                         firstTouch = true;
                         socket = s;
                     }
+                    ++connectionGeneration;
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
@@ -257,6 +265,7 @@ final class PanelLink {
                         socket = null;
                         outbox.reset();
                     }
+                    if (notified) ++connectionGeneration;
                 }
                 if (notified) listener.onConnection(this, false);
             }

@@ -3,16 +3,11 @@
 __pycache__/
 .DS_Store
 
-# Local build environment and secrets (never commit)
-.env
-.env.*
-!.env.example
-*.keystore
+# Local signing material and private evidence (never commit)
 *.jks
-*.p12
+*.keystore
+pass.txt
 keystore.properties
 local.properties
-*.log
-
-# Local GPU/build caches
-.cache/
+app/standalone.local.properties
+/local-evidence/

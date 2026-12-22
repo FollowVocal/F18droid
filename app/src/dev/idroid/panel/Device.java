@@ -63,6 +63,97 @@ enum Device {
         this.darwin = darwin;
     }
 
+    /**
+     * The phone display for the current physical host, with the same geometry for Settings,
+     * kernel launch and GPU rendering. Upstream #1860 passes the host panel's physical short
+     * and long sides; when the persistent navigation bar is enabled its insets are removed
+     * first (PR #1860 review follow-up) so the fitted rectangle matches the pane PanelView
+     * actually receives instead of leaving side margins.
+     */
+    private static volatile int navInsetLeft, navInsetRight, navInsetBottom;
+
+    /** MainActivity reports the real navigation-bar insets it pads the PanelView by. */
+    static void rememberNavigationInsets(int left, int right, int bottom) {
+        navInsetLeft = Math.max(0, left);
+        navInsetRight = Math.max(0, right);
+        navInsetBottom = Math.max(0, bottom);
+    }
+
+    /** The last navigation-bar insets reported by a real window, for background boot fallback. */
+    static int[] cachedNavigationInsets() {
+        return new int[]{navInsetLeft, navInsetRight, navInsetBottom};
+    }
+
+    /**
+     * Raw navigation-bar candidates from the current window:
+     * visible insets (0..2), insets ignoring visibility (3..5), mandatory gesture insets (6..8).
+     */
+    @android.annotation.TargetApi(30)
+    private static int[] navigationBarInsets(Context c) {
+        android.view.WindowManager wm = c.getSystemService(android.view.WindowManager.class);
+        if (wm == null) return new int[9];
+        android.view.WindowInsets insets = wm.getCurrentWindowMetrics().getWindowInsets();
+        android.graphics.Insets nav = insets.getInsets(android.view.WindowInsets.Type.navigationBars());
+        android.graphics.Insets frame = insets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.navigationBars());
+        android.graphics.Insets gesture = insets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.mandatorySystemGestures());
+        return new int[]{
+                nav.left, nav.right, nav.bottom,
+                frame.left, frame.right, frame.bottom,
+                gesture.left, gesture.right, gesture.bottom
+        };
+    }
+
+    static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
+        int w = 0, h = 0;
+        try {
+            android.hardware.display.DisplayManager dm =
+                    c.getSystemService(android.hardware.display.DisplayManager.class);
+            android.view.Display d = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            android.view.Display.Mode mode = d == null ? null : d.getMode();
+            if (mode != null) {
+                w = mode.getPhysicalWidth();
+                h = mode.getPhysicalHeight();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        boolean keepNav = false;
+        int[] raw = null;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.content.SharedPreferences panel =
+                        c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+                keepNav = panel.getBoolean(MainActivity.NAV_BAR, false);
+                if (keepNav) raw = navigationBarInsets(c);
+            }
+        } catch (RuntimeException ignored) {
+        }
+        int navLeft = 0, navRight = 0, navBottom = 0;
+        if (keepNav) {
+            // Background boot threads and Settings do not always have a Live window for
+            // WindowManager to report insets against; fall back to the last real insets
+            // reported by MainActivity's PanelView container. A ROM that hides its transparent
+            // gesture bar from WindowInsets can still expose the frame through the
+            // ignoring-visibility and mandatory-gesture candidates.
+            int[] live = raw == null ? null : new int[]{raw[0], raw[1], raw[2]};
+            int[] frame = raw == null ? null : new int[]{raw[3], raw[4], raw[5]};
+            int[] gesture = raw == null ? null : new int[]{raw[6], raw[7], raw[8]};
+            int[] nav = NavigationInsets.resolve(true, live, frame,
+                    cachedNavigationInsets(), gesture, w, h);
+            navLeft = nav[0];
+            navRight = nav[1];
+            navBottom = nav[2];
+            if (navLeft != 0 || navRight != 0 || navBottom != 0) {
+                rememberNavigationInsets(navLeft, navRight, navBottom);
+            }
+        }
+        int[] sides = PhoneDisplay.usablePanel(w, h, navLeft, navRight, navBottom, keepNav);
+        android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
+        return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
+                sides[0], sides[1]);
+    }
+
     /** What is downloaded, in all. */
     long downloadTotal() {
         long n = 0;

@@ -179,6 +179,36 @@ static void checkTruncated(const identity::Identity& id) {
   expectDefaults(id);
 }
 
+static void checkPhoneDisplay(const identity::Identity& id) {
+  // Upstream #1860/#1896: configure_display accepts canonical widths 320/346/390/406/460/520,
+  // scale 2/3, even-point heights from stock through 21:9, and rejects everything else.
+  check(id.panel_width == 1170 && id.panel_height == 2532 && id.panel_ppi == 460,
+        "initial zero-host panel defaults");
+  check(identity::display_scale() == 3, "initial scale");
+  check(identity::configure_display("1170x2604@3"), "tall 390@3 accepted");
+  check(id.panel_width == 1170 && id.panel_height == 2604 && id.panel_ppi == 460,
+        "tall 390@3 geometry");
+  check(identity::display_scale() == 3, "tall 390@3 scale");
+  check(identity::configure_display("1218x2634@3"), "406@3 stock accepted");
+  check(id.panel_width == 1218 && id.panel_height == 2634 && id.panel_ppi == 479,
+        "406@3 stock geometry");
+  check(identity::configure_display("1218x2706@3"), "406@3 tall accepted");
+  check(id.panel_width == 1218 && id.panel_height == 2706, "406@3 tall geometry");
+  check(identity::configure_display("1170x2730@3"), "21:9 upper bound accepted");
+  check(identity::display_scale() == 3, "21:9 scale");
+  check(!identity::configure_display("1170x2732@3"), "above 21:9 rejected");
+  check(!identity::configure_display("1170x2596@3"), "height not multiple of 2*scale rejected");
+  check(identity::configure_display("1170x2598@3"), "even-point 20:9 height accepted");
+  check(identity::configure_display("780x1688@2"), "390@2 stock accepted");
+  check(id.panel_width == 780 && id.panel_height == 1688 && identity::display_scale() == 2,
+        "390@2 geometry and scale");
+  check(identity::configure_display("780x1736@2"), "390@2 tall accepted");
+  check(!identity::configure_display("780x1738@2"), "390@2 bad parity rejected");
+  check(!identity::configure_display("1170x2532@4"), "scale 4 rejected");
+  check(!identity::configure_display("999x2532@3"), "unknown width rejected");
+  check(!identity::configure_display("abc"), "malformed spec rejected");
+}
+
 static void checkNonPhone(const identity::Identity& id) {
   checkStr(id.machine, "Watch7,1", "machine from file");
   checkStr(id.board, "Watch7,1", "board from file");
@@ -188,6 +218,7 @@ static void checkNonPhone(const identity::Identity& id) {
   checkStr(id.os_release, "27.2.0", "os_release default when absent");
   check(!identity::phone(), "not a phone");
   check(!identity::ios(), "not iOS");
+  check(!identity::configure_display("1170x2532@3"), "display override refused on non-phone");
   checkStr(id.kern_version, kIOS27KernelVersion, "kern_version default");
 }
 
@@ -209,6 +240,7 @@ int main() {
   runCase("empty values ignored",
           "os_version=\nos_build=\nos_release=\nkern_version=\n", checkEmptyValues);
   runCase("truncated identity", "os_version", checkTruncated);
+  runCase("phone display mode parser (#1860/#1896)", "", checkPhoneDisplay);
   runCase("non-phone identity keeps upstream fields",
           "machine=Watch7,1\nboard=Watch7,1\ntarget_type=Watch7\nos_version=11.0\nos_build=22A1\n",
           checkNonPhone);
@@ -216,6 +248,6 @@ int main() {
     fprintf(stderr, "identitytest: %d failures\n", failures);
     return 1;
   }
-  printf("identitytest: 7/7 PASS\n");
+  printf("identitytest: 8/8 PASS\n");
   return 0;
 }
