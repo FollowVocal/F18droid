@@ -29,7 +29,7 @@ index 011e68b3bdba220a10f024eea57e33aa3b53b2b1..8ca33c4f7ff4529e07a72367e561cfea
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2473;
 +pub const SEMANTICS_VERSION: u32 = 2474;
- 
+
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/sampler/chroma.rs b/crates/metal2vulkan/src/lower/sampler/chroma.rs
@@ -81,7 +81,7 @@ index 9e539aab67cd02f6f5ee1e567562b5bcaa4a54d1..492c0c4b2b5bdd142f6009b5a3c51ebb
                  return Err(cx.fail("a specialized texel centre without a runtime sampler slot"));
 @@ -1303,7 +1317,7 @@ fn f32_splat(fb: &mut FunctionBuilder<'_>, bits: u32, lanes: u8) -> BResult<SVal
  }
- 
+
  /// The plane coordinate `x` (`lanes` floats) placed at `centre`: `floor(x) + 0.5` is exact wherever
 -/// a texel can be, below `2^23`.
 +/// a texel can be, below `2^23`, and so is a moved one below `2^22`.
@@ -147,7 +147,7 @@ index 38ec252720cf83e13c60677e59321ea0a96f1351..8cee349b0a34701f54dd016f2c3ecda6
 +    /// minification and magnification, so derivatives of the moved coordinate select nothing.
 +    Centred(ValueId),
  }
- 
+
  /// A dynamic texel offset on a profile without the `Offset` operand's features: the access is a
 @@ -794,6 +803,8 @@ impl Sampling {
          // selector and arms (each swizzled gather's own, `words`).
@@ -175,7 +175,7 @@ index 22347155ca4e9e9703c01f4bef930f81a45a2927..2435ffa4d7def4ea74e8cf9acee6e1da
 @@ -755,6 +756,28 @@ fn dynamic_offset(
      Ok(Offset::Dynamic(value, Some(arms)))
  }
- 
+
 +/// The texel offset of a sample ([`offset`]): through a static sampler `stat` whose texel's centre
 +/// the sample is handed ([`texel_centre`]), a dynamic one moves the centre, on any profile
 +/// ([`Offset::Centred`]). A cube takes no offset and scales no coordinate.
@@ -257,7 +257,7 @@ index 22347155ca4e9e9703c01f4bef930f81a45a2927..2435ffa4d7def4ea74e8cf9acee6e1da
 @@ -2114,6 +2145,21 @@ fn centre_parts(mode: AddressMode) -> bool {
      }
  }
- 
+
 +/// Whether a sample through static sampler `stat`, of a texture whose texels are `integer` or not,
 +/// is handed its texel's centre ([`PixelPosition::Texel`]): a constexpr pixel sampler that filters
 +/// nearest (any filter of an integer texture), without a mip filter or anisotropy.
@@ -307,7 +307,7 @@ index fb551c4579ca779396bea23da46734219fb6d289..c4a74c5f86f75b882229640d410ce273
 @@ -42,12 +43,21 @@ const NEAREST_WORDS: u64 = 34_901_797_601_017_929;
  /// `a2_fragment_bias_clamp`'s with a linear magnify and mip filter.
  const MIPMAPPED_WORDS: u64 = 34_901_797_601_036_946;
- 
+
 +/// A constexpr pixel sampler: nearest, clamp to zero (a transparent-black border), no mip filter.
 +const PIXEL_ZERO_WORDS: u64 = (NEAREST_WORDS & !0x1ff) | 1 << 15;
 +/// [`PIXEL_ZERO_WORDS`]'s with linear minify and magnify filters.
@@ -323,7 +323,7 @@ index fb551c4579ca779396bea23da46734219fb6d289..c4a74c5f86f75b882229640d410ce273
  const OP_IMAGE_GATHER: u16 = 96;
  const OP_SWITCH: u16 = 251;
 +const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
- 
+
  /// The image-operand mask bits of `ConstOffset` and `Offset`.
  const CONST_OFFSET: u32 = 0x8;
 @@ -460,6 +470,81 @@ fn a_function_past_the_arms_bound_is_refused() {
