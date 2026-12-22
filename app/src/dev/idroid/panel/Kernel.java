@@ -130,7 +130,9 @@ final class Kernel {
         cmd.add(WifiLink.socketPath(c).getPath());
         // R117.1.3.1: minimal Host BluetoothLink endpoint. The kernel still checks its own
         // iPhone14,7 / 24B156 gate; passing this argument does not enable H4 on 22G100.
-        if (Device.current(c) == Device.IOS18 && BluetoothLink.supported(c)) {
+        boolean hostDevice = Device.current(c) == Device.IOS18 && BluetoothLink.supported(c);
+        if ((hostDevice || BluetoothBuildProfile.hostAllowed(c)) && BluetoothLink.supported(c)
+                && BluetoothBuildProfile.hostAllowed(c)) {
             File bluetoothSocket = BluetoothLink.path(c);
             if (bluetoothSocket.isAbsolute()) {
                 cmd.add("--bluetooth-socket");

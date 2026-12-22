@@ -813,6 +813,9 @@ public final class MainActivity extends Activity {
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
         if (request == BluetoothPower.PERMISSION && bluetooth != null)
             bluetooth.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        else if (request == BluetoothPairing.PERMISSION && bluetooth != null)
+            bluetooth.pairing.permissionResult(results.length != 0
+                    && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
 
     @Override
@@ -820,6 +823,8 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (request == BluetoothPower.ENABLE && bluetooth != null)
             bluetooth.enableResult(result == RESULT_OK);
+        else if (request == BluetoothPairing.DISCOVERABLE && bluetooth != null)
+            bluetooth.pairing.result(result);
     }
 
     /**

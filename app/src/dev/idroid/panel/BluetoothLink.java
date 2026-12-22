@@ -23,38 +23,24 @@ import android.util.Log;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.util.Arrays;
 
-/**
- * R117.1.3.1 minimal Host Virtual H4 service (UPSTREAM-FIRST port of BluetoothLink.java).
- *
- * Only the private {@code discovery.sock} listener and the upstream 'P' power notice are
- * enabled in this round. Discovery, pairing, GATT, Audio and CarPlay are intentionally NOT
- * implemented here and every other message is rejected. The Guest kernel continues to gate
- * H4 to iPhone14,7 / 24B156; on F18droid's 22G100 Guest socket_path stays nullptr.
- */
+/** Foreground discovery, Classic pairing and a single LE client. No HCI passthrough. */
 final class BluetoothLink {
     private static final String TAG = "iDroidBluetooth";
-
-    // Same upstream rate window for the P notice's recent-user-input check.
+    // The rate limit survives a temporary loss of focus.
     private static final BluetoothDiscovery discovery = new BluetoothDiscovery();
+    // Settings asks for both transports on one tap. Limit them independently.
+    private static final BluetoothDiscovery inquiry = new BluetoothDiscovery();
+    private final BluetoothDiscovery offers = new BluetoothDiscovery();
 
-    private final Activity activity;
-    private final Runnable powerOn, reconcile;
-    private final LocalSocket bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
-    private final LocalServerSocket listener;
-    private final BluetoothLinkProtocol.Lifecycle lifecycle = new BluetoothLinkProtocol.Lifecycle();
-    private volatile LocalSocket current;
-    private boolean awaitingAccess;
-
-    /// Upstream BluetoothLink.path(): the private endpoint beside the Guest root.
     static File path(Context c) {
         return new File(Device.IOS18.home(c), "discovery.sock");
     }
 
     static boolean supported(Context c) {
         // Require a separate Nearby devices grant, even with Location permission.
-        return Device.current(c) == Device.IOS18
-                && Build.VERSION.SDK_INT >= 31
+        return Build.VERSION.SDK_INT >= 31
                 && c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE);
     }
 
@@ -75,51 +61,54 @@ final class BluetoothLink {
     }
 
     static boolean adapterOn(Context c) {
-        try {
-            BluetoothAdapter adapter = adapter(c);
-            return adapter != null && adapter.isEnabled();
-        } catch (RuntimeException e) {
-            return false;
-        }
+        return BluetoothLeHost.scanner(c) != null;
     }
 
-    static BluetoothLink open(Activity c, Runnable powerOn, Runnable reconcile) {
-        if (!supported(c) || Device.current(c) != Device.IOS18) return null;
+    static BluetoothLink open(Activity c, Runnable powerOn, Runnable reconcile,
+                              BluetoothPanelPairing pairing) {
+        if (!supported(c) || !BluetoothBuildProfile.hostAllowed(c)) return null;
         try {
-            return new BluetoothLink(c, powerOn, reconcile);
+            return new BluetoothLink(c, powerOn, reconcile, pairing);
         } catch (ErrnoException | IOException | RuntimeException e) {
             Log.w(TAG, "Bluetooth link unavailable");
             return null;
         }
     }
 
-    private BluetoothLink(Activity activity, Runnable powerOn, Runnable reconcile)
+    private final Activity activity;
+    private final Runnable powerOn, reconcile;
+    private final BluetoothPanelPairing pairing;
+    private final LocalSocket bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
+    private final LocalServerSocket listener;
+    private final BluetoothLinkProtocol.Lifecycle lifecycle = new BluetoothLinkProtocol.Lifecycle();
+    private volatile boolean closed;
+    private LocalSocket current, le, classic, visibility, gatt;
+    private final BluetoothDiscovery.Peers<BluetoothPanelPeripheral> peers = new BluetoothDiscovery.Peers<>();
+    private boolean awaitingAccess;
+
+    private BluetoothLink(Activity activity, Runnable powerOn, Runnable reconcile,
+                          BluetoothPanelPairing pairing)
             throws IOException, ErrnoException {
         this.activity = activity;
         this.powerOn = powerOn;
         this.reconcile = reconcile;
+        this.pairing = pairing;
         File path = path(activity);
-        if (!BluetoothLinkProtocol.validSocketPath(path, Device.IOS18.home(activity)))
-            throw new IOException("Invalid Bluetooth socket path");
-        LocalServerSocket server;
         try {
-            try {
-                StructStat st = Os.lstat(path.getPath());
-                if (!OsConstants.S_ISSOCK(st.st_mode) || st.st_uid != android.os.Process.myUid()
-                        || !path.delete())
-                    throw new IOException("Socket in use");
-            } catch (ErrnoException e) {
-                if (e.errno != OsConstants.ENOENT) throw e;
-            }
+            StructStat st = Os.lstat(path.getPath());
+            if (!OsConstants.S_ISSOCK(st.st_mode) || st.st_uid != android.os.Process.myUid() || !path.delete())
+                throw new IOException("Socket in use");
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.ENOENT) throw e;
+        }
+        try {
             bound.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
-            server = new LocalServerSocket(bound.getFileDescriptor());
-        } catch (ErrnoException | IOException | RuntimeException e) {
-            try { bound.close(); } catch (IOException ignored) { }
+            listener = new LocalServerSocket(bound.getFileDescriptor());
+        } catch (IOException | RuntimeException e) {
+            bound.close();
             throw e;
         }
-        listener = server;
-        Thread worker = new Thread(this::serve, "bluetooth-discovery");
-        worker.start();
+        new Thread(this::serve, "bluetooth-discovery").start();
     }
 
     static void shutdown(FileDescriptor fd) {
@@ -127,112 +116,253 @@ final class BluetoothLink {
         try { Os.shutdown(fd, OsConstants.SHUT_RDWR); } catch (ErrnoException ignored) { }
     }
 
-    void close() {
-        synchronized (this) {
-            if (!lifecycle.close()) return;
-            discovery.pause();
-            awaitingAccess = false;
-            notifyAll();
-            shutdown(bound.getFileDescriptor());
-            LocalSocket peer = current;
-            if (peer != null) shutdown(peer.getFileDescriptor());
-        }
+    synchronized void close() {
+        if (!lifecycle.close()) return;
+        closed = true;
+        discovery.pause();
+        inquiry.pause();
+        offers.pause();
+        awaitingAccess = false;
+        notifyAll();
+        shutdown(bound.getFileDescriptor());
+        if (current != null) shutdown(current.getFileDescriptor());
+        if (le != null) shutdown(le.getFileDescriptor());
+        if (classic != null) shutdown(classic.getFileDescriptor());
+        if (visibility != null) shutdown(visibility.getFileDescriptor());
+        if (gatt != null) shutdown(gatt.getFileDescriptor());
+        peers.clear();
     }
 
     boolean isClosed() {
-        return lifecycle.isClosed();
+        return closed || lifecycle.isClosed();
+    }
+
+    boolean leOwns(FileDescriptor fd) {
+        return le != null && le.getFileDescriptor() == fd;
     }
 
     void input() {
-        discovery.input(SystemClock.elapsedRealtime());
+        long now = SystemClock.elapsedRealtime();
+        discovery.input(now);
+        inquiry.input(now);
+        offers.input(now);
     }
 
-    // Let the controller queue its power request while Android asks for access. The socket
-    // worker stays idle until the UI returns an answer or the link is closed.
+    // Let the controller queue its scan while Android asks for access.
+    // The socket worker remains idle until the panel has focus again.
     synchronized void accessResult(boolean allowed) {
-        if (!awaitingAccess || lifecycle.isClosed()) return;
+        if (!awaitingAccess || isClosed()) return;
         if (allowed) input();
+        else {
+            peers.clear();
+            if (gatt != null) shutdown(gatt.getFileDescriptor());
+            discovery.pause();
+            inquiry.pause();
+            offers.pause();
+        }
         awaitingAccess = false;
         notifyAll();
     }
 
     private void requestAccess() {
         synchronized (this) {
-            if (lifecycle.isClosed()) return;
+            if (isClosed()) return;
             awaitingAccess = true;
         }
-        activity.runOnUiThread(() -> { if (!lifecycle.isClosed()) powerOn.run(); });
+        activity.runOnUiThread(() -> { if (!isClosed()) powerOn.run(); });
         synchronized (this) {
-            while (!lifecycle.isClosed() && awaitingAccess) {
+            while (!isClosed() && awaitingAccess) {
                 try { wait(); }
-                catch (InterruptedException e) {
-                    close();
-                    Thread.currentThread().interrupt();
-                }
+                catch (InterruptedException e) { close(); Thread.currentThread().interrupt(); }
             }
         }
     }
 
     private void serve() {
         try {
-            while (!lifecycle.isClosed()) {
+            while (!isClosed()) {
                 LocalSocket peer = listener.accept();
-                boolean owned = false;
+                boolean transferred = false;
                 try {
-                    if (lifecycle.isClosed()) break;
-                    if (!lifecycle.beginPeer()) continue;  // one effective Guest peer only
-                    owned = true;
-                    current = peer;
+                    if (isClosed()) break;
+                    if (!lifecycle.beginPeer()) continue;
+                    synchronized (this) { current = peer; }
                     if (BluetoothLinkProtocol.sameUid(
                             peer.getPeerCredentials().getUid(), android.os.Process.myUid()))
-                        handle(peer);
-                    // No message type transfers socket ownership in R117.1.3.1.
+                        transferred = handle(peer);
                 } catch (ErrnoException | IOException | RuntimeException e) {
-                    if (!lifecycle.isClosed()) Log.w(TAG, "Bluetooth link connection closed");
+                    if (!isClosed()) Log.w(TAG, "Bluetooth scan unavailable");
                 } finally {
-                    if (owned) {
-                        synchronized (this) { current = null; }
-                        lifecycle.endPeer();
-                    }
-                    try { peer.close(); } catch (IOException ignored) { }
+                    synchronized (this) { current = null; }
+                    lifecycle.endPeer();
+                    if (!transferred) try { peer.close(); } catch (IOException ignored) { }
                 }
             }
         } catch (IOException e) {
-            if (!lifecycle.isClosed()) Log.w(TAG, "Bluetooth link closed");
+            if (!isClosed()) Log.w(TAG, "Bluetooth link closed");
         } finally {
             try { listener.close(); } catch (IOException ignored) { }
             try { bound.close(); } catch (IOException ignored) { }
         }
     }
 
-    /** Returns true only if this connection was the minimal 'P' power notice. */
+    // Return true only if a worker took ownership of the socket. Keep the
+    // listener free for power notices and the other transport during a scan.
     private boolean handle(LocalSocket peer) throws ErrnoException, IOException {
-        if (!HomeReady.isSince(activity, 0)) return false;
         FileDescriptor fd = peer.getFileDescriptor();
+        long now = SystemClock.elapsedRealtime();
+        BluetoothDiscovery.Request recent = discovery.request(now);
+        BluetoothDiscovery.Request search = inquiry.request(now);
+        BluetoothDiscovery.Request offer = offers.request(now);
+        if (!HomeReady.isSince(activity, 0)) return false;
         StructPollfd p = new StructPollfd();
         p.fd = fd;
         p.events = (short) OsConstants.POLLIN;
         StructPollfd[] fds = {p};
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
-
-        // Upstream distinguishes an explicit single-byte notice from a silent LE scan
-        // connection with a 350 ms first-byte poll. Silent/unknown connections are closed.
-        if (Os.poll(fds, BluetoothLinkProtocol.FIRST_BYTE_POLL_MS) <= 0) return false;
-        if (lifecycle.isClosed() || (p.revents & OsConstants.POLLIN) == 0) return false;
-        byte[] request = new byte[BluetoothLinkProtocol.MAX_REQUEST];
-        int length = Os.read(fd, request, 0, request.length);
-        if (BluetoothLinkProtocol.classify(request, length) != BluetoothLinkProtocol.POWER_NOTICE)
-            return false;
-
-        // A controller that already has radio access needs no UI action; closing the
-        // private notice connection is the upstream behaviour (P has no response bytes).
-        if (adapterOn(activity)) return false;
-        BluetoothDiscovery.Request recent = discovery.request(SystemClock.elapsedRealtime());
-        if (recent.hasInput()) {
-            requestAccess();
-        } else {
-            activity.runOnUiThread(() -> { if (!lifecycle.isClosed()) reconcile.run(); });
+        // 'P' for power, 'I' for Inquiry, 'V' for visibility, 'C' for Classic, 'G' for GATT.
+        // A silent connection is LE. Ignore transient filter changes.
+        boolean explicit = Os.poll(fds, BluetoothLinkProtocol.FIRST_BYTE_POLL_MS) != 0;
+        if (explicit) {
+            byte[] msg = new byte[9];
+            if (isClosed() || (p.revents & OsConstants.POLLIN) == 0) return false;
+            int length = Os.read(fd, msg, 0, msg.length);
+            // 'C' identifies a selected Classic audio result. Like a
+            // visibility offer, this can outlive focus during Android's UI.
+            if (length == 7 && msg[0] == 'C') {
+                byte[] requestBytes = Arrays.copyOf(msg, length);
+                activity.runOnUiThread(() -> {
+                    if (!isClosed()) pairing.select(peer, requestBytes, now);
+                    else try { peer.close(); } catch (IOException ignored) { }
+                });
+                return true;
+            }
+            if (length > 0 && msg[0] == 'G') {
+                synchronized (this) {
+                    if (isClosed() || gatt != null || Os.poll(fds, 0) != 0) return false;
+                    BluetoothPanelPeripheral target = peers.take(msg, length, SystemClock.elapsedRealtime());
+                    if (target == null) return false;
+                    gatt = peer;
+                    new Thread(() -> connect(peer, fds, target), "ble-gatt").start();
+                    return true;
+                }
+            }
+            if (length != 1) return false;
+            if (msg[0] == 'J') {
+                // Only an accepted, foreground Inquiry can start an iAP
+                // listener. This second socket survives Inquiry Complete.
+                synchronized (this) {
+                    if (isClosed() || classic == null || !BluetoothRuntime.iAPBluetooth()
+                            || Os.poll(fds, 0) != 0) return false;
+                }
+                activity.runOnUiThread(() -> {
+                    if (!isClosed()) pairing.startCarInquiry(peer);
+                    else try { peer.close(); } catch (IOException ignored) { }
+                });
+                return true;
+            }
+            if (msg[0] == 'V') {
+                synchronized (this) {
+                    if (isClosed() || visibility != null || !offer.hasInput()) return false;
+                    visibility = peer;
+                }
+                new Thread(() -> offerVisibility(peer, fds, offer), "bt-visibility").start();
+                return true;
+            }
+            boolean powerNotice = BluetoothLinkProtocol.classify(msg, length)
+                    == BluetoothLinkProtocol.POWER_NOTICE;
+            if (powerNotice) {
+                synchronized (this) { peers.clear(); }
+                activity.runOnUiThread(() -> {
+                    if (!isClosed()) {
+                        pairing.stopCarInquiry();
+                        pairing.audio().clear();
+                    }
+                });
+                if (adapterOn(activity)) return false;
+                if (recent.hasInput()) {
+                    requestAccess();
+                } else {
+                    // A late controller open cannot prompt. Recheck on the UI
+                    // thread so iOS does not stay on without radio access.
+                    activity.runOnUiThread(() -> { if (!isClosed()) reconcile.run(); });
+                }
+            }
+            if (msg[0] != 'I' || !search.hasInput() || Os.poll(fds, 350) != 0) return false;
         }
+        synchronized (this) {
+            if (isClosed()) return false;
+            if (explicit) {
+                // A skipped inquiry consumes the tap but no radio-start slot.
+                if (!inquiry.consume(search) || classic != null) return false;
+                classic = peer;
+            } else {
+                if (le != null || !discovery.reserve(recent)) return false;
+                peers.begin(SystemClock.elapsedRealtime());
+                le = peer;
+            }
+        }
+        new Thread(() -> scan(peer, fds, explicit, now), explicit ? "bt-inquiry" : "ble-scan").start();
         return true;
+    }
+
+    private void offerVisibility(LocalSocket peer, StructPollfd[] fds, BluetoothDiscovery.Request request) {
+        boolean posted = false;
+        try {
+            // Wait for the first Inquiry to finish. Leaving the page or turning
+            // Bluetooth off closes the socket instead. Ignore brief restarts.
+            byte[] done = new byte[2];
+            if (isClosed() || Os.poll(fds, BluetoothDiscovery.SCAN_MS) <= 0
+                    || Os.read(fds[0].fd, done, 0, done.length) != 1 || done[0] != 'D'
+                    || Os.poll(fds, 350) != 0 || !offers.consume(request)) return;
+            BluetoothAdapter adapter = adapter(activity);
+            if (adapter == null || !BluetoothPanelInquiry.idle(activity, adapter)
+                    || !activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
+                    || Os.poll(fds, 0) != 0) return;
+            activity.runOnUiThread(() -> finishVisibility(peer, true));
+            posted = true;
+        } catch (ErrnoException | IOException | RuntimeException ignored) {
+            // Losing the offer must not affect either scan or the guest switch.
+        } finally {
+            if (!posted) finishVisibility(peer, false);
+        }
+    }
+
+    // Transfer ownership before either system dialog interrupts focus and
+    // closes this scan link. A queued callback cannot revive a closed link.
+    private void finishVisibility(LocalSocket peer, boolean ready) {
+        synchronized (this) {
+            if (visibility != peer) return;
+            visibility = null;
+        }
+        if (ready && !isClosed()) pairing.request(peer);
+        else try { peer.close(); } catch (IOException ignored) { }
+    }
+
+    private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest, long requested) {
+        try (LocalSocket owned = peer) {
+            if (isClosed() || Os.poll(fds, 0) != 0) return;
+            if (classicRequest) BluetoothPanelInquiry.scan(activity.getApplicationContext(), fds, inquiry, pairing, requested);
+            else BluetoothLeHost.scan(this, activity.getApplicationContext(), owned.getFileDescriptor(), fds, peers);
+        } catch (ErrnoException | IOException | RuntimeException e) {
+            if (!isClosed()) Log.w(TAG, "Bluetooth scan unavailable");
+        } finally {
+            synchronized (this) {
+                if (classicRequest) classic = null;
+                else le = null;
+            }
+        }
+    }
+
+    private void connect(LocalSocket peer, StructPollfd[] fds, BluetoothPanelPeripheral target) {
+        try (LocalSocket owned = peer) {
+            if (isClosed()) return;
+            BluetoothPanelGatt.run(owned.getFileDescriptor(), target.services,
+                    activity.getApplicationContext(), target.device, fds);
+        } catch (ErrnoException | IOException | RuntimeException e) {
+            // Closing this socket reports failure or disconnection to the guest.
+        } finally {
+            synchronized (this) { gatt = null; }
+        }
     }
 }

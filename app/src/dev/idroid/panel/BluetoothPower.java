@@ -9,21 +9,25 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
+import android.provider.Settings;
 
 /**
- * R117.1.3.1 minimal BluetoothPower lifecycle (UPSTREAM-FIRST port of BluetoothPower.java).
+ * Upstream BluetoothPower lifecycle ported onto R117.1.3.1 safety state.
  *
  * iOS owns its Bluetooth switch. Android only authorizes access to its real radio and may
  * ask the user through ACTION_REQUEST_ENABLE; it never disables Android Bluetooth. When the
  * Guest must be turned off, only the Guest BluetoothManager is signalled through the
- * installer 'B' quick action.
+ * installer 'B' quick action, and only for an approved Host build (never 22G100).
  */
 final class BluetoothPower {
     static final int PERMISSION = 72, ENABLE = 73;
 
     private final Activity activity;
     private final BluetoothPowerState state = new BluetoothPowerState();
+    final BluetoothPairing pairing;
     private BluetoothLink link;
     private int boundGeneration = -1;
     private boolean registered;
@@ -32,6 +36,7 @@ final class BluetoothPower {
 
     BluetoothPower(Activity activity) {
         this.activity = activity;
+        pairing = new BluetoothPairing(activity);
     }
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
@@ -42,6 +47,7 @@ final class BluetoothPower {
     };
 
     void focus(boolean foreground) {
+        pairing.focus(foreground);
         // A Guest restart invalidates the old endpoint and its pending permission/enable.
         if (link != null && boundGeneration != Kernel.generation()) closeLink();
         boolean permitted = BluetoothLink.permitted(activity);
@@ -61,7 +67,7 @@ final class BluetoothPower {
         // both a grant and focus. onPause/onStop always disconnects.
         if (state.pending() != BluetoothPowerState.NONE) return;
         if (foreground && link == null) {
-            link = BluetoothLink.open(activity, this::powerOn, this::reconcile);
+            link = BluetoothLink.open(activity, this::powerOn, this::reconcile, pairing);
             if (link == null) return;
             boundGeneration = Kernel.generation();
             state.linkOpened();
@@ -82,6 +88,9 @@ final class BluetoothPower {
     void stop() {
         state.focus(false);
         state.setPending(BluetoothPowerState.NONE);
+        pairing.stopCarInquiry();
+        pairing.audio().clear();
+        pairing.stop();
         closeLink();
     }
 
@@ -105,6 +114,7 @@ final class BluetoothPower {
             return;
         }
         link.input();
+        pairing.audio().input(SystemClock.elapsedRealtime());
     }
 
     // When the guest boots or regains focus, the radio may no longer be available.
@@ -135,6 +145,9 @@ final class BluetoothPower {
     }
 
     private void permissionRevoked() {
+        pairing.stopCarInquiry();
+        pairing.audio().clear();
+        pairing.stop();
         closeLink();
         off();
     }
@@ -143,7 +156,8 @@ final class BluetoothPower {
         if (link != null) link.accessResult(false);
         state.noteGuestOff();
         // Guest BluetoothManager only; Android's own radio is never disabled here.
-        if (Device.current(activity) == Device.IOS18)
+        // 22G100 is Host-gated: never send the installer 'B' action on that build.
+        if (BluetoothBuildProfile.hostAllowed(activity))
             Installer.quickAction(activity, (byte)'B');
     }
 
@@ -174,7 +188,7 @@ final class BluetoothPower {
                 activity.startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), ENABLE);
                 return;
             }
-            if (adapter != null && adapter.isEnabled()) {
+            if (adapter != null && adapter.isEnabled() && BluetoothLink.adapterOn(activity)) {
                 authorized();
                 return;
             }
@@ -187,7 +201,7 @@ final class BluetoothPower {
     private boolean finish(int request) {
         if (state.pending() != request) return false;
         boolean live = state.finish(request, Kernel.generation(),
-                Device.current(activity) == Device.IOS18,
+                BluetoothBuildProfile.hostAllowed(activity),
                 activity.isFinishing(), activity.isDestroyed());
         if (!live && link != null) link.accessResult(false);
         return live;
@@ -200,6 +214,17 @@ final class BluetoothPower {
             return;
         }
         off();
+        if (answered && !activity.shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_SCAN)
+                && !activity.shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT)) {
+            Dialogs.builder(activity).setMessage(R.string.bluetooth_permission_off)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.settings_title, (dialog, which) -> {
+                        Intent settings = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", activity.getPackageName(), null));
+                        if (settings.resolveActivity(activity.getPackageManager()) != null)
+                            activity.startActivity(settings);
+                    }).show();
+        }
     }
 
     void enableResult(boolean accepted) {

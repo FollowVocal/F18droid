@@ -8,321 +8,261 @@ import android.bluetooth.BluetoothGattCallback;
 import android.bluetooth.BluetoothGattCharacteristic;
 import android.bluetooth.BluetoothGattDescriptor;
 import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothStatusCodes;
 import android.content.Context;
 import android.os.Build;
-import android.util.Log;
+import android.os.ParcelUuid;
+import android.os.SystemClock;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.StructPollfd;
 
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
+import java.io.FileDescriptor;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.UUID;
 
-/**
- * Minimal BLE GATT client (R117.1.1): connect/disconnect, service enumeration,
- * characteristic/descriptor read/write, notifications and exception recovery.
- * Uses API 33+ byte[] callbacks when available and legacy callbacks on API 31/32.
- * No CarPlay, audio or BLE advertising is involved.
- */
-final class BluetoothGattClient {
-    private static final String TAG = "iDroidGatt";
-    private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
-    private static BluetoothGattClient current;
+/** A direct LE connection to a peer from this panel's foreground scan. */
+final class BluetoothGattClient extends BluetoothGattCallback {
+    private static final UUID CCC = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+    // Keep only the definitions previously sent to this boot's bluetoothd.
+    // Never retain live GATT objects or characteristic values across links.
+    private static final LinkedHashMap<BluetoothDevice, BluetoothAttributes.Declarations> cache =
+            new LinkedHashMap<>();
+    private static int boot;
+    private BluetoothAttributes<BluetoothGattCharacteristic> attributes;
+    private final List<ParcelUuid> advertised;
+    private final FileDescriptor fd;
+    private BluetoothGatt client;
+    private boolean ready, changed, stopped;
+    private int operation;
+    private volatile long deadline;
 
-    interface Callback {
-        void onConnection(boolean connected, String error);
-        void onServices(UUID[] services);
-        void onCharacteristic(UUID service, UUID characteristic, byte[] value);
-        void onDescriptor(UUID service, UUID characteristic, UUID descriptor, byte[] value);
-        void onError(String error);
+    BluetoothGattClient(FileDescriptor fd, List<ParcelUuid> advertised) {
+        this.fd = fd;
+        this.advertised = advertised;
     }
 
-    private final Context app;
-    private final String address;
-    private final Callback listener;
-    private BluetoothGatt gatt;
-    private boolean closed;
-
-    private BluetoothGattClient(Context app, String address, Callback callback) {
-        this.app = app;
-        this.address = address;
-        this.listener = callback;
-    }
-
-    static BluetoothGattClient connect(Context context, BluetoothDevice device, Callback callback) {
-        disconnectCurrent();
-        BluetoothGattClient client = new BluetoothGattClient(context.getApplicationContext(),
-                device.getAddress(), callback);
-        current = client;
-        BluetoothHostBridge.state.gattConnecting(device.getAddress());
-        try {
-            client.gatt = device.connectGatt(client.app, false, client.gattCallback,
-                    BluetoothDevice.TRANSPORT_LE);
-            if (client.gatt == null) client.fail("connect_failed");
-        } catch (RuntimeException e) {
-            client.fail("permission");
+    private static synchronized BluetoothAttributes.Declarations declarations(BluetoothDevice device) {
+        int current = Kernel.generation();
+        if (current != boot) {
+            cache.clear();
+            boot = current;
         }
-        return client;
+        BluetoothAttributes.Declarations table = cache.remove(device);
+        if (table == null) table = new BluetoothAttributes.Declarations();
+        if (cache.size() >= 16) cache.remove(cache.keySet().iterator().next());
+        cache.put(device, table);
+        return table;
     }
 
-    private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
-        @Override public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                fail("connection_status_" + status);
-                return;
+    // Only the worker closes the fd. A callback may wake it by shutting down
+    // the socket. Never block the main thread waiting for a remote operation.
+    void run(Context context, BluetoothDevice device, StructPollfd[] fds) throws ErrnoException, IOException {
+        try {
+            // A CCC write changes the peripheral's subscription for the
+            // entire Android link. Don't reuse a host app's live connection.
+            BluetoothManager manager = context.getSystemService(BluetoothManager.class);
+            if (manager == null || manager.getConnectedDevices(BluetoothProfile.GATT).contains(device)
+                    || manager.getConnectedDevices(BluetoothProfile.GATT_SERVER).contains(device)) return;
+            synchronized (this) {
+                if (Os.poll(fds, 0) != 0 || !BluetoothLink.permitted(context)) return;
+                deadline = SystemClock.elapsedRealtime() + 12_000;
+                client = device.connectGatt(context, false, this, BluetoothDevice.TRANSPORT_LE);
+                if (client == null) return;
             }
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                BluetoothHostBridge.state.gattConnecting(address);
-                if (listener != null) listener.onConnection(true, null);
-                try {
-                    if (!g.discoverServices()) fail("service_discovery_failed");
-                    else BluetoothHostBridge.state.gattDiscovering();
-                } catch (RuntimeException e) {
-                    fail("permission");
+            byte[] packet = new byte[BluetoothAttributes.MTU + 1];
+            while (true) {
+                long left = deadline - SystemClock.elapsedRealtime();
+                if (left <= 0) return;
+                if (Os.poll(fds, (int) left) == 0) continue;
+                int n = Os.read(fd, packet, 0, packet.length);
+                if (n <= 0 || n == packet.length || !BluetoothLink.permitted(context)) return;
+                synchronized (this) {
+                    if (!ready || operation != 0 || SystemClock.elapsedRealtime() >= deadline) return;
+                    request(Arrays.copyOf(packet, n));
                 }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                BluetoothHostBridge.state.gattDisconnected();
-                closeGatt();
-                if (listener != null) listener.onConnection(false, null);
             }
+        } finally {
+            BluetoothGatt gatt;
+            synchronized (this) {
+                gatt = client;
+                client = null;
+            }
+            if (gatt != null) gatt.close();
         }
+    }
 
-        @Override public void onServicesDiscovered(BluetoothGatt g, int status) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                fail("service_discovery_status_" + status);
+    private void stop() {
+        stopped = true;
+        ready = false;
+        BluetoothLink.shutdown(fd);
+    }
+
+    private void send(byte[] p) {
+        if (p == null) return;
+        try {
+            if (Os.write(fd, p, 0, p.length) != p.length) stop();
+            else if (operation == 0) deadline = SystemClock.elapsedRealtime() + 60_000;
+        } catch (ErrnoException | IOException | RuntimeException e) {
+            stop();
+        }
+    }
+
+    @Override public synchronized void onConnectionStateChange(BluetoothGatt g, int status, int state) {
+        if (g != client || stopped) return;
+        try {
+            if (status != BluetoothStatusCodes.SUCCESS || state != BluetoothProfile.STATE_CONNECTED
+                    || ready || !g.discoverServices()) stop();
+        } catch (RuntimeException e) {
+            stop();
+        }
+    }
+
+    @Override public synchronized void onServicesDiscovered(BluetoothGatt g, int status) {
+        if (g != client || stopped) return;
+        if (status != BluetoothStatusCodes.SUCCESS || ready) {
+            stop();
+            return;
+        }
+        try {
+            if (changed) {
+                changed = false;
+                if (!g.discoverServices()) stop();
                 return;
             }
-            ArrayList<UUID> uuids = new ArrayList<>();
+            attributes = new BluetoothAttributes<>(declarations(g.getDevice()));
+            int count = 0;
             for (BluetoothGattService s : g.getServices()) {
-                if (s != null) uuids.add(s.getUuid());
+                if (s.getType() != BluetoothGattService.SERVICE_TYPE_PRIMARY
+                        || !advertised.contains(new ParcelUuid(s.getUuid()))) continue;
+                if (++count > 128) { stop(); return; }
+                attributes.service(s.getUuid());
+                for (BluetoothGattCharacteristic c : s.getCharacteristics()) {
+                    if (++count > 128) { stop(); return; }
+                    int flags = c.getProperties() & (BluetoothAttributes.READ
+                            | BluetoothAttributes.WRITE | BluetoothAttributes.NOTIFY);
+                    if (c.getDescriptor(CCC) == null) flags &= ~BluetoothAttributes.NOTIFY;
+                    if (flags == 0) continue;
+                    attributes.characteristic(c.getUuid(), flags, c);
+                }
             }
-            BluetoothHostBridge.state.gattReady();
-            if (listener != null) listener.onServices(uuids.toArray(new UUID[0]));
+            if (!attributes.usable()) { stop(); return; }
+            ready = true;
+            send(new byte[]{'Y'});
+        } catch (RuntimeException e) {
+            stop();
         }
+    }
 
-        // API 33+ byte[] callbacks.
-        @Override public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c,
-                                                   byte[] value, int status) {
-            handleRead(c, value, status);
-        }
+    @Override public synchronized void onServiceChanged(BluetoothGatt g) {
+        if (g != client || stopped) return;
+        // macOS may invalidate the cache just as the first discovery starts.
+        // Once published, handles must never migrate to another characteristic.
+        if (ready) stop();
+        else changed = true;
+    }
 
-        @Override public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c,
-                                                      byte[] value) {
-            handleRead(c, value, BluetoothGatt.GATT_SUCCESS);
-        }
-
-        @Override public void onDescriptorRead(BluetoothGatt g, BluetoothGattDescriptor d,
-                                               int status, byte[] value) {
-            handleDescriptorRead(d, value, status);
-        }
-
-        // API 31/32 legacy callbacks (deprecated but still delivered there).
-        @Override public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
-            handleRead(c, c == null ? null : c.getValue(), status);
-        }
-
-        @Override public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
-            handleRead(c, c == null ? null : c.getValue(), BluetoothGatt.GATT_SUCCESS);
-        }
-
-        @Override public void onDescriptorRead(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
-            handleDescriptorRead(d, d == null ? null : d.getValue(), status);
-        }
-
-        @Override public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
-            if (status != BluetoothGatt.GATT_SUCCESS) fail("write_status_" + status);
-        }
-
-        @Override public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
-            if (status != BluetoothGatt.GATT_SUCCESS) fail("descriptor_write_status_" + status);
-        }
-    };
-
-    private void handleRead(BluetoothGattCharacteristic c, byte[] value, int status) {
-        if (status != BluetoothGatt.GATT_SUCCESS) {
-            fail("read_status_" + status);
+    private void request(byte[] p) {
+        byte[] reply = attributes.request(p);
+        BluetoothAttributes.Attribute<BluetoothGattCharacteristic> pending = attributes.pending();
+        if (pending == null) {
+            send(reply);
             return;
         }
-        if (c == null || c.getService() == null) return;
-        BluetoothHostBridge.state.gattReady();
-        if (listener != null)
-            listener.onCharacteristic(c.getService().getUuid(), c.getUuid(),
-                    value == null ? new byte[0] : value.clone());
-    }
-
-    private void handleDescriptorRead(BluetoothGattDescriptor d, byte[] value, int status) {
-        if (status != BluetoothGatt.GATT_SUCCESS) {
-            fail("descriptor_read_status_" + status);
-            return;
-        }
-        if (d == null || d.getCharacteristic() == null
-                || d.getCharacteristic().getService() == null) return;
-        if (listener != null)
-            listener.onDescriptor(d.getCharacteristic().getService().getUuid(),
-                    d.getCharacteristic().getUuid(), d.getUuid(),
-                    value == null ? new byte[0] : value.clone());
-    }
-
-    private void fail(String error) {
-        if (closed) return;
-        BluetoothHostBridge.state.gattError(error);
-        Log.w(TAG, "GATT error: " + error);
-        closeGatt();
-        if (listener != null) listener.onError(error);
-    }
-
-    private void closeGatt() {
-        BluetoothGatt g = gatt;
-        gatt = null;
-        if (g != null) {
-            try { g.close(); } catch (RuntimeException ignored) { }
-        }
-    }
-
-    boolean discoverServices() {
-        BluetoothGatt g = gatt;
-        if (g == null) return false;
-        try {
-            boolean ok = g.discoverServices();
-            if (ok) BluetoothHostBridge.state.gattDiscovering();
-            else fail("service_discovery_failed");
-            return ok;
-        } catch (RuntimeException e) {
-            fail("permission");
-            return false;
-        }
-    }
-
-    boolean readCharacteristic(UUID serviceUuid, UUID characteristicUuid) {
-        BluetoothGattCharacteristic c = find(serviceUuid, characteristicUuid);
-        if (c == null || gatt == null) {
-            fail("characteristic_not_found");
-            return false;
-        }
-        try {
-            boolean ok = gatt.readCharacteristic(c);
-            if (!ok) fail("read_start_failed");
-            return ok;
-        } catch (RuntimeException e) {
-            fail("permission");
-            return false;
-        }
-    }
-
-    boolean writeCharacteristic(UUID serviceUuid, UUID characteristicUuid, byte[] value, int writeType) {
-        BluetoothGattCharacteristic c = find(serviceUuid, characteristicUuid);
-        if (c == null || gatt == null) {
-            fail("characteristic_not_found");
-            return false;
-        }
-        try {
-            boolean ok;
-            if (Build.VERSION.SDK_INT >= 33) {
-                ok = gatt.writeCharacteristic(c, value,
-                        writeType) == BluetoothStatusCodes.SUCCESS;
-            } else {
-                c.setWriteType(writeType);
-                ok = c.setValue(value) && gatt.writeCharacteristic(c);
+        BluetoothGattCharacteristic c = pending.target;
+        boolean started;
+        deadline = SystemClock.elapsedRealtime() + 10_000;
+        operation = p[0];
+        if (operation == 10) {
+            started = client.readCharacteristic(c);
+        } else if (pending.configuration) {
+            operation = 0x2902;
+            boolean enable = p[3] == 1;
+            BluetoothGattDescriptor d = c.getDescriptor(CCC);
+            byte[] data = Arrays.copyOfRange(p, 3, p.length);
+            started = d != null && client.setCharacteristicNotification(c, enable)
+                    && (Build.VERSION.SDK_INT >= 33 ? client.writeDescriptor(d, data) == 0
+                    : d.setValue(data) && client.writeDescriptor(d));
+        } else {
+            byte[] data = Arrays.copyOfRange(p, 3, p.length);
+            int type = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+            if (Build.VERSION.SDK_INT >= 33) started = client.writeCharacteristic(c, data, type) == 0;
+            else {
+                c.setWriteType(type);
+                started = c.setValue(data) && client.writeCharacteristic(c);
             }
-            if (!ok) fail("write_start_failed");
-            return ok;
-        } catch (RuntimeException e) {
-            fail("permission");
-            return false;
         }
+        if (!started) complete(client, c, operation, -1, null);
     }
 
-    boolean setNotifications(UUID serviceUuid, UUID characteristicUuid, boolean enable) {
-        BluetoothGattCharacteristic c = find(serviceUuid, characteristicUuid);
-        if (c == null || gatt == null) {
-            fail("characteristic_not_found");
-            return false;
-        }
-        try {
-            boolean ok = gatt.setCharacteristicNotification(c, enable);
-            if (!ok) {
-                fail("notification_start_failed");
-                return false;
+    private synchronized void complete(BluetoothGatt g, BluetoothGattCharacteristic c,
+                                       int op, int status, byte[] value) {
+        if (g != client || !ready || op != operation || attributes.pending().target != c) return;
+        // If the remote CCC write failed, keep local registration in sync
+        // with the subscription that the guest can still read.
+        if (op == 0x2902 && status != BluetoothStatusCodes.SUCCESS) {
+            try {
+                if (!g.setCharacteristicNotification(c, attributes.pending().subscribed)) {
+                    stop();
+                    return;
+                }
+            } catch (RuntimeException e) {
+                stop();
+                return;
             }
-            BluetoothGattDescriptor d = c.getDescriptor(CCCD);
-            if (d == null) return true;  // characteristic may be indicate-only without CCCD
-            byte[] value = enable ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    : BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE;
-            if (Build.VERSION.SDK_INT >= 33) {
-                ok = gatt.writeDescriptor(d, value) == BluetoothStatusCodes.SUCCESS;
-            } else {
-                ok = d.setValue(value) && gatt.writeDescriptor(d);
-            }
-            if (!ok) fail("descriptor_write_start_failed");
-            return ok;
-        } catch (RuntimeException e) {
-            fail("permission");
-            return false;
         }
+        operation = 0;
+        send(attributes.complete(status == BluetoothStatusCodes.SUCCESS, value));
+        byte[] next;
+        while (ready && (next = attributes.nextNotification()) != null) send(next);
     }
 
-    boolean readDescriptor(UUID serviceUuid, UUID characteristicUuid, UUID descriptorUuid) {
-        BluetoothGattCharacteristic c = find(serviceUuid, characteristicUuid);
-        BluetoothGattDescriptor d = c == null ? null : c.getDescriptor(descriptorUuid);
-        if (d == null || gatt == null) {
-            fail("descriptor_not_found");
-            return false;
-        }
+    @Override public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c,
+                                                byte[] value, int status) {
+        complete(g, c, 10, status, value);
+    }
+
+    @Override public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
+        if (Build.VERSION.SDK_INT < 33) complete(g, c, 10, status, c.getValue());
+    }
+
+    @Override public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
+        complete(g, c, 18, status, null);
+    }
+
+    @Override public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
+        if (CCC.equals(d.getUuid())) complete(g, d.getCharacteristic(), 0x2902, status, null);
+    }
+
+    // The upstream wire protocol has no generic readDescriptor command; a CCC read is
+    // answered synchronously by BluetoothAttributes.request() from cached state. Keep
+    // the API 33 byte[] callback adapters so platform descriptor callbacks are defined
+    // and compile against both android-36 and android-37 without hidden APIs.
+    @Override public void onDescriptorRead(BluetoothGatt g, BluetoothGattDescriptor d,
+                                            int status, byte[] value) {
+        if (g == client && CCC.equals(d.getUuid())) complete(g, d.getCharacteristic(), 10, status, value);
+    }
+
+    @Override public void onDescriptorRead(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
+        if (Build.VERSION.SDK_INT < 33) onDescriptorRead(g, d, status, d.getValue());
+    }
+
+    @Override public synchronized void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c,
+                                                               byte[] value) {
+        if (g != client || !ready) return;
         try {
-            boolean ok = gatt.readDescriptor(d);
-            if (!ok) fail("descriptor_read_start_failed");
-            return ok;
-        } catch (RuntimeException e) {
-            fail("permission");
-            return false;
+            send(attributes.notification(c, value));
+        } catch (IllegalStateException e) {
+            stop();
         }
     }
 
-    boolean writeDescriptor(UUID serviceUuid, UUID characteristicUuid, UUID descriptorUuid, byte[] value) {
-        BluetoothGattCharacteristic c = find(serviceUuid, characteristicUuid);
-        BluetoothGattDescriptor d = c == null ? null : c.getDescriptor(descriptorUuid);
-        if (d == null || gatt == null) {
-            fail("descriptor_not_found");
-            return false;
-        }
-        try {
-            boolean ok;
-            if (Build.VERSION.SDK_INT >= 33) {
-                ok = gatt.writeDescriptor(d, value) == BluetoothStatusCodes.SUCCESS;
-            } else {
-                ok = d.setValue(value) && gatt.writeDescriptor(d);
-            }
-            if (!ok) fail("descriptor_write_start_failed");
-            return ok;
-        } catch (RuntimeException e) {
-            fail("permission");
-            return false;
-        }
+    @Override public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
+        if (Build.VERSION.SDK_INT < 33) onCharacteristicChanged(g, c, c.getValue());
     }
-
-    private BluetoothGattCharacteristic find(UUID serviceUuid, UUID characteristicUuid) {
-        if (gatt == null || serviceUuid == null || characteristicUuid == null) return null;
-        BluetoothGattService s = gatt.getService(serviceUuid);
-        return s == null ? null : s.getCharacteristic(characteristicUuid);
-    }
-
-    void disconnect() {
-        closed = true;
-        BluetoothGatt g = gatt;
-        gatt = null;
-        if (g != null) {
-            try { g.disconnect(); } catch (RuntimeException ignored) { }
-            try { g.close(); } catch (RuntimeException ignored) { }
-        }
-        BluetoothHostBridge.state.gattDisconnected();
-    }
-
-    static void disconnectCurrent() {
-        BluetoothGattClient c = current;
-        current = null;
-        if (c != null) c.disconnect();
-    }
-
-    /** Public for the caller to inspect/close; also convenient in tests. */
-    String address() { return address; }
 }
