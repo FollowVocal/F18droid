@@ -66,4 +66,20 @@
     <string name="connectivity_wifi_scan_reused_cache_unknown">Reused recent genuine scan results instead of starting another Android scan.</string>
     <string name="connectivity_wifi_scan_stale">Android reported no updated results. The previous real scan list was kept and was not marked as a new scan.</string>
     <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED: Android rejected fresh scan results (system scan limit). This is not a local scheduling throttle; the previous real results were kept.</string>
+    <string name="connectivity_wifi_scan_status_title">Scan status</string>
+    <string name="connectivity_wifi_scan_waiting_quota">Waiting for Wi-Fi scan quota. The foreground scan has priority; existing real results remain visible.</string>
+    <string name="connectivity_wifi_scan_retry_exhausted">The one retry for the failed user scan was already used. Wait before trying again; no automatic retry loop is running.</string>
+    <string name="connectivity_wifi_scan_status_scanning">Scanning for new results</string>
+    <string name="connectivity_wifi_scan_status_system_throttled">Android scan limit reached</string>
+    <string name="connectivity_wifi_scan_status_limited">Waiting for scan quota</string>
+    <string name="connectivity_wifi_scan_status_cached">Showing cached results</string>
+    <string name="connectivity_wifi_scan_status_complete">Scan complete</string>
+    <string name="connectivity_wifi_scan_status_idle">Idle</string>
+    <string name="connectivity_wifi_scan_failed_reason">Scan failed: %1$s</string>
+    <string name="connectivity_wifi_scan_failure_start_rejected">Android rejected startScan()</string>
+    <string name="connectivity_wifi_scan_failure_timeout">Timed out waiting for results</string>
+    <string name="connectivity_wifi_scan_last_updated">Last updated: %1$s</string>
+    <string name="connectivity_wifi_scan_never_updated">Not updated yet</string>
+    <string name="connectivity_wifi_scan_cache_age">Cache age: %1$ds</string>
+    <string name="connectivity_wifi_scan_result_count">Results: %1$d</string>
 </resources>

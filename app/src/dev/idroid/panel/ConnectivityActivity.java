@@ -61,6 +61,10 @@ public final class ConnectivityActivity extends Activity {
             scanMessage = getString(R.string.connectivity_wifi_scan_system_throttled);
         } else if ("throttled".equals(status)) {
             scanMessage = getString(R.string.connectivity_wifi_scan_throttled);
+        } else if ("waiting_quota".equals(status)) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_waiting_quota);
+        } else if ("retry_exhausted".equals(status)) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_retry_exhausted);
         } else if ("reused_cache".equals(status)) {
             int age = WifiLink.cachedResultAgeSeconds();
             scanMessage = age >= 0
@@ -70,7 +74,14 @@ public final class ConnectivityActivity extends Activity {
             scanMessage = getString(R.string.connectivity_wifi_scan_stale);
         } else if ("permission".equals(status)) {
             scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
-        } else if ("updated".equals(status) || "empty".equals(status)) {
+        } else if ("timeout".equals(status)) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_failed_reason,
+                    getString(R.string.connectivity_wifi_scan_failure_timeout));
+        } else if ("unavailable".equals(status)) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_failed_reason,
+                    failureReasonLabel());
+        } else if ("updated".equals(status) || "empty".equals(status)
+                || "awaiting".equals(status)) {
             scanMessage = "";
         }
         render();
@@ -124,6 +135,7 @@ public final class ConnectivityActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        WifiLink.setForegroundVisible(true);
         // Permission may have been granted or revoked in system Settings.
         CellularLink.permissionChanged(this);
         if (Build.VERSION.SDK_INT >= 31) BluetoothHostBridge.permissionChanged(this);
@@ -132,6 +144,9 @@ public final class ConnectivityActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        // Release the foreground scan reservation; never leave a permanent guard after
+        // the Connectivity page leaves the foreground.
+        WifiLink.setForegroundVisible(false);
         BluetoothHostBridge.stopScan();
         super.onStop();
     }
@@ -183,6 +198,8 @@ public final class ConnectivityActivity extends Activity {
                 getString(R.string.connectivity_wifi_scan_detail), v -> userScan());
         if (!scanMessage.isEmpty())
             ui.paragraph(body, scanMessage);
+        ui.row(wifi, getString(R.string.connectivity_wifi_scan_status_title),
+                scanStatusDetails(), v -> { render(); });
         ui.row(wifi, getString(R.string.connectivity_wifi_state),
                 wifiStateSummary(), v -> { render(); });
         ui.row(wifi, getString(R.string.connectivity_wifi_results_title),
@@ -432,10 +449,17 @@ public final class ConnectivityActivity extends Activity {
             scanMessage = getString(R.string.connectivity_wifi_scan_location_off);
         } else if (state == WifiLink.SCAN_THROTTLED) {
             scanMessage = getString(R.string.connectivity_wifi_scan_throttled);
+        } else if (state == WifiLink.SCAN_LOCAL_BUDGET_DEFERRED) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_waiting_quota);
+        } else if (state == WifiLink.SCAN_RETRY_EXHAUSTED) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_retry_exhausted);
+        } else if (state == WifiLink.SCAN_SYSTEM_THROTTLED) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_system_throttled);
         } else if (state == WifiLink.SCAN_UNSUPPORTED) {
             scanMessage = getString(R.string.connectivity_wifi_scan_unsupported);
         } else {
-            scanMessage = getString(R.string.connectivity_wifi_scan_unavailable);
+            scanMessage = getString(R.string.connectivity_wifi_scan_failed_reason,
+                    failureReasonLabel());
         }
         toast(scanMessage);
         render();
@@ -494,6 +518,76 @@ public final class ConnectivityActivity extends Activity {
     private String wifiStateSummary() {
         WifiLink link = WifiLink.currentForStatus();
         return link == null ? getString(R.string.connectivity_status_unavailable) : link.statusSummary();
+    }
+
+    private String scanStatusDetails() {
+        String status = WifiLink.lastScanStatus();
+        String statusText;
+        if ("awaiting".equals(status)) {
+            statusText = getString(R.string.connectivity_wifi_scan_status_scanning);
+        } else if ("waiting_quota".equals(status)) {
+            statusText = getString(R.string.connectivity_wifi_scan_waiting_quota);
+        } else if ("system_throttled".equals(status)) {
+            statusText = getString(R.string.connectivity_wifi_scan_status_system_throttled);
+        } else if ("throttled".equals(status) || "retry_exhausted".equals(status)) {
+            statusText = getString(R.string.connectivity_wifi_scan_status_limited);
+        } else if ("reused_cache".equals(status) || "stale".equals(status)) {
+            statusText = getString(R.string.connectivity_wifi_scan_status_cached);
+        } else if ("updated".equals(status) || "empty".equals(status)) {
+            statusText = getString(R.string.connectivity_wifi_scan_status_complete);
+        } else if ("permission".equals(status)) {
+            statusText = getString(R.string.connectivity_wifi_scan_need_permission);
+        } else if ("unavailable".equals(status) || "timeout".equals(status)) {
+            statusText = getString(R.string.connectivity_wifi_scan_failed_reason,
+                    failureReasonLabel());
+        } else {
+            statusText = getString(R.string.connectivity_wifi_scan_status_idle);
+        }
+        StringBuilder out = new StringBuilder(statusText);
+        long updatedMs = WifiLink.lastScanUpdatedAtWallMs();
+        String updated = updatedMs < 0L
+                ? getString(R.string.connectivity_wifi_scan_never_updated)
+                : getString(R.string.connectivity_wifi_scan_last_updated,
+                        android.text.format.DateFormat.getTimeFormat(this).format(
+                                new java.util.Date(updatedMs)));
+        out.append(" · ").append(updated);
+        int age = WifiLink.cachedResultAgeSeconds();
+        if (age >= 0) {
+            out.append(" · ").append(getString(R.string.connectivity_wifi_scan_cache_age, age));
+        }
+        out.append(" · ").append(getString(R.string.connectivity_wifi_scan_result_count,
+                WifiLink.scanResultCount()));
+        String failure = WifiLink.lastScanFailureReason();
+        if (!"none".equals(failure) && !"unavailable".equals(status)
+                && !"timeout".equals(status) && !"system_throttled".equals(failure)
+                && !"local_budget_deferred".equals(failure)) {
+            out.append(" · ").append(getString(R.string.connectivity_wifi_scan_failed_reason,
+                    failureReasonLabel()));
+        }
+        return out.toString();
+    }
+
+    private String failureReasonLabel() {
+        String reason = WifiLink.lastScanFailureReason();
+        if ("system_throttled".equals(reason)) {
+            return getString(R.string.connectivity_wifi_scan_status_system_throttled);
+        } else if ("local_budget_deferred".equals(reason)) {
+            return getString(R.string.connectivity_wifi_scan_waiting_quota);
+        } else if ("retry_exhausted".equals(reason)) {
+            return getString(R.string.connectivity_wifi_scan_retry_exhausted);
+        } else if ("scan_timeout".equals(reason)) {
+            return getString(R.string.connectivity_wifi_scan_failure_timeout);
+        } else if ("security_exception".equals(reason) || "permission_revoked".equals(reason)) {
+            return getString(R.string.connectivity_wifi_scan_need_permission);
+        } else if ("user_cooldown".equals(reason)) {
+            return getString(R.string.connectivity_wifi_scan_throttled);
+        } else if ("cached_result".equals(reason)) {
+            return getString(R.string.connectivity_wifi_scan_stale);
+        } else if ("wifi_service_unavailable".equals(reason)) {
+            return getString(R.string.connectivity_wifi_scan_unavailable);
+        } else {
+            return getString(R.string.connectivity_wifi_scan_failure_start_rejected);
+        }
     }
 
     private String scanResultsSummary() {

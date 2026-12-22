@@ -108,6 +108,8 @@ final class WifiLink {
     private final Runnable scanTimeout;
     private List<String> lastScanLines = Collections.emptyList();
     private volatile String lastScanStatus = "idle";
+    private volatile String lastScanFailureReason = "none";
+    private volatile long lastScanUpdatedAtWallMs = -1L;
 
     private WifiLink(Context c) {
         app = c;
@@ -117,8 +119,9 @@ final class WifiLink {
                 if (outcome == WifiScanResultGate.RESULT_TIMEOUT) {
                     synchronized (lock) {
                         lastScanStatus = "timeout";
+                        lastScanFailureReason = "scan_timeout";
                     }
-                    Log.i(SCAN_LOG_TAG, "scan timeout; no retry loop");
+                    Log.i(SCAN_LOG_TAG, "SCAN_RESULT_TIMEOUT scan timeout; no retry loop");
                 }
             }
         };
@@ -178,6 +181,8 @@ final class WifiLink {
     static final int SCAN_REUSED_CACHE = 7;
     static final int SCAN_SYSTEM_THROTTLED = 8;
     static final int SCAN_CONFIG_ERROR = 9;
+    static final int SCAN_LOCAL_BUDGET_DEFERRED = 10;
+    static final int SCAN_RETRY_EXHAUSTED = 11;
 
     /** True once a scan was READY in this process, to distinguish revocation from first denial. */
     private static volatile boolean hadScanPermission;
@@ -296,6 +301,30 @@ final class WifiLink {
     static String lastScanStatus() {
         WifiLink cur = instance;
         return cur == null ? "unavailable" : cur.lastScanStatus;
+    }
+
+    static String lastScanFailureReason() {
+        WifiLink cur = instance;
+        return cur == null ? "none" : cur.lastScanFailureReason;
+    }
+
+    static int scanResultCount() {
+        WifiLink cur = instance;
+        if (cur == null) return 0;
+        synchronized (cur.lock) {
+            return cur.lastScanLines.size();
+        }
+    }
+
+    static long lastScanUpdatedAtWallMs() {
+        WifiLink cur = instance;
+        return cur == null ? -1L : cur.lastScanUpdatedAtWallMs;
+    }
+
+    /** Releases the foreground reservation when Connectivity leaves the foreground. */
+    static void setForegroundVisible(boolean visible) {
+        WifiLink cur = instance;
+        if (cur != null) cur.scanGate.setForegroundVisible(visible);
     }
 
     String statusSummary() {
@@ -423,6 +452,8 @@ final class WifiLink {
             lastScans = null;
             lastScanLines = Collections.emptyList();
             lastScanStatus = "idle";
+            lastScanFailureReason = "none";
+            lastScanUpdatedAtWallMs = -1L;
             wifiNetworks.clear();
             cb = networkCallback;
             networkCallback = null;
@@ -847,6 +878,8 @@ final class WifiLink {
             case WifiScanResultGate.RESULT_START_FAILED: return "RESULT_START_FAILED";
             case WifiScanResultGate.RESULT_LOCAL_THROTTLED: return "RESULT_LOCAL_THROTTLED";
             case WifiScanResultGate.RESULT_DEFERRED: return "RESULT_DEFERRED";
+            case WifiScanResultGate.RESULT_LOCAL_BUDGET_DEFERRED: return "RESULT_LOCAL_BUDGET_DEFERRED";
+            case WifiScanResultGate.RESULT_RETRY_EXHAUSTED: return "RESULT_RETRY_EXHAUSTED";
             case WifiScanResultGate.RESULT_NONE: return "RESULT_NONE";
             default: return "UNKNOWN_" + status;
         }
@@ -882,21 +915,74 @@ final class WifiLink {
         Log.i(SCAN_LOG_TAG, "req src=" + WifiScanResultGate.sourceName(source)
                 + " id=" + requestId + " decision=" + WifiScanResultGate.decisionName(d.decision)
                 + " requestAtMs=" + requestAtMs + " baselineTimestampMs=" + baselineTimestampMs
-                + " gen=" + resultGeneration);
+                + " gen=" + resultGeneration
+                + " retryAttempt=" + (d.request == null ? 0 : d.request.retryAttempt)
+                + (d.request != null && d.request.retryOfId >= 0L
+                        ? " retryOfId=" + d.request.retryOfId : "")
+                + (d.reason == null ? "" : " reason=" + d.reason)
+                + (d.cachedAtMs >= 0L
+                        ? " cachedAtMs=" + d.cachedAtMs
+                          + " cacheAgeMs=" + Math.max(0L, now - d.cachedAtMs) : ""));
         if (d.decision == WifiScanResultGate.DECISION_USER_THROTTLED) {
             synchronized (lock) {
                 lastScanStatus = "throttled";
+                lastScanFailureReason = "user_cooldown";
             }
             return SCAN_THROTTLED;
         }
         if (d.decision == WifiScanResultGate.DECISION_DEFER_BACKGROUND) {
-            // Guest background scan reused the existing flow; never touches the user slot.
+            // Guest background scan paused by the foreground-first scheduler. It never
+            // touches the user cooldown and never consumes a foreground reserved slot.
+            Log.i(SCAN_LOG_TAG, "SCAN_LOCAL_BUDGET_DEFERRED requestId=" + requestId
+                    + " source=" + WifiScanResultGate.sourceName(source)
+                    + " requestAtMs=" + requestAtMs
+                    + " resultGeneration=" + resultGeneration
+                    + " reason=" + (d.reason == null ? "background_deferred" : d.reason)
+                    + " completionStatus="
+                    + completionStatusName(d.request == null
+                            ? WifiScanResultGate.RESULT_DEFERRED
+                            : d.request.completionStatus));
             return SCAN_THROTTLED;
+        }
+        if (d.decision == WifiScanResultGate.DECISION_LOCAL_BUDGET_DEFERRED) {
+            Log.i(SCAN_LOG_TAG, "SCAN_LOCAL_BUDGET_DEFERRED requestId=" + requestId
+                    + " source=" + WifiScanResultGate.sourceName(source)
+                    + " requestAtMs=" + requestAtMs
+                    + " resultGeneration=" + resultGeneration
+                    + " reason=" + (d.reason == null ? "local_budget" : d.reason)
+                    + " completionStatus="
+                    + completionStatusName(d.request == null
+                            ? WifiScanResultGate.RESULT_LOCAL_BUDGET_DEFERRED
+                            : d.request.completionStatus));
+            if (source == WifiScanResultGate.SOURCE_USER_FOREGROUND) {
+                synchronized (lock) {
+                    lastScanStatus = "waiting_quota";
+                    lastScanFailureReason = "local_budget_deferred";
+                }
+                return SCAN_LOCAL_BUDGET_DEFERRED;
+            }
+            return SCAN_THROTTLED;
+        }
+        if (d.decision == WifiScanResultGate.DECISION_RETRY_EXHAUSTED) {
+            Log.i(SCAN_LOG_TAG, "SCAN_START_REJECTED requestId=" + requestId
+                    + " source=" + WifiScanResultGate.sourceName(source)
+                    + " requestAtMs=" + requestAtMs
+                    + " baselineTimestampMs=" + baselineTimestampMs
+                    + " resultGeneration=" + resultGeneration
+                    + " startScanReturn=not_attempted reason=retry_exhausted"
+                    + " completionStatus="
+                    + completionStatusName(WifiScanResultGate.RESULT_RETRY_EXHAUSTED));
+            synchronized (lock) {
+                lastScanStatus = "retry_exhausted";
+                lastScanFailureReason = "retry_exhausted";
+            }
+            return SCAN_RETRY_EXHAUSTED;
         }
         if (d.decision == WifiScanResultGate.DECISION_REUSE_CACHE) {
             if (source == WifiScanResultGate.SOURCE_USER_FOREGROUND) {
                 synchronized (lock) {
                     lastScanStatus = "reused_cache";
+                    lastScanFailureReason = "none";
                 }
             }
             return SCAN_REUSED_CACHE;
@@ -905,6 +991,7 @@ final class WifiLink {
             if (source == WifiScanResultGate.SOURCE_USER_FOREGROUND) {
                 synchronized (lock) {
                     lastScanStatus = "awaiting";
+                    lastScanFailureReason = "none";
                 }
             }
             return SCAN_COALESCED;
@@ -912,6 +999,7 @@ final class WifiLink {
         if (d.decision != WifiScanResultGate.DECISION_START) {
             synchronized (lock) {
                 lastScanStatus = "unavailable";
+                lastScanFailureReason = "scheduler_rejected";
             }
             return SCAN_UNAVAILABLE;
         }
@@ -925,6 +1013,7 @@ final class WifiLink {
                     "wifi_service_unavailable", null, d.request.completionStatus);
             synchronized (lock) {
                 lastScanStatus = "unavailable";
+                lastScanFailureReason = "wifi_service_unavailable";
             }
             return SCAN_UNAVAILABLE;
         }
@@ -940,6 +1029,7 @@ final class WifiLink {
                         "false", null, d.request.completionStatus);
                 synchronized (lock) {
                     lastScanStatus = "unavailable";
+                    lastScanFailureReason = "start_rejected";
                 }
                 return SCAN_UNAVAILABLE;
             }
@@ -948,6 +1038,7 @@ final class WifiLink {
                     "true", null, d.request.completionStatus);
             synchronized (lock) {
                 lastScanStatus = "awaiting";
+                lastScanFailureReason = "none";
             }
             mainHandler.removeCallbacks(scanTimeout);
             mainHandler.postDelayed(scanTimeout, SCAN_TIMEOUT_MS);
@@ -964,6 +1055,7 @@ final class WifiLink {
                     + " exceptionType=" + e.getClass().getName());
             synchronized (lock) {
                 lastScanStatus = "permission";
+                lastScanFailureReason = "security_exception";
             }
             return SCAN_NEED_PERMISSION;
         }
@@ -1035,11 +1127,13 @@ final class WifiLink {
     @SuppressWarnings("deprecation")
     private void onScanResultsAvailable(boolean resultsUpdated) {
         mainHandler.removeCallbacks(scanTimeout);
+        long now = SystemClock.elapsedRealtime();
         int readGeneration = scanGate.beginRead();
+        WifiScanResultGate.RequestRecord awaiting = scanGate.activeRequest();
         boolean[] denied = new boolean[1];
         List<ScanResult> raw = readCurrentScanResults(denied);
         if (denied[0]) {
-            int generation = scanGate.invalidateForPermission(SystemClock.elapsedRealtime());
+            int generation = scanGate.invalidateForPermission(now);
             // Permission revoked: withdraw stale entries instead of leaving them as current.
             publishScanTable(Collections.emptyList(), "permission", generation);
             Log.i(SCAN_LOG_TAG, "SCAN_PERMISSION_MISSING broadcast=denied; scan table cleared gen="
@@ -1048,9 +1142,26 @@ final class WifiLink {
         }
         List<ScanResult> filtered = filterScanResults(raw);
         long newest = newestTimestamp(filtered);
-        int outcome = scanGate.acceptBroadcast(SystemClock.elapsedRealtime(),
+        // Android ScanResult.timestamp is elapsedRealtime microseconds; nowMs only measures
+        // cache age and must not be compared with this value.
+        int outcome = scanGate.acceptBroadcast(now,
                 resultsUpdated, !filtered.isEmpty(), newest, readGeneration);
         int generation = scanGate.currentGeneration();
+        long requestId = awaiting == null ? -1L : awaiting.id;
+        String requestSource = awaiting == null
+                ? "external_broadcast" : WifiScanResultGate.sourceName(awaiting.source);
+        String attribution;
+        if (outcome == WifiScanResultGate.RESULT_FRESH
+                || outcome == WifiScanResultGate.RESULT_EMPTY_FRESH) {
+            attribution = WifiScanResultGate.freshAttributionName(
+                    scanGate.lastFreshSource(), scanGate.lastFreshRequestId());
+            requestId = scanGate.lastFreshRequestId();
+            requestSource = WifiScanResultGate.sourceName(scanGate.lastFreshSource());
+        } else if (awaiting != null) {
+            attribution = "request_" + requestSource;
+        } else {
+            attribution = "external_broadcast";
+        }
         String category;
         if (outcome == WifiScanResultGate.RESULT_FRESH
                 || outcome == WifiScanResultGate.RESULT_EMPTY_FRESH) {
@@ -1066,18 +1177,31 @@ final class WifiLink {
         }
         Log.i(SCAN_LOG_TAG, category + " outcome=" + outcome + " updated=" + resultsUpdated
                 + " count=" + filtered.size() + " newestTimestampMs=" + newest
-                + " gen=" + generation);
+                + " newestTimestampUs=" + newest + " unit=elapsedRealtimeUs"
+                + " gen=" + generation + " requestId=" + requestId
+                + " source=" + requestSource + " attribution=" + attribution
+                + " cacheAgeMs=" + scanGate.freshAgeMs(now));
         if (outcome == WifiScanResultGate.RESULT_FRESH) {
+            synchronized (lock) {
+                lastScanUpdatedAtWallMs = System.currentTimeMillis();
+                lastScanFailureReason = "none";
+            }
             publishScanTable(filtered, "updated", generation);
         } else if (outcome == WifiScanResultGate.RESULT_EMPTY_FRESH) {
+            synchronized (lock) {
+                lastScanUpdatedAtWallMs = System.currentTimeMillis();
+                lastScanFailureReason = "none";
+            }
             publishScanTable(Collections.emptyList(), "empty", generation);
         } else if (outcome == WifiScanResultGate.RESULT_CACHE) {
             synchronized (lock) {
                 lastScanStatus = "stale";
+                lastScanFailureReason = "cached_result";
             }
         } else if (outcome == WifiScanResultGate.RESULT_THROTTLED) {
             synchronized (lock) {
                 lastScanStatus = "system_throttled";
+                lastScanFailureReason = "system_throttled";
             }
         }
     }
@@ -1114,6 +1238,7 @@ final class WifiLink {
             lines.add(safeSsid + " · " + sr.level + " dBm · " + sr.BSSID);
         }
 
+        int committedSeq = -1;
         synchronized (lock) {
             if (!started) return;
             // Generation check and commit are atomic: an older snapshot finishing late
@@ -1128,7 +1253,15 @@ final class WifiLink {
             lastScanLines = lines;
             lastScanStatus = status;
             freshScans = true;
+            committedSeq = seq;
             lock.notifyAll();
+        }
+        if (committedSeq > 0) {
+            Log.i(SCAN_LOG_TAG, "SCAN_IDWS_PUBLISHED seq=" + committedSeq
+                    + " gen=" + generation + " count=" + count
+                    + " status=" + status
+                    + " attribution=" + WifiScanResultGate.freshAttributionName(
+                            scanGate.lastFreshSource(), scanGate.lastFreshRequestId()));
         }
     }
 
@@ -1137,6 +1270,10 @@ final class WifiLink {
         int generation = scanGate.invalidateForPermission(SystemClock.elapsedRealtime());
         boolean[] denied = new boolean[1];
         readCurrentScanResults(denied);
+        synchronized (lock) {
+            lastScanFailureReason = "permission_revoked";
+            lastScanUpdatedAtWallMs = -1L;
+        }
         publishScanTable(Collections.emptyList(), "permission", generation);
         Log.i(SCAN_LOG_TAG, "SCAN_PERMISSION_MISSING permission_revoked=true scan table cleared gen="
                 + generation);

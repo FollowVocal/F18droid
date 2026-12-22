@@ -66,4 +66,20 @@
     <string name="connectivity_wifi_scan_stale">Android 通知未更新結果。已保留先前的真實掃描清單，且未標記為新掃描。</string>
     <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED：Android 系統節流，未回傳新的掃描結果。這不是本地排程節流；已保留先前的真實結果。</string>
     <string name="connectivity_wifi_scan_change_wifi_missing">Wi-Fi 掃描設定錯誤：此建置缺少 CHANGE_WIFI_STATE。掃描已停用；Wi-Fi 狀態、Guest Internet 與 DNS 仍可正常運作。</string>
+    <string name="connectivity_wifi_scan_status_title">掃描狀態</string>
+    <string name="connectivity_wifi_scan_waiting_quota">正在等待 Wi-Fi 掃描配額。使用者前景掃描優先；現有真實結果仍會保留顯示。</string>
+    <string name="connectivity_wifi_scan_retry_exhausted">本次失敗使用者掃描的一次重試機會已用完。請稍後再試；沒有自動重試迴圈。</string>
+    <string name="connectivity_wifi_scan_status_scanning">正在掃描新結果</string>
+    <string name="connectivity_wifi_scan_status_system_throttled">已達 Android 系統掃描限制</string>
+    <string name="connectivity_wifi_scan_status_limited">等待掃描配額</string>
+    <string name="connectivity_wifi_scan_status_cached">正在使用現有快取結果</string>
+    <string name="connectivity_wifi_scan_status_complete">掃描完成</string>
+    <string name="connectivity_wifi_scan_status_idle">閒置</string>
+    <string name="connectivity_wifi_scan_failed_reason">掃描失敗：%1$s</string>
+    <string name="connectivity_wifi_scan_failure_start_rejected">Android 拒絕了 startScan()</string>
+    <string name="connectivity_wifi_scan_failure_timeout">等待結果逾時</string>
+    <string name="connectivity_wifi_scan_last_updated">最近更新時間：%1$s</string>
+    <string name="connectivity_wifi_scan_never_updated">尚未更新</string>
+    <string name="connectivity_wifi_scan_cache_age">快取年齡：%1$d 秒</string>
+    <string name="connectivity_wifi_scan_result_count">掃描結果數量：%1$d</string>
 </resources>

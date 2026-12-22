@@ -66,4 +66,20 @@
     <string name="connectivity_wifi_scan_stale">Android から更新結果の通知はありませんでした。以前の実際の結果を保持し、新しいスキャンとは表示しません。</string>
     <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED：Android のスキャン制限により新しい結果が返されませんでした。ローカルなスケジュール制限ではなく、以前の実際の結果を保持しています。</string>
     <string name="connectivity_wifi_scan_change_wifi_missing">Wi-Fi スキャンの設定エラー：このビルドには CHANGE_WIFI_STATE がありません。スキャンは無効ですが、Wi-Fi 状態、Guest インターネット、DNS は引き続き動作します。</string>
+    <string name="connectivity_wifi_scan_status_title">スキャン状態</string>
+    <string name="connectivity_wifi_scan_waiting_quota">Wi-Fi スキャン枠を待機しています。ユーザーの前景スキャンを優先し、既存の実際の結果は表示したままです。</string>
+    <string name="connectivity_wifi_scan_retry_exhausted">失敗したユーザースキャンの再試行は 1 回のみで、すでに使用済みです。自動再試行ループはありません。時間をおいて再度お試しください。</string>
+    <string name="connectivity_wifi_scan_status_scanning">新しい結果をスキャン中</string>
+    <string name="connectivity_wifi_scan_status_system_throttled">Android のスキャン制限に到達</string>
+    <string name="connectivity_wifi_scan_status_limited">スキャン枠を待機中</string>
+    <string name="connectivity_wifi_scan_status_cached">キャッシュ済みの結果を表示中</string>
+    <string name="connectivity_wifi_scan_status_complete">スキャン完了</string>
+    <string name="connectivity_wifi_scan_status_idle">待機中</string>
+    <string name="connectivity_wifi_scan_failed_reason">スキャン失敗：%1$s</string>
+    <string name="connectivity_wifi_scan_failure_start_rejected">Android が startScan() を拒否しました</string>
+    <string name="connectivity_wifi_scan_failure_timeout">結果待ちがタイムアウトしました</string>
+    <string name="connectivity_wifi_scan_last_updated">最終更新：%1$s</string>
+    <string name="connectivity_wifi_scan_never_updated">まだ更新されていません</string>
+    <string name="connectivity_wifi_scan_cache_age">キャッシュ経過：%1$d 秒</string>
+    <string name="connectivity_wifi_scan_result_count">結果数：%1$d</string>
 </resources>
