@@ -16,16 +16,46 @@ STUBS.update({
         public static final int RECEIVER_NOT_EXPORTED = 4;
         public final android.net.ConnectivityManager cm = new android.net.ConnectivityManager();
         public final android.net.wifi.WifiManager wm = new android.net.wifi.WifiManager();
+        public final android.location.LocationManager lm = new android.location.LocationManager();
         public BroadcastReceiver receiver;
         public Context getApplicationContext() { return this; }
-        public <T> T getSystemService(Class<T> type) { return type.cast(type.isInstance(cm) ? cm : wm); }
+        public <T> T getSystemService(Class<T> type) {
+            if (type.isInstance(cm)) return type.cast(cm);
+            if (type.isInstance(wm)) return type.cast(wm);
+            if (type.isInstance(lm)) return type.cast(lm);
+            return null;
+        }
+        public android.content.ContentResolver getContentResolver() { return null; }
         public int checkSelfPermission(String permission) { return 0; }
         public void registerReceiver(BroadcastReceiver r, IntentFilter f, int... flags) { receiver = r; }
         public void unregisterReceiver(BroadcastReceiver r) { if (receiver == r) receiver = null; }
     """,
+    "android.content.ContentResolver": "",
     "android.content.BroadcastReceiver": "public void onReceive(Context c, Intent i) {}",
-    "android.content.Intent": 'public String getAction() { return "scan"; }',
+    "android.content.Intent": """
+        public String getAction() { return "scan"; }
+        public boolean getBooleanExtra(String key, boolean def) { return true; }
+    """,
     "android.content.IntentFilter": "public void addAction(String action) {}",
+    "android.location.LocationManager": """
+        public boolean isLocationEnabled() { return true; }
+    """,
+    "android.os.Handler": """
+        public Handler(Looper l) {}
+        public void removeCallbacks(Runnable r) {}
+        public boolean postDelayed(Runnable r, long delayMs) { return true; }
+    """,
+    "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
+    "android.os.SystemClock": "public static long elapsedRealtime() { return 0L; }",
+    "android.provider.Settings": """
+        public static class Secure {
+            public static final String LOCATION_MODE = "location_mode";
+            public static final int LOCATION_MODE_OFF = 0;
+            public static int getInt(android.content.ContentResolver cr, String name, int def) {
+                return def;
+            }
+        }
+    """,
     "android.net.NetworkRequest": """
         public static class Builder {
             public Builder addTransportType(int t) { return this; }
@@ -74,18 +104,22 @@ STUBS.update({
     """,
     "android.net.wifi.WifiManager": """
         public static final String SCAN_RESULTS_AVAILABLE_ACTION="scan", WIFI_STATE_CHANGED_ACTION="state",
-            RSSI_CHANGED_ACTION="signal", NETWORK_STATE_CHANGED_ACTION="network";
+            RSSI_CHANGED_ACTION="signal", NETWORK_STATE_CHANGED_ACTION="network",
+            EXTRA_RESULTS_UPDATED="resultsUpdated";
         public boolean isWifiEnabled() { return true; }
         public boolean startScan() { return true; }
         public Runnable duringInfo, duringScan;
         public int level;
+        public long timestamp = 1000L;
         public WifiInfo getConnectionInfo() {
             Runnable r = duringInfo; duringInfo = null;
             if (r != null) r.run();
             return null;
         }
         public java.util.List<ScanResult> getScanResults() {
-            ScanResult result = new ScanResult(); result.level = level;
+            ScanResult result = new ScanResult();
+            result.level = level;
+            result.timestamp = timestamp;
             Runnable r = duringScan; duringScan = null;
             if (r != null) r.run();
             return java.util.Collections.singletonList(result);
@@ -106,7 +140,8 @@ STUBS.update({
     """,
     "android.net.wifi.ScanResult": """
         public int frequency = 5180, level;
-        public String SSID = "test", BSSID, capabilities;
+        public long timestamp;
+        public String SSID = "test", BSSID = "02:11:22:33:44:55", capabilities;
         public static class InformationElement {
             public int getId() { return 0; }
             public int getIdExt() { return 0; }
@@ -270,10 +305,9 @@ public class WifiReplay {
             report(s, true);
             app.wm.duringInfo = () -> app.cm.callback.onLost(wifi);
             WifiLink.refresh();
-            app.wm.duringScan = () -> {
-                app.wm.level = -30;
-                app.receiver.onReceive(app, new Intent());
-            };
+            // R117.1.2.1: only a broadcast with a newer ScanResult.timestamp is fresh.
+            app.wm.level = -30;
+            app.wm.timestamp = 2000L;
             app.receiver.onReceive(app, new Intent());
             s.close(); // the reconnect must replay the latest report and scan table
             snapshot(false);
@@ -304,7 +338,9 @@ class WifiLinkTest(unittest.TestCase):
                 base = " extends android.net.TransportInfo" if name == "WifiInfo" else ""
                 (folder / (name + ".java")).write_text(f"package {package}; public class {name}{base} {{{body}}}\n")
             (folder / "WifiReplay.java").write_text(DRIVER)
-            sources = [PANEL / name for name in ("WifiLink.java", "LocalSocketInput.java", "BootWait.java")]
+            sources = [PANEL / name for name in ("WifiLink.java", "WifiScanPolicy.java",
+                                                "WifiScanResultGate.java",
+                                                "LocalSocketInput.java", "BootWait.java")]
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"), *sources], check=True)
             subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.WifiReplay"], check=True, timeout=20)

@@ -173,7 +173,9 @@ class BluetoothPermissionTest(unittest.TestCase):
         self.assertIn('android.permission.NEARBY_WIFI_DEVICES"', manifest)
         self.assertIn('android:maxSdkVersion="30"', manifest)
         self.assertNotIn('android.permission.BLUETOOTH_ADVERTISE', manifest)
-        self.assertNotIn('android.permission.ACCESS_FINE_LOCATION', manifest)
+        # R117.1.2.1: scan-only ACCESS_FINE_LOCATION is declared; COARSE stays absent.
+        self.assertIn('android.permission.ACCESS_FINE_LOCATION', manifest)
+        self.assertNotIn('android.permission.ACCESS_COARSE_LOCATION', manifest)
         self.assertNotIn('android.permission.CHANGE_WIFI_STATE', manifest)
 
 

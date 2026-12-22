@@ -4,7 +4,6 @@ package dev.idroid.panel;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -13,6 +12,8 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -29,10 +30,12 @@ import java.io.IOException;
 import java.util.List;
 
 /**
- * R117.1.1 unified, user-initiated connectivity permission UI.
- * Each permission explains its purpose, can be declined, re-checks on resume, and never
- * asks for location, BLUETOOTH_ADVERTISE or root/Shizuku. The page itself never blocks
- * Guest startup: nothing is requested until the user taps a row/button.
+ * R117.1.1/R117.1.2.1 unified, user-initiated connectivity permission UI.
+ * Basic Wi-Fi state uses no location permission. Optional nearby Wi-Fi scanning
+ * requests ACCESS_FINE_LOCATION only after the user taps Scan, explains Android's
+ * startScan()/getScanResults() requirement, and never asks automatically at startup.
+ * The page itself never blocks Guest startup: nothing is requested until the user
+ * taps a row/button.
  */
 public final class ConnectivityActivity extends Activity {
     private static final String PREFS = "connectivity_permissions";
@@ -50,6 +53,10 @@ public final class ConnectivityActivity extends Activity {
     private boolean pendingCellularRefresh;
     private boolean pendingBluetoothRefresh;
     private String scanMessage = "";
+    private final Handler scanUi = new Handler(Looper.getMainLooper());
+    private final Runnable scanUiRefresh = () -> {
+        if (!isFinishing() && !isDestroyed()) render();
+    };
 
     @Override protected void onCreate(Bundle saved) {
         Ui.applyTheme(this);
@@ -102,12 +109,18 @@ public final class ConnectivityActivity extends Activity {
         // Permission may have been granted or revoked in system Settings.
         CellularLink.permissionChanged(this);
         if (Build.VERSION.SDK_INT >= 31) BluetoothHostBridge.permissionChanged(this);
+        WifiLink.permissionChanged(this);
         render();
     }
 
     @Override protected void onStop() {
         BluetoothHostBridge.stopScan();
         super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        scanUi.removeCallbacks(scanUiRefresh);
+        super.onDestroy();
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -133,9 +146,10 @@ public final class ConnectivityActivity extends Activity {
         ui.paragraph(body, getString(R.string.connectivity_intro));
 
         LinearLayout perms = ui.card(body, getString(R.string.connectivity_permissions_heading));
-        permissionRow(perms, ConnectivityPermissionPolicy.WIFI_SCAN,
+        permissionRow(perms, ConnectivityPermissionPolicy.WIFI_NEARBY,
                 R.string.permission_wifi_title, R.string.permission_wifi_detail,
                 R.string.permission_wifi_rationale, REQ_WIFI, null);
+        wifiScanLocationRow(perms);
         permissionRow(perms, ConnectivityPermissionPolicy.BLUETOOTH_SCAN,
                 R.string.permission_bt_scan_title, R.string.permission_bt_scan_detail,
                 R.string.permission_bt_scan_rationale, REQ_BT_SCAN, null);
@@ -153,6 +167,9 @@ public final class ConnectivityActivity extends Activity {
             ui.paragraph(body, scanMessage);
         ui.row(wifi, getString(R.string.connectivity_wifi_state),
                 wifiStateSummary(), v -> { render(); });
+        ui.row(wifi, getString(R.string.connectivity_wifi_results_title),
+                scanResultsSummary(), v -> { render(); });
+        ui.footer(wifi, getString(R.string.connectivity_wifi_privacy_note));
 
         LinearLayout cellular = ui.card(body, getString(R.string.connectivity_cellular_heading));
         ui.row(cellular, getString(R.string.connectivity_cellular_state),
@@ -174,17 +191,42 @@ public final class ConnectivityActivity extends Activity {
                                int rationaleRes, int requestCode, Runnable afterGrant) {
         boolean granted = isGranted(feature);
         String permission = ConnectivityPermissionPolicy.permissionFor(feature, Build.VERSION.SDK_INT);
+        boolean notRequired = permission == null
+                && ConnectivityPermissionPolicy.WIFI_NEARBY.equals(feature);
         String state;
-        if (permission == null) state = getString(R.string.permission_unsupported);
+        if (notRequired) state = getString(R.string.permission_not_required);
+        else if (permission == null) state = getString(R.string.permission_unsupported);
         else if (granted) state = getString(R.string.permission_granted);
         else state = getString(R.string.permission_not_granted);
         ui.row(group, getString(titleRes), getString(detailRes) + " · " + state, v -> {
             if (permission == null) {
-                toast(getString(R.string.permission_unsupported));
+                toast(getString(notRequired ? R.string.permission_not_required
+                        : R.string.permission_unsupported));
                 return;
             }
             ask(feature, requestCode, rationaleRes, afterGrant);
         });
+    }
+
+    private void wifiScanLocationRow(LinearLayout group) {
+        String permission = ConnectivityPermissionPolicy.ACCESS_FINE_LOCATION;
+        boolean granted = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+        boolean locationOn = WifiLink.locationServicesEnabled(this);
+        String state;
+        if (!granted) state = getString(R.string.permission_not_granted);
+        else if (!locationOn) state = getString(R.string.permission_wifi_scan_service_off);
+        else state = getString(R.string.permission_granted);
+        ui.row(group, getString(R.string.permission_wifi_scan_title),
+                getString(R.string.permission_wifi_scan_detail) + " · " + state, v -> {
+                    if (!granted) {
+                        ask(ConnectivityPermissionPolicy.WIFI_SCAN_LOCATION, REQ_WIFI,
+                                R.string.permission_wifi_scan_rationale, null);
+                    } else if (!locationOn) {
+                        showLocationOffDialog();
+                    } else {
+                        render();
+                    }
+                });
     }
 
     private boolean isGranted(String feature) {
@@ -200,6 +242,12 @@ public final class ConnectivityActivity extends Activity {
     private void markRequested(String feature) {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putBoolean("requested_" + feature, true).apply();
+    }
+
+    private static String scanPrefKey(String permission) {
+        if (WifiScanPolicy.NEARBY_WIFI_DEVICES.equals(permission))
+            return ConnectivityPermissionPolicy.WIFI_NEARBY;
+        return ConnectivityPermissionPolicy.WIFI_SCAN_LOCATION;
     }
 
     private void ask(String feature, int requestCode, int rationaleRes, Runnable afterGrant) {
@@ -222,7 +270,7 @@ public final class ConnectivityActivity extends Activity {
             return;
         }
         if (decision == ConnectivityPermissionPolicy.OPEN_SETTINGS) {
-            new AlertDialog.Builder(this)
+            Dialogs.builder(this)
                     .setTitle(R.string.permission_open_settings_title)
                     .setMessage(R.string.permission_open_settings_detail)
                     .setPositiveButton(R.string.permission_open_settings, (d, w) -> openAppSettings())
@@ -231,7 +279,7 @@ public final class ConnectivityActivity extends Activity {
             return;
         }
         // Explain the exact purpose first. Nothing is requested until the user taps Allow.
-        new AlertDialog.Builder(this)
+        Dialogs.builder(this)
                 .setTitle(getString(R.string.permission_rationale_title))
                 .setMessage(getString(rationaleRes))
                 .setPositiveButton(R.string.permission_allow, (d, w) -> {
@@ -243,29 +291,110 @@ public final class ConnectivityActivity extends Activity {
     }
 
     private void userScan() {
-        int state = WifiLink.requestScan(this);
-        if (state == WifiLink.SCAN_NEED_PERMISSION) {
-            pendingScan = true;
-            ask(ConnectivityPermissionPolicy.WIFI_SCAN, REQ_WIFI,
-                    R.string.permission_wifi_rationale, this::runScan);
+        int state = WifiLink.scanState(this);
+        if (state == WifiScanPolicy.UNSUPPORTED) {
+            reportScan(WifiLink.SCAN_UNSUPPORTED);
             return;
         }
-        reportScan(state);
+        if (state == WifiScanPolicy.LOCATION_SERVICES_OFF) {
+            reportScan(WifiLink.SCAN_LOCATION_OFF);
+            showLocationOffDialog();
+            return;
+        }
+        if (state != WifiScanPolicy.READY) {
+            pendingScan = true;
+            askScanPermissions();
+            return;
+        }
+        runScan();
+    }
+
+    /**
+     * R117.1.2.1: requests only the missing scan permissions (Nearby on API 33+, and
+     * ACCESS_FINE_LOCATION for startScan()/getScanResults()) after an explicit tap.
+     * Never loops: a previously denied permission that Android will not show again
+     * routes to app settings.
+     */
+    private void askScanPermissions() {
+        boolean nearby = checkSelfPermission(WifiScanPolicy.NEARBY_WIFI_DEVICES)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean fine = checkSelfPermission(WifiScanPolicy.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        String[] missing = WifiScanPolicy.missingPermissions(Build.VERSION.SDK_INT, nearby, fine);
+        if (missing.length == 0) {
+            pendingScan = false;
+            runScan();
+            return;
+        }
+        boolean needsSettings = false;
+        for (String permission : missing) {
+            if (wasRequested(scanPrefKey(permission))
+                    && !shouldShowRequestPermissionRationale(permission)) {
+                needsSettings = true;
+            }
+        }
+        if (needsSettings) {
+            pendingScan = false;
+            Dialogs.builder(this)
+                    .setTitle(R.string.permission_open_settings_title)
+                    .setMessage(R.string.permission_wifi_scan_open_settings_detail)
+                    .setPositiveButton(R.string.permission_open_settings, (d, w) -> openAppSettings())
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show();
+            return;
+        }
+        Dialogs.builder(this)
+                .setTitle(R.string.permission_rationale_title)
+                .setMessage(R.string.permission_wifi_scan_rationale)
+                .setPositiveButton(R.string.permission_allow, (d, w) -> {
+                    for (String permission : missing) markRequested(scanPrefKey(permission));
+                    requestPermissions(missing, REQ_WIFI);
+                })
+                .setNegativeButton(android.R.string.cancel, (d, w) -> {
+                    pendingScan = false;
+                    scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
+                    render();
+                })
+                .setOnCancelListener(d -> pendingScan = false)
+                .show();
     }
 
     private void runScan() {
         reportScan(WifiLink.requestScan(this));
     }
 
+    private void reportBlockedScan() {
+        int state = WifiLink.scanState(this);
+        if (state == WifiScanPolicy.LOCATION_SERVICES_OFF) reportScan(WifiLink.SCAN_LOCATION_OFF);
+        else if (state == WifiScanPolicy.UNSUPPORTED) reportScan(WifiLink.SCAN_UNSUPPORTED);
+        else reportScan(WifiLink.SCAN_NEED_PERMISSION);
+    }
+
     private void reportScan(int state) {
-        if (state == WifiLink.SCAN_STARTED)
+        if (state == WifiLink.SCAN_STARTED) {
             scanMessage = getString(R.string.connectivity_wifi_scan_started);
-        else if (state == WifiLink.SCAN_NEED_PERMISSION)
-            scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
-        else if (state == WifiLink.SCAN_UNSUPPORTED)
+            // Refresh the page shortly after the user-started scan so real results
+            // appear without any background scan or polling loop.
+            scanUi.removeCallbacks(scanUiRefresh);
+            scanUi.postDelayed(scanUiRefresh, 3500L);
+            scanUi.postDelayed(scanUiRefresh, 7000L);
+        } else if (state == WifiLink.SCAN_NEED_PERMISSION) {
+            int scanState = WifiLink.scanState(this);
+            if (scanState == WifiScanPolicy.NEED_NEARBY_WIFI)
+                scanMessage = getString(R.string.connectivity_wifi_scan_need_nearby);
+            else if (scanState == WifiScanPolicy.NEED_FINE_LOCATION)
+                scanMessage = getString(R.string.connectivity_wifi_scan_need_fine);
+            else
+                scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
+        } else if (state == WifiLink.SCAN_LOCATION_OFF) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_location_off);
+        } else if (state == WifiLink.SCAN_THROTTLED) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_throttled);
+        } else if (state == WifiLink.SCAN_UNSUPPORTED) {
             scanMessage = getString(R.string.connectivity_wifi_scan_unsupported);
-        else
+        } else {
             scanMessage = getString(R.string.connectivity_wifi_scan_unavailable);
+        }
         toast(scanMessage);
         render();
     }
@@ -273,18 +402,37 @@ public final class ConnectivityActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        boolean granted = grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (requestCode == REQ_PHONE) CellularLink.permissionChanged(this);
         if (requestCode == REQ_BT_SCAN || requestCode == REQ_BT_CONNECT) {
             if (Build.VERSION.SDK_INT >= 31) BluetoothHostBridge.permissionChanged(this);
         }
-        if (requestCode == REQ_WIFI && pendingScan) {
+        if (requestCode == REQ_WIFI) {
+            boolean wasPending = pendingScan;
             pendingScan = false;
-            if (granted) runScan();
-            else scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
+            if (wasPending) {
+                if (WifiLink.scanState(this) == WifiScanPolicy.READY) runScan();
+                else reportBlockedScan();
+            }
         }
         render();
+    }
+
+    private void showLocationOffDialog() {
+        Dialogs.builder(this)
+                .setTitle(R.string.connectivity_location_settings_title)
+                .setMessage(R.string.connectivity_wifi_scan_location_off)
+                .setPositiveButton(R.string.connectivity_location_settings_open,
+                        (d, w) -> openLocationSettings())
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void openLocationSettings() {
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+        } catch (RuntimeException e) {
+            toast(getString(R.string.permission_open_settings_failed));
+        }
     }
 
     private void openAppSettings() {
@@ -297,10 +445,29 @@ public final class ConnectivityActivity extends Activity {
         }
     }
 
+    /**
+     * Basic Wi-Fi state is independent of the optional scan location permission: a
+     * declined location request keeps this summary and Guest networking intact.
+     */
     private String wifiStateSummary() {
-        if (!WifiLink.canScan(this)) return getString(R.string.connectivity_status_permission_required);
         WifiLink link = WifiLink.currentForStatus();
         return link == null ? getString(R.string.connectivity_status_unavailable) : link.statusSummary();
+    }
+
+    private String scanResultsSummary() {
+        List<String> lines = WifiLink.scanResultLines();
+        if (lines.isEmpty()) return getString(R.string.connectivity_wifi_results_empty);
+        StringBuilder out = new StringBuilder();
+        int limit = Math.min(lines.size(), 5);
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) out.append('\n');
+            out.append(lines.get(i));
+        }
+        if (lines.size() > limit) {
+            out.append('\n').append(getString(R.string.connectivity_wifi_results_more,
+                    lines.size() - limit));
+        }
+        return out.toString();
     }
 
     private String cellularSummary() {

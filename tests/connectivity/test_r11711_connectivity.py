@@ -130,7 +130,8 @@ class ConnectivityPermissionFlowTest(unittest.TestCase):
         self.assertIn("SCAN_NEED_PERMISSION", wifi)
         self.assertIn("requestScan(Context c)", wifi)
         self.assertIn("neverForLocation", manifest)
-        self.assertNotIn("android.permission.ACCESS_FINE_LOCATION", manifest)
+        # R117.1.2.1: FINE location is required for real Wi-Fi scan results even on target 33+.
+        self.assertIn("android.permission.ACCESS_FINE_LOCATION", manifest)
         self.assertNotIn("android.permission.ACCESS_COARSE_LOCATION", manifest)
         self.assertNotIn("android.permission.BLUETOOTH_ADVERTISE", manifest)
         self.assertNotIn("android.permission.CHANGE_WIFI_STATE", manifest)
@@ -138,7 +139,8 @@ class ConnectivityPermissionFlowTest(unittest.TestCase):
         strings = read("app/res/values/strings_connectivity.xml")
         for key in ("permission_wifi_rationale", "permission_bt_scan_rationale",
                     "permission_bt_connect_rationale", "permission_phone_rationale",
-                    "permission_allow", "connectivity_wifi_scan"):
+                    "permission_allow", "connectivity_wifi_scan",
+                    "permission_wifi_scan_title", "permission_wifi_scan_rationale"):
             self.assertIn(f'name="{key}"', strings)
 
 

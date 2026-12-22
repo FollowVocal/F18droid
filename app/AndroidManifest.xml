@@ -14,10 +14,15 @@
     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- R117.1.1: Wi-Fi scan bridge. Runtime NEARBY_WIFI_DEVICES is requested only from the
-         user-initiated Connectivity page or Guest CMD_SCAN; neverForLocation and no location permission. -->
+    <!-- R117.1.1/R117.1.2.1: base nearby Wi-Fi access (API 33+), neverForLocation.
+         Basic Wi-Fi state needs no location permission. -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
+    <!-- R117.1.2.1: optional Wi-Fi scanning permission. Android's WifiManager.startScan()
+         and getScanResults() still require ACCESS_FINE_LOCATION even when targeting
+         Android 13+; NEARBY_WIFI_DEVICES does not replace it. Requested only after the
+         user taps Scan nearby Wi-Fi, never at startup, and never used for positioning. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <!-- R117.1.1: minimal Bluetooth Host Bridge. Runtime BLUETOOTH_SCAN/CONNECT are requested
          individually from the Connectivity page; BLUETOOTH_ADVERTISE is intentionally absent. -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"

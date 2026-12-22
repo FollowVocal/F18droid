@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.location.LocationManager;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -20,6 +21,10 @@ import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
 
 import java.io.EOFException;
 import java.io.File;
@@ -94,9 +99,24 @@ final class WifiLink {
     private Thread worker;
     private ConnectivityManager.NetworkCallback networkCallback;
     private BroadcastReceiver receiver;
+    private final WifiScanResultGate scanGate = new WifiScanResultGate();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable scanTimeout;
+    private List<String> lastScanLines = Collections.emptyList();
+    private volatile String lastScanStatus = "idle";
 
     private WifiLink(Context c) {
         app = c;
+        scanTimeout = new Runnable() {
+            @Override public void run() {
+                synchronized (lock) {
+                    if (scanGate.awaitingFresh()) {
+                        scanGate.cancelRequest();
+                        lastScanStatus = "timeout";
+                    }
+                }
+            }
+        };
     }
 
     static File socketPath(Context c) {
@@ -142,42 +162,84 @@ final class WifiLink {
         if (link != null) link.shutdown();
     }
 
-    static final String SCAN_PERMISSION = "android.permission.NEARBY_WIFI_DEVICES";
+    static final String SCAN_PERMISSION = WifiScanPolicy.ACCESS_FINE_LOCATION;
     static final int SCAN_STARTED = 0;
     static final int SCAN_NEED_PERMISSION = 1;
     static final int SCAN_UNSUPPORTED = 2;
     static final int SCAN_UNAVAILABLE = 3;
+    static final int SCAN_LOCATION_OFF = 4;
+    static final int SCAN_THROTTLED = 5;
+
+    static boolean hasPermission(Context c, String permission) {
+        try {
+            return c.checkSelfPermission(permission) == 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** System location-services switch; a granted permission alone is not enough for scan results. */
+    @SuppressWarnings("deprecation")
+    static boolean locationServicesEnabled(Context c) {
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                LocationManager lm = c.getSystemService(LocationManager.class);
+                if (lm != null) return lm.isLocationEnabled();
+            }
+            int mode = Settings.Secure.getInt(c.getContentResolver(),
+                    Settings.Secure.LOCATION_MODE, Settings.Secure.LOCATION_MODE_OFF);
+            return mode != Settings.Secure.LOCATION_MODE_OFF;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
 
     /**
-     * R117.1.1: scanning requires a user-granted NEARBY_WIFI_DEVICES runtime permission.
-     * API < 33 is reported unsupported instead of falling back to location permission.
+     * Full scan readiness. R117.1.2.1 separates base Wi-Fi state (no location needed)
+     * from scanning: startScan()/getScanResults() require ACCESS_FINE_LOCATION on every
+     * supported API, plus NEARBY_WIFI_DEVICES on API 33+ and location services enabled.
      */
+    static int scanState(Context c) {
+        boolean nearby = !WifiScanPolicy.requiresNearbyWifi(Build.VERSION.SDK_INT)
+                || hasPermission(c, WifiScanPolicy.NEARBY_WIFI_DEVICES);
+        boolean fine = !WifiScanPolicy.requiresFineLocation(Build.VERSION.SDK_INT)
+                || hasPermission(c, WifiScanPolicy.ACCESS_FINE_LOCATION);
+        return WifiScanPolicy.evaluate(Build.VERSION.SDK_INT, nearby, fine, locationServicesEnabled(c));
+    }
+
     static boolean canScan(Context c) {
-        return Build.VERSION.SDK_INT >= 33
-                && c.checkSelfPermission(SCAN_PERMISSION) == 0;
+        return scanState(c) == WifiScanPolicy.READY;
     }
 
     /** Called only from an explicit user action (permission page or Guest CMD_SCAN). */
-    @SuppressWarnings("deprecation")
     static int requestScan(Context c) {
-        if (Build.VERSION.SDK_INT < 33) return SCAN_UNSUPPORTED;
-        if (c.checkSelfPermission(SCAN_PERMISSION) != 0) return SCAN_NEED_PERMISSION;
+        int state = scanState(c);
+        if (state == WifiScanPolicy.UNSUPPORTED) return SCAN_UNSUPPORTED;
+        if (state == WifiScanPolicy.NEED_NEARBY_WIFI
+                || state == WifiScanPolicy.NEED_FINE_LOCATION) return SCAN_NEED_PERMISSION;
+        if (state == WifiScanPolicy.LOCATION_SERVICES_OFF) return SCAN_LOCATION_OFF;
         WifiLink cur = instance;
         if (cur == null) return SCAN_UNAVAILABLE;
-        WifiManager wm = cur.app.getSystemService(WifiManager.class);
-        if (wm == null) return SCAN_UNAVAILABLE;
-        try {
-            boolean ok = wm.startScan();
-            cur.publishScans();
-            return ok ? SCAN_STARTED : SCAN_UNAVAILABLE;
-        } catch (SecurityException e) {
-            return SCAN_NEED_PERMISSION;
-        }
+        return cur.startFreshScan();
     }
 
     /** Read-only status used by the permission page; never triggers a scan. */
     static WifiLink currentForStatus() {
         return instance;
+    }
+
+    /** In-memory real scan result summary for the Connectivity page only (never persisted/uploaded). */
+    static List<String> scanResultLines() {
+        WifiLink cur = instance;
+        if (cur == null) return Collections.emptyList();
+        synchronized (cur.lock) {
+            return new ArrayList<>(cur.lastScanLines);
+        }
+    }
+
+    static String lastScanStatus() {
+        WifiLink cur = instance;
+        return cur == null ? "unavailable" : cur.lastScanStatus;
     }
 
     String statusSummary() {
@@ -190,7 +252,9 @@ final class WifiLink {
             int scans = 0;
             if (lastScans != null && lastScans.length >= 12)
                 scans = ByteBuffer.wrap(lastScans).order(ByteOrder.LITTLE_ENDIAN).getInt(8);
-            return "associated=" + (associated != 0 ? "true" : "false") + " · scans=" + scans;
+            String base = "associated=" + (associated != 0 ? "true" : "false") + " · scans=" + scans;
+            String status = lastScanStatus;
+            return status == null || "idle".equals(status) ? base : base + " · scan=" + status;
         }
     }
 
@@ -253,7 +317,8 @@ final class WifiLink {
             @Override
             public void onReceive(Context context, Intent intent) {
                 if (intent != null && WifiManager.SCAN_RESULTS_AVAILABLE_ACTION.equals(intent.getAction())) {
-                    publishScans();
+                    boolean updated = intent.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false);
+                    onScanResultsAvailable(updated);
                 } else {
                     publish();
                 }
@@ -286,7 +351,7 @@ final class WifiLink {
         // so ikernel's initial wifi::wait_for_report() receives the link state right away.
         publish();
         t.start();
-        publishScans();
+        publishInitialScans();
     }
 
     private void shutdown() {
@@ -294,6 +359,7 @@ final class WifiLink {
         BroadcastReceiver r;
         LocalSocket s;
         Thread t;
+        mainHandler.removeCallbacks(scanTimeout);
         synchronized (lock) {
             fresh = false;
             freshScans = false;
@@ -700,30 +766,67 @@ final class WifiLink {
         return pos;
     }
 
-    @SuppressWarnings("deprecation")
-    private void publishScans() {
-        final int seq;
-        synchronized (lock) {
-            if (!started) return;
-            seq = ++scanSeq;
+    private int startFreshScan() {
+        long now = SystemClock.elapsedRealtime();
+        if (!scanGate.beginRequest(now)) {
+            lastScanStatus = "throttled";
+            return SCAN_THROTTLED;
         }
-        List<ScanResult> raw = null;
         WifiManager wm = app.getSystemService(WifiManager.class);
-        if (wm != null) {
-            try {
-                raw = wm.getScanResults();
-            } catch (SecurityException ignored) {
-                raw = null;
-            }
+        if (wm == null) {
+            scanGate.cancelRequest();
+            lastScanStatus = "unavailable";
+            return SCAN_UNAVAILABLE;
         }
+        try {
+            // startScan() returning true only accepts the request; the receiver plus
+            // ScanResult.timestamp proves whether fresh results actually arrived.
+            boolean accepted = wm.startScan();
+            if (!accepted) {
+                scanGate.cancelRequest();
+                lastScanStatus = "unavailable";
+                return SCAN_UNAVAILABLE;
+            }
+            lastScanStatus = "awaiting";
+            mainHandler.removeCallbacks(scanTimeout);
+            mainHandler.postDelayed(scanTimeout, 15_000L);
+            return SCAN_STARTED;
+        } catch (SecurityException e) {
+            scanGate.cancelRequest();
+            lastScanStatus = "permission";
+            return SCAN_NEED_PERMISSION;
+        }
+    }
 
+    private List<ScanResult> readCurrentScanResults(boolean[] permissionDenied) {
+        WifiManager wm = app.getSystemService(WifiManager.class);
+        if (wm == null) return Collections.emptyList();
+        try {
+            List<ScanResult> raw = wm.getScanResults();
+            return raw == null ? Collections.emptyList() : raw;
+        } catch (SecurityException e) {
+            permissionDenied[0] = true;
+            return Collections.emptyList();
+        } catch (RuntimeException e) {
+            return Collections.emptyList();
+        }
+    }
+
+    private static boolean isUsableScanResult(ScanResult sr) {
+        if (sr == null || sr.frequency < 2400 || sr.frequency > 7200) return false;
+        String ssid = sr.SSID;
+        if (ssid == null || ssid.isEmpty() || "<unknown ssid>".equals(ssid)) return false;
+        if (ssid.getBytes(StandardCharsets.UTF_8).length > 32) return false;
+        // Without real location access Android redacts BSSID; never synthesize one.
+        if (parseMac(sr.BSSID) == null) return false;
+        return true;
+    }
+
+    private static List<ScanResult> filterScanResults(List<ScanResult> raw) {
         List<ScanResult> filtered = new ArrayList<>();
         if (raw != null) {
             for (ScanResult sr : raw) {
-                if (sr == null || sr.frequency < 2400 || sr.frequency > 7200) continue;
-                if (sr.SSID == null || sr.SSID.isEmpty()) continue;
-                if (sr.SSID.getBytes(StandardCharsets.UTF_8).length > 32) continue;
-                filtered.add(sr);
+                if (isUsableScanResult(sr)) filtered.add(sr);
             }
         }
         Collections.sort(filtered, new Comparator<ScanResult>() {
@@ -732,14 +835,70 @@ final class WifiLink {
                 return Integer.compare(b.level, a.level);
             }
         });
-        int count = Math.min(filtered.size(), MAX_SCAN_RESULTS);
+        return filtered;
+    }
 
+    private static long newestTimestamp(List<ScanResult> results) {
+        long newest = -1L;
+        for (ScanResult sr : results) {
+            if (sr.timestamp > newest) newest = sr.timestamp;
+        }
+        return newest;
+    }
+
+    private void publishInitialScans() {
+        boolean[] denied = new boolean[1];
+        List<ScanResult> raw = readCurrentScanResults(denied);
+        if (denied[0]) {
+            publishScanTable(Collections.emptyList(), "permission");
+            return;
+        }
+        List<ScanResult> filtered = filterScanResults(raw);
+        long newest = newestTimestamp(filtered);
+        if (newest >= 0) scanGate.noteBaseline(newest);
+        publishScanTable(filtered, filtered.isEmpty() ? "empty" : "cached");
+    }
+
+    @SuppressWarnings("deprecation")
+    private void onScanResultsAvailable(boolean resultsUpdated) {
+        mainHandler.removeCallbacks(scanTimeout);
+        boolean[] denied = new boolean[1];
+        List<ScanResult> raw = readCurrentScanResults(denied);
+        if (denied[0]) {
+            scanGate.cancelRequest();
+            // Permission revoked: withdraw stale entries instead of leaving them as current.
+            publishScanTable(Collections.emptyList(), "permission");
+            return;
+        }
+        List<ScanResult> filtered = filterScanResults(raw);
+        long newest = newestTimestamp(filtered);
+        int outcome = scanGate.acceptBroadcast(SystemClock.elapsedRealtime(),
+                resultsUpdated, !filtered.isEmpty(), newest);
+        if (outcome == WifiScanResultGate.RESULT_FRESH) {
+            publishScanTable(filtered, "updated");
+        } else if (outcome == WifiScanResultGate.RESULT_EMPTY_FRESH) {
+            publishScanTable(Collections.emptyList(), "empty");
+        } else if (outcome == WifiScanResultGate.RESULT_CACHE) {
+            lastScanStatus = "stale";
+        } else if (outcome == WifiScanResultGate.RESULT_THROTTLED) {
+            lastScanStatus = "throttled";
+        }
+    }
+
+    private void publishScanTable(List<ScanResult> filtered, String status) {
+        final int seq;
+        synchronized (lock) {
+            if (!started) return;
+            seq = ++scanSeq;
+        }
+        int count = Math.min(filtered.size(), MAX_SCAN_RESULTS);
         ByteBuffer b = ByteBuffer.allocate(12 + count * SCAN_ENTRY_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt(SCAN_MAGIC);
         b.putInt(seq);
         b.putInt(count);
         byte[] ieBuf = new byte[MAX_SCAN_IE_BYTES];
         byte[] ssidField = new byte[32];
+        List<String> lines = new ArrayList<>();
         for (int i = 0; i < count; i++) {
             ScanResult sr = filtered.get(i);
             b.putInt(sr.level);
@@ -753,19 +912,38 @@ final class WifiLink {
             System.arraycopy(ssidBytes, 0, ssidField, 0, slen);
             b.put(ssidField);
             byte[] bssid = parseMac(sr.BSSID);
-            b.put(bssid != null ? bssid : FALLBACK_BSSID, 0, 6);
+            // filterScanResults guarantees a real, non-zero BSSID; never synthesize one.
+            b.put(bssid, 0, 6);
             int ieLen = packScanIes(sr, ieBuf);
             b.putShort((short) ieLen);
             if (ieLen > 0) b.put(ieBuf, 0, ieLen);
             if (ieLen < MAX_SCAN_IE_BYTES) b.put(new byte[MAX_SCAN_IE_BYTES - ieLen]);
+            String safeSsid = sr.SSID.replace('\n', ' ').replace('\r', ' ');
+            lines.add(safeSsid + " · " + sr.level + " dBm · " + sr.BSSID);
         }
 
         synchronized (lock) {
             if (!started || scanSeq != seq) return;
             lastScans = b.array();
+            lastScanLines = lines;
+            lastScanStatus = status;
             freshScans = true;
             lock.notifyAll();
         }
+    }
+
+    private void clearScanTableForPermission() {
+        scanGate.cancelRequest();
+        mainHandler.removeCallbacks(scanTimeout);
+        boolean[] denied = new boolean[1];
+        readCurrentScanResults(denied);
+        publishScanTable(Collections.emptyList(), "permission");
+    }
+
+    /** Called by ConnectivityActivity.onResume to withdraw stale results after a revocation. */
+    static void permissionChanged(Context c) {
+        WifiLink cur = instance;
+        if (cur != null && !canScan(c)) cur.clearScanTableForPermission();
     }
 
     @SuppressWarnings("deprecation")
@@ -779,15 +957,7 @@ final class WifiLink {
 
         if (op == CMD_SCAN) {
             if (!canScan(app)) return;  // denied/revoked: never fabricate scan results
-            WifiManager wm = app.getSystemService(WifiManager.class);
-            if (wm != null) {
-                try {
-                    wm.startScan();
-                } catch (SecurityException ignored) {
-                    return;
-                }
-            }
-            publishScans();
+            startFreshScan();
         }
     }
 
