@@ -30,6 +30,11 @@ STUBS.update({
         public void registerReceiver(BroadcastReceiver r, IntentFilter f, int... flags) { receiver = r; }
         public void unregisterReceiver(BroadcastReceiver r) { if (receiver == r) receiver = null; }
     """,
+    "android.util.Log": """
+        public static int i(String tag, String message) { return 0; }
+        public static int w(String tag, String message) { return 0; }
+        public static int e(String tag, String message) { return 0; }
+    """,
     "android.content.ContentResolver": "",
     "android.content.BroadcastReceiver": "public void onReceive(Context c, Intent i) {}",
     "android.content.Intent": """

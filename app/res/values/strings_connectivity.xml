@@ -60,4 +60,9 @@
     <string name="connectivity_bluetooth_note">This page does not turn Bluetooth on, start a scan or request discoverability. Scanning and GATT remain unavailable until the matching permissions are granted and the Guest bridge is enabled.</string>
     <string name="connectivity_status_permission_required">Permission required</string>
     <string name="connectivity_status_unavailable">Unavailable</string>
+    <string name="connectivity_wifi_scan_coalesced">A real scan is already running. Waiting for that scan to finish; no duplicate Android scan was started.</string>
+    <string name="connectivity_wifi_scan_reused_cache">Reused genuine scan results from %1$d seconds ago instead of starting another Android scan.</string>
+    <string name="connectivity_wifi_scan_reused_cache_unknown">Reused recent genuine scan results instead of starting another Android scan.</string>
+    <string name="connectivity_wifi_scan_stale">Android reported no updated results. The previous real scan list was kept and was not marked as a new scan.</string>
+    <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED: Android rejected fresh scan results (system scan limit). This is not a local scheduling throttle; the previous real results were kept.</string>
 </resources>

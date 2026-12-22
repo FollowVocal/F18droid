@@ -60,4 +60,9 @@
     <string name="connectivity_bluetooth_note">このページは Bluetooth をオンにしたり、スキャンを開始したり、検出可能を要求したりしません。対応する権限が許可され Guest ブリッジが有効になるまで、スキャンと GATT は利用できません。</string>
     <string name="connectivity_status_permission_required">権限が必要</string>
     <string name="connectivity_status_unavailable">利用不可</string>
+    <string name="connectivity_wifi_scan_coalesced">実際のスキャンが実行中です。その完了を待っており、Android スキャンを重複して開始していません。</string>
+    <string name="connectivity_wifi_scan_reused_cache">%1$d 秒前の実際のスキャン結果を再利用しました。Android スキャンは再実行していません。</string>
+    <string name="connectivity_wifi_scan_reused_cache_unknown">最近の実際のスキャン結果を再利用しました。Android スキャンは再実行していません。</string>
+    <string name="connectivity_wifi_scan_stale">Android から更新結果の通知はありませんでした。以前の実際の結果を保持し、新しいスキャンとは表示しません。</string>
+    <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED：Android のスキャン制限により新しい結果が返されませんでした。ローカルなスケジュール制限ではなく、以前の実際の結果を保持しています。</string>
 </resources>

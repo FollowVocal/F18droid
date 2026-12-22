@@ -55,7 +55,25 @@ public final class ConnectivityActivity extends Activity {
     private String scanMessage = "";
     private final Handler scanUi = new Handler(Looper.getMainLooper());
     private final Runnable scanUiRefresh = () -> {
-        if (!isFinishing() && !isDestroyed()) render();
+        if (isFinishing() || isDestroyed()) return;
+        String status = WifiLink.lastScanStatus();
+        if ("system_throttled".equals(status)) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_system_throttled);
+        } else if ("throttled".equals(status)) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_throttled);
+        } else if ("reused_cache".equals(status)) {
+            int age = WifiLink.cachedResultAgeSeconds();
+            scanMessage = age >= 0
+                    ? getString(R.string.connectivity_wifi_scan_reused_cache, age)
+                    : getString(R.string.connectivity_wifi_scan_reused_cache_unknown);
+        } else if ("stale".equals(status)) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_stale);
+        } else if ("permission".equals(status)) {
+            scanMessage = getString(R.string.connectivity_wifi_scan_need_permission);
+        } else if ("updated".equals(status) || "empty".equals(status)) {
+            scanMessage = "";
+        }
+        render();
     };
 
     @Override protected void onCreate(Bundle saved) {
@@ -371,13 +389,23 @@ public final class ConnectivityActivity extends Activity {
     }
 
     private void reportScan(int state) {
-        if (state == WifiLink.SCAN_STARTED) {
-            scanMessage = getString(R.string.connectivity_wifi_scan_started);
+        if (state == WifiLink.SCAN_STARTED || state == WifiLink.SCAN_COALESCED) {
+            scanMessage = state == WifiLink.SCAN_COALESCED
+                    ? getString(R.string.connectivity_wifi_scan_coalesced)
+                    : getString(R.string.connectivity_wifi_scan_started);
             // Refresh the page shortly after the user-started scan so real results
             // appear without any background scan or polling loop.
             scanUi.removeCallbacks(scanUiRefresh);
             scanUi.postDelayed(scanUiRefresh, 3500L);
             scanUi.postDelayed(scanUiRefresh, 7000L);
+            scanUi.postDelayed(scanUiRefresh, 16000L);
+        } else if (state == WifiLink.SCAN_REUSED_CACHE) {
+            int age = WifiLink.cachedResultAgeSeconds();
+            scanMessage = age >= 0
+                    ? getString(R.string.connectivity_wifi_scan_reused_cache, age)
+                    : getString(R.string.connectivity_wifi_scan_reused_cache_unknown);
+            scanUi.removeCallbacks(scanUiRefresh);
+            scanUi.postDelayed(scanUiRefresh, 1500L);
         } else if (state == WifiLink.SCAN_NEED_PERMISSION) {
             int scanState = WifiLink.scanState(this);
             if (scanState == WifiScanPolicy.NEED_NEARBY_WIFI)

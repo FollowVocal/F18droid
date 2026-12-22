@@ -126,7 +126,7 @@ class WifiScanThrottlingTest(unittest.TestCase):
 
     def test_throttle_and_host_replay(self):
         wifi = read("app/src/dev/idroid/panel/WifiLink.java")
-        self.assertIn("beginRequest", wifi)
+        self.assertIn("scanGate.request(", wifi)
         self.assertIn("SCAN_THROTTLED", wifi)
         gate = read("app/src/dev/idroid/panel/WifiScanResultGate.java")
         self.assertIn("withinThrottle", gate)

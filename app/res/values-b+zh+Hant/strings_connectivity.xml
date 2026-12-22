@@ -60,4 +60,9 @@
     <string name="connectivity_bluetooth_note">此頁面不會開啟藍牙、啟動掃描或要求可被發現。只有授予相應權限並啟用 Guest 橋接後，掃描與 GATT 才可用。</string>
     <string name="connectivity_status_permission_required">需要權限</string>
     <string name="connectivity_status_unavailable">不可用</string>
+    <string name="connectivity_wifi_scan_coalesced">已有真實掃描正在進行，正在等待該掃描完成；沒有重複啟動 Android 掃描。</string>
+    <string name="connectivity_wifi_scan_reused_cache">已重用 %1$d 秒前的真實掃描結果，未重複啟動 Android 掃描。</string>
+    <string name="connectivity_wifi_scan_reused_cache_unknown">已重用最近的真實掃描結果，未重複啟動 Android 掃描。</string>
+    <string name="connectivity_wifi_scan_stale">Android 通知未更新結果。已保留先前的真實掃描清單，且未標記為新掃描。</string>
+    <string name="connectivity_wifi_scan_system_throttled">SYSTEM_THROTTLED：Android 系統節流，未回傳新的掃描結果。這不是本地排程節流；已保留先前的真實結果。</string>
 </resources>

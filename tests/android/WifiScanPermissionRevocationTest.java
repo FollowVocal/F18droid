@@ -54,6 +54,47 @@ public final class WifiScanPermissionRevocationTest {
         check(gate.acceptBroadcast(200L, true, true, 1000L) == WifiScanResultGate.RESULT_CACHE,
                 "stale table after revocation is cache, not fresh");
 
+
+        // R117.1.2.2: revocation cancels active + coalesced requests, clears table state,
+        // advances generation, rejects stale reads and resets the pre-revocation cooldown.
+        WifiScanResultGate g = new WifiScanResultGate(10_000L, 5_000L, 30_000L, 10_000L);
+        WifiScanResultGate.RequestDecision u1 = g.request(
+                WifiScanResultGate.SOURCE_USER_FOREGROUND, 1_000L);
+        check(u1.decision == WifiScanResultGate.DECISION_START, "new gate user starts");
+        check(g.onPlatformStartResult(u1.request.id, true, 1_000L), "new gate accepted");
+        int read = g.beginRead();
+        check(g.acceptBroadcast(1_100L, true, true, 1_000L, read)
+                == WifiScanResultGate.RESULT_FRESH, "new gate fresh");
+        check(g.acceptPublication(1), "new gate gen 1 published");
+        WifiScanResultGate.RequestDecision u2 = g.request(
+                WifiScanResultGate.SOURCE_USER_FOREGROUND, 12_000L);
+        check(u2.decision == WifiScanResultGate.DECISION_START, "pending user request");
+        WifiScanResultGate.RequestDecision bg = g.request(
+                WifiScanResultGate.SOURCE_GUEST_BACKGROUND, 12_100L);
+        check(bg.decision == WifiScanResultGate.DECISION_COALESCE, "pending guest coalesced");
+        int oldGen = g.currentGeneration();
+        int clearedGen = g.invalidateForPermission(12_500L);
+        check(clearedGen == oldGen + 1, "revocation advances generation");
+        check(!g.awaitingFresh(), "revocation cancels pending wait");
+        check(u2.request.completionStatus == WifiScanResultGate.RESULT_CANCELLED
+                && bg.request.completionStatus == WifiScanResultGate.RESULT_CANCELLED,
+                "pending requests cancelled");
+        check(!g.hasFreshResults() && g.freshAgeMs(12_600L) == -1L,
+                "fresh cache invalidated");
+        check(g.lastResultTimestampMs() == -1L, "timestamp baseline cleared");
+        check(!g.acceptPublication(oldGen), "old generation cannot publish after clear");
+        check(g.acceptPublication(clearedGen), "empty permission table generation accepted");
+        check(g.acceptBroadcast(13_000L, true, true, 5_000L, oldGen)
+                == WifiScanResultGate.RESULT_STALE_IGNORED, "pre-revocation read rejected");
+        check(g.lastResultTimestampMs() == -1L, "stale read did not restore baseline");
+        check(!g.withinUserThrottle(13_000L), "revocation resets cooldown for future grant");
+        WifiScanResultGate.RequestDecision regrant = g.request(
+                WifiScanResultGate.SOURCE_USER_FOREGROUND, 13_000L);
+        check(regrant.decision == WifiScanResultGate.DECISION_START,
+                "re-granted user can scan immediately");
+        check(regrant.request.baselineTimestampMs == -1L,
+                "new request baseline starts clean after revocation");
+
         System.out.println("WifiScanPermissionRevocationTest: ok (MOCK)");
     }
 }
