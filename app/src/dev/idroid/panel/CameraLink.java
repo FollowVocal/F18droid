@@ -66,6 +66,7 @@ final class CameraLink implements Closeable {
     }
 
     private final File path;
+    private final List<LocalSocket> encoders = new ArrayList<>();
     private LocalSocket bound;
     private LocalServerSocket listener;
     private volatile Client current;
@@ -118,6 +119,15 @@ final class CameraLink implements Closeable {
             socket.setSoTimeout(5000);
             InputStream in = new LocalSocketInput(socket.getInputStream());
             int mode = in.read();
+            if (mode == 8) {
+                synchronized (this) {
+                    if (closed) return;
+                    encoders.add(socket);
+                }
+                try { VideoEncoderLink.serve(socket); }
+                finally { synchronized (this) { encoders.remove(socket); } }
+                return;
+            }
             if (mode != 5 && mode != 6 && mode != 7) return;
             socket.setSoTimeout(0);
             client = new Client(socket, mode == 7, mode == 6);
@@ -615,12 +625,16 @@ final class CameraLink implements Closeable {
 
     @Override public void close() {
         Client peer;
+        List<LocalSocket> enc;
         synchronized (this) {
             closed = true;
             peer = current;
             current = null;
+            enc = new ArrayList<>(encoders);
+            encoders.clear();
         }
         if (peer != null) disconnect(peer.socket);
+        for (LocalSocket s : enc) { try { s.close(); } catch (IOException ignored) {} }
         try { listener.close(); } catch (IOException ignored) {}
         try { bound.close(); } catch (IOException ignored) {}
         path.delete();
