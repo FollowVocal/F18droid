@@ -48,6 +48,8 @@ final class CameraLink implements Closeable {
     private final Handler handler;
     private final HandlerThread socketThread = new HandlerThread("camera-socket");
     private final Handler sender;
+    private final TorchLink.CameraTorch torch = this::setTorch;
+    private boolean torchOn; // Camera handler only
     private static final class Client {
         final LocalSocket socket;
         final boolean front;
@@ -411,6 +413,7 @@ final class CameraLink implements Closeable {
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
+        if (torchOn) builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
         builder.addTarget(target);
         return builder.build();
     }
@@ -451,6 +454,7 @@ final class CameraLink implements Closeable {
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation);
                     configured.setRepeatingRequest(preview, null, handler);
+                    TorchLink.cameraStreaming(camera.getId(), torch);
                 } catch (IOException | CameraAccessException | IllegalStateException e) { disconnect(client.socket); }
             }
             @Override public void onConfigureFailed(CameraCaptureSession failed) {
@@ -531,12 +535,30 @@ final class CameraLink implements Closeable {
         } catch (CameraAccessException | IllegalStateException e) { disconnect(client.socket); }
     }
 
+    private void setTorch(boolean on) {
+        handler.post(() -> {
+            if (session == null) return;
+            if (torchOn != on) {
+                torchOn = on;
+                try {
+                    session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), null, handler);
+                } catch (CameraAccessException | IllegalStateException e) {
+                    releaseCamera();
+                    return;
+                }
+            }
+            TorchLink.cameraTorchSet(torch, torchOn);
+        });
+    }
+
     private void releaseCameraIf(Client owner) {
         if (activeClient == owner) releaseCamera();
     }
 
     private void releaseCamera() {
         activeClient = null;
+        torchOn = false;
+        TorchLink.cameraClosed(torch);
         if (session != null) { session.close(); session = null; }
         if (camera != null) { camera.close(); camera = null; }
         if (reader != null) { reader.close(); reader = null; }
