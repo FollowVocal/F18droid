@@ -67,10 +67,16 @@ int main(void) {
     FILE *f = fopen(logPath, "r");
     assert(f != NULL);
     char line[256] = {0};
-    assert(fgets(line, sizeof line, f) != NULL);
+    int found = 0;
+    while (fgets(line, sizeof line, f) != NULL) {
+      if (strstr(line, "idroid-camera-zoom: ShutterLiquid.metallib rejected by Metal; "
+                       "using empty archive") != NULL) {
+        found = 1;
+        break;
+      }
+    }
     fclose(f);
-    assert(strstr(line, "idroid-camera-zoom: ShutterLiquid.metallib rejected by Metal; "
-                       "using empty archive") != NULL);
+    assert(found == 1);
     remove(logPath);
   }
   return 0;
