@@ -8,6 +8,7 @@
 #include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
 #include "torch.h"
@@ -265,13 +266,23 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = "CI_LOSSLESS_COMPRESSED_INTERMEDIATES=0";
     out[n++] = "CI_LOSSY_COMPRESSED_INTERMEDIATES=0";
   }
-  // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
-  if (std::string_view(gpath).ends_with("/Camera.app/Camera")) {
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
+  if (g_panel_env) out[n++] = g_panel_env;
+  // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted. Respect an
+  // existing DYLD_INSERT_LIBRARIES (panel/developer override), require the phone identity and
+  // verify the signed Camera app before injecting.
+  bool dyldSet = false;
+  for (int i = 0; i < n; ++i)
+    if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) {
+      dyldSet = true;
+      break;
+    }
+  if (!dyldSet && identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+    char identifier[64], host[path::kMax];
+    if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
+        std::string_view(identifier) == "com.apple.camera" &&
+        path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
   }
-  if (g_panel_env) out[n++] = g_panel_env;
   // Only the guest bluetoothd gets the VIRT transport, and only when main.cpp kept the
   // verified Bluetooth link enabled (null on the current 22G100 target).
   if (bluetooth::socket_path && bluetooth::daemon(gpath)) out[n++] = bluetooth::kTransport;
