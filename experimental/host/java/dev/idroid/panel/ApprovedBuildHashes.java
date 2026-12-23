@@ -10,9 +10,9 @@ final class ApprovedBuildHashes {
     static final String PRODUCTION_KERNEL_SHA256 =
             "744c82ebc5fcab058f051c8af8e76c733afd8458d8b9c639a4f49849ffa6d54b";
 
-    // Replaced by the R117.1.4C kernel build script.
+    // Replaced by the R117.1.4H kernel build script.
     static final String EXPERIMENTAL_KERNEL_SHA256 =
-            "07d3e55b4e2509dd4fa20e4e592240e7c563b8ed2163f76186d57f7450722ee2";
+            "bcd094b6b92cc41f28bf9ead71bf6546174686ddaa69a5384af981e7802f36f0";
 
     // Deprecated compatibility field. R117.1.4E no longer trusts a manifest by
     // comparing its own hash with a value embedded in the APK: that created a
@@ -24,8 +24,8 @@ final class ApprovedBuildHashes {
     static final String PREVIEW_CERT_SHA256 =
             "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f";
 
-    static final int VERSION_CODE = 1220;
-    static final String VERSION_NAME = "r117.1.4G-exp22g100-test";
+    static final int VERSION_CODE = 1221;
+    static final String VERSION_NAME = "r117.1.4H-exp22g100-test";
     static final String PACKAGE_NAME = "org.f18droid.panel.preview";
 
     // Real owner key must be provisioned at deployment review; no real token or
@@ -38,11 +38,11 @@ final class ApprovedBuildHashes {
     static final String TARGET_MACHINE = "iPhone14,7";
     static final String TARGET_OS_BUILD = "22G100";
     static final String TARGET_DARWIN = "24.6.0";
-    // R117.1.4G limited device regression-isolation build: a dedicated TEST key is
+    // R117.1.4H Bluetooth bring-up build: a dedicated TEST key is
     // embedded only for this 1220 validation APK. It is NOT the owner key.
     static final boolean TEST_KEY_BUILD = true;
     static final String TEST_DEPLOYMENT_PUBLIC_KEY_HEX =
-            "dfb255da6cba0bea5c546830961409d441d4691b3fb5cb86b413fe88eab045c6";
+            "289704f2f9d80bd320cef564769c2f4a271072ab5c886eedb58b276d245130c0";
     static final String AUTHORIZATION_PUBLIC_KEY_HEX = "";
     static final boolean PRODUCTION_H4_GATE = false;
     static final boolean EXPERIMENTAL_H4_DEFAULT = false;

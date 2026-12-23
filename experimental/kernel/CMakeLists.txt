@@ -64,6 +64,7 @@ add_executable(ikernel-22g100-exp
   ${CMAKE_CURRENT_SOURCE_DIR}/manifest.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/transport.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/hci_fail_closed.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/h4_transport.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/experimental_arguments.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/nonce_store.cpp
