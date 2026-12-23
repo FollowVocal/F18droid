@@ -217,9 +217,9 @@ class WifiBudgetSourceContract(unittest.TestCase):
         props = read("app/preview.properties")
         for token in (
             "APPLICATION_ID=org.f18droid.panel.preview",
-            "VERSION_CODE=1213",
-            "VERSION_NAME=0.1.117.5-preview",
-            "APK_NAME=F18droid-v0.1.117.5-preview.apk",
+            "VERSION_CODE=1222",
+            "VERSION_NAME=0.2.0-alpha.1",
+            "APK_NAME=F18droid-0.2.0-alpha.1-preview.apk",
         ):
             self.assertIn(token, props)
         manifest = read("app/AndroidManifest.xml")

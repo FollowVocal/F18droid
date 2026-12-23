@@ -503,8 +503,11 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
     wifi::Command cmd{};
     uint32_t next_seq = *cmd_cursor;
     while (wifi::next_command(*cmd_cursor, &cmd, &next_seq)) {
-      *cmd_cursor = next_seq;
+      // Only consume the command after the client received its complete frame.
+      // A failed/partial send closes this session; the cursor then stays put so
+      // the reconnected client receives the scan command instead of losing it.
       if (!write_all(fd, &cmd, sizeof cmd)) return false;
+      *cmd_cursor = next_seq;
     }
     return true;
   };
@@ -1165,10 +1168,9 @@ void battery_after_fork(bool child) {
   g_battery_fds_lock.unlock();
 }
 
-void serve_wifi_client(int fd) {
+void serve_wifi_client_from(int fd, uint32_t* cmd_cursor) {
   int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   std::atomic<bool> local_stop{false};
-  uint32_t cursor = wifi::latest_command_seq();
   uint32_t start_gen = wifi::cmd_generation()
                            ? wifi::cmd_generation()->load(std::memory_order_acquire)
                            : 0;
@@ -1179,11 +1181,16 @@ void serve_wifi_client(int fd) {
     if (create_host_thread(&wt, nullptr, wifi_cmd_watch, ctx) == 0) have_wt = true;
     else delete ctx;
   }
-  run_wifi_client_session(fd, wake, &cursor);
+  run_wifi_client_session(fd, wake, cmd_cursor);
   local_stop.store(true, std::memory_order_release);
   wifi::wake_cmd_watchers();
   if (have_wt) pthread_join(wt, nullptr);
   if (wake >= 0) close(wake);
+}
+
+void serve_wifi_client(int fd) {
+  uint32_t cursor = wifi::latest_command_seq();
+  serve_wifi_client_from(fd, &cursor);
 }
 
 bool serve_wifi(const char* path) {

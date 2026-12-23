@@ -812,6 +812,35 @@ void test_scans_and_commands() {
   close(fd_80211);
 }
 
+void test_command_retry_after_write_failure() {
+  uint32_t cursor = wifi::latest_command_seq();
+  // kCmdScan is debounced globally for 4s and only queued while a client is connected.
+  std::this_thread::sleep_for(std::chrono::milliseconds(4200));
+  wifi::set_client_connected(true);
+  check(!a80211_set(10, nullptr, 0).err, "SCAN_REQ queues kCmdScan for retry test");
+
+  // First session writes to a peer that has already closed: write_all fails.
+  // The cursor must stay put so a reconnect can receive the same command.
+  int dead[2];
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, dead) == 0, "closed-peer socketpair");
+  close(dead[1]);
+  hostlink::serve_wifi_client_from(dead[0], &cursor);
+  close(dead[0]);
+
+  int pair[2];
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "reconnect socketpair");
+  std::thread session([fd = pair[0], &cursor]() {
+    hostlink::serve_wifi_client_from(fd, &cursor);
+    close(fd);
+  });
+  wifi::Command cmd{};
+  check(recv_command(pair[1], &cmd, 1500) && cmd.magic == wifi::kCommandMagic &&
+            cmd.op == wifi::kCmdScan,
+        "kCmdScan is replayed after a failed write instead of being consumed");
+  close(pair[1]);
+  session.join();
+}
+
 }  // namespace
 
 int main() {
@@ -823,6 +852,7 @@ int main() {
   test_socket_and_security();
   test_events_and_handover();
   test_scans_and_commands();
+  test_command_retry_after_write_failure();
 
   if (g_failures) {
     fprintf(stderr, "wifitest: %d failure(s)\n", g_failures);

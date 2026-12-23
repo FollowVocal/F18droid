@@ -2,6 +2,18 @@
 
 > 状态标签：**已实现** = 源码存在；**已离线验证** = 主机测试/静态检查通过；**已实机验证** = 有 DEV-A 或所有者真机记录；**尚未验证 / NOT TESTED / PENDING** = 没有完成对应验证。离线测试不构成真机兼容性通过，未列出的设备/功能不视为支持。
 
+## 0.2.0-alpha.1 — Wi-Fi Consolidation Public Test Release (1222)
+
+**状态：已实现；离线测试通过；DEV-A 实机安装与 Wi-Fi/GPU/Home Ready 回归通过；公开测试 Pre-release（不含 Bluetooth H4）。**
+
+- 版本：`versionName=0.2.0-alpha.1`、`versionCode=1222`、包名 `org.f18droid.panel.preview`；APK `F18droid-0.2.0-alpha.1-preview.apk`；继续使用原 Preview 证书（SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`）。
+- Wi-Fi 源码整理与最小修复：修正 `kernel/hostlink.cpp` 中 Wi-Fi 控制命令写入失败时游标仍提前推进、导致 `kCmdScan` 丢失的问题；写成功后才推进游标；后台会话改为可传入游标的 `serve_wifi_client_from()` 以便重连重放；新增 `tests/host/wifitest.cpp` 写失败重试回归测试。未改变 `IDWF`/`IDWS`/`IDWC` 协议、未改 `WifiLink.java` 生产行为。
+- 离线测试：19 项命名 Wi-Fi 发布矩阵（`tests/host/test_r0200_wifi_matrix.py`）通过；`test_wifi_link`、R117.1.2.4 Wi-Fi 扫描预算 17 项回归、NDK 交叉编译 `wifitest`（DEV-A 运行 `wifitest: ok`）通过。
+- 构建基线：APK 内置 `libikernel.so` 保持 Production Kernel SHA-256 `744c82ebc5fcab058f051c8af8e76c733afd8458d8b9c639a4f49849ffa6d54b`；不打包 `libikernel_exp22g100.so`；默认 Production，不默认启动 Experimental H4；`OWNER_KEY_CONFIGURED=false`、`TEST_KEY_BUILD=false`、`PRODUCTION_H4_GATE=false`、`EXPERIMENTAL_H4_DEFAULT=false`。
+- 保留 R117.1.4G 的 GPU 五项 Core Animation 环境变量与 `approved_gpu_system_env` 白名单；保留 FPS 浮窗、Settings、Auto/Fit/Fill/Native 与显示比例功能；蓝牙模块代码保持冻结（本轮未修改、未启动 H4、未发送 HCI）。
+- DEV-A（OPPO PMX110 / Android 17 / API 37）`adb install -r` 覆盖安装成功，Guest Home Ready marker 为 `1`，Guest `wifid` 正常启动，Guest `en0` IPv4 `192.168.3.147/24`、网关 `192.168.3.1`、DNS `192.168.3.1`/`114.114.114.114` 与 Android 侧一致；无 `libikernel_exp22g100.so` 进程。
+- 已知限制：`wifi` 控制桥只同步 Android 的 link/关联/SSID/BSSID/RSSI/频段/IPv4/mask/网关，DNS 由 Guest 自行管理；Android 拥有 Wi-Fi 射频，本轮未关闭 Host Wi-Fi，未做真实 AP 断连/重连测试；蓝牙、蜂窝网络、相机不在本轮完成范围；Production Kernel 按基线未重建，因此 `hostlink.cpp` 游标修复位于源码分支，1222 APK 使用既定 Production Kernel 二进制。
+
 ## R116.10.6 — Display Defaults Reset, Navigation Bar Insets & Feedback Repository Fix
 
 **状态：已实现；主机离线验证通过；尚未构建新 APK；真机验证待进行。**
