@@ -107,6 +107,8 @@ public final class R11714CTests {
         r.expectedExperimentalKernelSha = HostRuntimeHash.sha256(kernel);
         File mf = new File(home, "kernel-manifest-exp.json");
         r.expectedManifestSha = mf.isFile() ? HostRuntimeHash.sha256(mf) : "";
+        r.nativeLibraryDir = kernel.getParentFile();
+        r.manifestPublicKey = publicKey();
         r.procRoot = new File("/proc");
         return r;
     }
@@ -118,7 +120,10 @@ public final class R11714CTests {
                 read(new File(fixtures, "token_r11714c_integration.json")));
         write(new File(base, "home/experiment-state.json"),
                 "{\"experiment_generation\":6,\"high_water\":6}\n");
-        write(new File(base, "exp.so"), "F18DROID-R117.1.4C-TEST-KERNEL\n");
+        new File(base, "lib").mkdirs();
+        write(new File(base, "lib/libikernel_exp22g100.so"), "F18DROID-R117.1.4C-TEST-KERNEL\n");
+        write(new File(base, "home/kernel-deployment-manifest.json"),
+                read(new File(fixtures, "deployment_manifest_r11714e.json")));
         write(new File(base, "host.apk"), "F18DROID-R117.1.4C-TEST-HOST\n");
         write(new File(base, "prod.so"), "F18DROID-R117.1.4C-TEST-PROD\n");
         copyTree(new File(fixtures, "guest-real-dev-a"), new File(base, "guest"));
@@ -326,7 +331,7 @@ public final class R11714CTests {
             File base = tempDir("controller");
             prepareIntegration(base);
             File home = new File(base, "home"), guest = new File(base, "guest");
-            File kernel = new File(base, "exp.so"), host = new File(base, "host.apk");
+            File kernel = new File(base, "lib/libikernel_exp22g100.so"), host = new File(base, "host.apk");
             File prod = new File(base, "prod.so");
             File token = new File(home, "experiment-auth.json");
             File tokenBak = new File(base, "token.bak");
@@ -359,9 +364,9 @@ public final class R11714CTests {
                             integrationRequest(home, guest, kernel, host, prod));
             check("GenerationReplayTest",
                     replay.decision == KernelSelectionPolicy.Decision.REJECTED_EXPERIMENT_FALLBACK_PRODUCTION
-                            && "experimental_token_rejected".equals(replay.reason), replay.reason);
-            check("GenerationMismatchTest", replay.session != null
-                    && "generation_mismatch".equals(replay.session.status), replay.reason);
+                            && "experiment_generation_invalid".equals(replay.reason), replay.reason);
+            check("GenerationMismatchTest", replay.session == null,
+                    "signed manifest generation 7 cannot replay after high_water=7");
             deleteTree(base);
         }
         {
@@ -371,7 +376,7 @@ public final class R11714CTests {
             write(new File(base, "host.apk"), "TAMPERED-HOST\n");
             ExperimentalIntegrationController.Outcome o =
                     ExperimentalIntegrationController.evaluate(integrationRequest(home, guest,
-                            new File(base, "exp.so"), new File(base, "host.apk"),
+                            new File(base, "lib/libikernel_exp22g100.so"), new File(base, "host.apk"),
                             new File(base, "prod.so")));
             check("HostApkMismatchFallbackTest",
                     o.decision == KernelSelectionPolicy.Decision.REJECTED_EXPERIMENT_FALLBACK_PRODUCTION
@@ -387,7 +392,7 @@ public final class R11714CTests {
             write(id, text);
             ExperimentalIntegrationController.Outcome o =
                     ExperimentalIntegrationController.evaluate(integrationRequest(home, guest,
-                            new File(base, "exp.so"), new File(base, "host.apk"),
+                            new File(base, "lib/libikernel_exp22g100.so"), new File(base, "host.apk"),
                             new File(base, "prod.so")));
             check("KernelSelectionUnknownBuildTestController",
                     o.decision == KernelSelectionPolicy.Decision.REJECTED_EXPERIMENT_FALLBACK_PRODUCTION
@@ -400,7 +405,7 @@ public final class R11714CTests {
             write(new File(base, "prod.so"), "TAMPERED-PRODUCTION\n");
             ExperimentalIntegrationController.Request req = integrationRequest(
                     new File(base, "home"), new File(base, "guest"),
-                    new File(base, "exp.so"), new File(base, "host.apk"),
+                    new File(base, "lib/libikernel_exp22g100.so"), new File(base, "host.apk"),
                     new File(base, "prod.so"));
             req.expectedProductionKernelSha = HostRuntimeHash.sha256(
                     "F18DROID-R117.1.4C-TEST-PROD\n");

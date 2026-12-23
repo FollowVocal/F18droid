@@ -26,6 +26,9 @@ final class ExperimentalIntegrationController {
         String signerCertSha256 = "";
         boolean ownerKeyConfigured;
         byte[] ownerPublicKey;
+        // Test/deployment override. Null means use ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX.
+        byte[] manifestPublicKey;
+        File nativeLibraryDir;
         long nowEpochSeconds;
         String sessionId = "";
         String expectedProductionKernelSha = ApprovedBuildHashes.PRODUCTION_KERNEL_SHA256;
@@ -44,6 +47,8 @@ final class ExperimentalIntegrationController {
         String manifestSha = "";
         boolean tokenPresent;
         boolean experimentalRejected;
+        String manifestTrustError = "";
+        String kernelVerifyError = "";
         ExperimentSessionManager.BeginResult session;
     }
 
@@ -66,6 +71,20 @@ final class ExperimentalIntegrationController {
                 out.getFD().sync();
             }
         } catch (Exception ignored) { }
+    }
+
+    private static final class LocalGuest {
+        boolean valid;
+        String machine = "";
+        String build = "";
+        String darwin = "";
+        static LocalGuest parse(File root) {
+            LocalGuest g = new LocalGuest();
+            GuestIdentity.Outcome gi = GuestIdentity.parse(root);
+            g.valid = gi.valid;
+            if (gi.valid) { g.machine = gi.machine; g.build = gi.build; g.darwin = gi.darwin; }
+            return g;
+        }
     }
 
     static Outcome evaluate(Request r) {
@@ -105,34 +124,89 @@ final class ExperimentalIntegrationController {
         ExperimentalBuildProfile.ManifestOutcome mo =
                 manifestJson == null ? null : ExperimentalBuildProfile.parseManifest(manifestJson);
         ExperimentalBuildProfile.Manifest m = mo == null ? null : mo.manifest;
-        a.manifestValid = m != null;
-        String pinnedManifest = r.expectedManifestSha != null
-                ? r.expectedManifestSha : ApprovedBuildHashes.APPROVED_MANIFEST_SHA256;
-        a.manifestHashApproved = o.manifestSha.length() == 64
-                && (pinnedManifest == null || pinnedManifest.isEmpty()
-                        || pinnedManifest.equals(o.manifestSha));
-        a.hostApkHashMatchesManifest = m != null && o.hostApkSha.length() == 64
+        boolean legacyParsed = m != null;
+        boolean legacyHostOk = m != null && o.hostApkSha.length() == 64
                 && o.hostApkSha.equals(m.hostSha256);
-        a.experimentalKernelHashMatchesManifest = m != null
-                && o.experimentalKernelSha.length() == 64
-                && o.experimentalKernelSha.equals(m.kernelSha256)
-                && o.experimentalKernelSha.equals(r.expectedExperimentalKernelSha);
-        a.experimentalCandidatePresent = r.experimentalKernel != null
-                && r.experimentalKernel.isFile() && !o.experimentalKernelSha.isEmpty();
-        a.hostApkIdentityValid = ApprovedBuildHashes.PACKAGE_NAME.equals(r.packageName)
-                && ApprovedBuildHashes.VERSION_CODE == r.versionCode
-                && ApprovedBuildHashes.VERSION_NAME.equals(r.versionName)
-                && ApprovedBuildHashes.PREVIEW_CERT_SHA256.equals(r.signerCertSha256);
-        GuestIdentity.Outcome gi = GuestIdentity.parse(r.guestRoot);
-        a.guestIdentityValid = gi.valid;
-        a.experimentalProfileKnown = gi.valid && GuestIdentity.TARGET_BUILD.equals(gi.build);
+        boolean legacyKernelOk = m != null && o.experimentalKernelSha.length() == 64
+                && o.experimentalKernelSha.equals(m.kernelSha256);
+
+        // R117.1.4E Stage 2: the external Ed25519-signed deployment manifest is
+        // the trust anchor. The APK never embeds this manifest's own SHA-256.
+        File signedFile = new File(r.ios18Dir, ExperimentalDeploymentManifest.FILE_NAME);
+        String signedJson = null;
+        try {
+            if (signedFile.isFile() && signedFile.length() <= 16384)
+                signedJson = HostRuntimeHash.readText(signedFile, 16384);
+        } catch (Exception e) {
+            signedJson = null;
+        }
+        ExperimentalDeploymentManifest.Outcome signedOutcome =
+                signedJson == null ? null : ExperimentalDeploymentManifest.parse(signedJson);
         long currentGeneration = -1;
         try {
             currentGeneration = new ExperimentGenerationStore(r.ios18Dir).read();
         } catch (Exception e) {
             currentGeneration = -1;
         }
-        a.generationValid = currentGeneration >= 0;
+        byte[] manifestKey = r.manifestPublicKey;
+        if (manifestKey == null && ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX != null
+                && !ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX.isEmpty())
+            manifestKey = ExperimentalDeploymentManifest.hexBytes(
+                    ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX);
+        boolean signedParsed = signedOutcome != null && signedOutcome.manifest != null;
+        ExperimentalDeploymentManifest.Manifest sm = signedParsed ? signedOutcome.manifest : null;
+        boolean sigOk = signedParsed && ExperimentalDeploymentManifest.verifySignature(sm, manifestKey);
+        if (sigOk) signedOutcome.signatureVerified = true;
+        LocalGuest lg = LocalGuest.parse(r.guestRoot);
+        boolean expiryOk = signedParsed && r.nowEpochSeconds > 0 && r.nowEpochSeconds <= sm.expiresEpoch;
+        boolean targetOk = signedParsed
+                && ApprovedBuildHashes.TARGET_MACHINE.equals(sm.guestMachine)
+                && ApprovedBuildHashes.TARGET_OS_BUILD.equals(sm.guestOsBuild)
+                && ApprovedBuildHashes.TARGET_DARWIN.equals(sm.guestDarwin);
+        boolean signedGuestOk = signedParsed && lg.valid
+                && sm.guestMachine.equals(lg.machine) && sm.guestOsBuild.equals(lg.build)
+                && sm.guestDarwin.equals(lg.darwin);
+        boolean signedHostOk = signedParsed && o.hostApkSha.length() == 64
+                && o.hostApkSha.equals(sm.hostApkSha256);
+        boolean signedKernelOk = signedParsed && o.experimentalKernelSha.length() == 64
+                && o.experimentalKernelSha.equals(sm.experimentalKernelSha256);
+        boolean signedGenOk = signedParsed && currentGeneration >= 0
+                && sm.guestGeneration == currentGeneration + 1;
+        String signedErr = !signedParsed ? (signedOutcome == null ? "manifest_missing" : signedOutcome.error)
+                : manifestKey == null || manifestKey.length != 32 ? "manifest_public_key_unconfigured"
+                : !sigOk ? "manifest_signature_invalid"
+                : !expiryOk ? "manifest_expired"
+                : !targetOk ? "manifest_guest_target_mismatch"
+                : !signedGuestOk ? "manifest_guest_identity_mismatch"
+                : !signedHostOk ? "host_apk_hash_mismatch"
+                : !signedKernelOk ? "experimental_kernel_hash_mismatch"
+                : !signedGenOk ? "manifest_generation_mismatch" : "ok";
+        o.manifestTrustError = signedErr;
+        a.manifestValid = legacyParsed && signedParsed && sigOk && targetOk;
+        // Signature + freshness passed.
+        a.manifestHashApproved = a.manifestValid && expiryOk;
+        boolean candidatePathOk = o.experimentalKernelSha.length() == 64
+                && o.experimentalKernelSha.equals(r.expectedExperimentalKernelSha);
+        if (r.nativeLibraryDir != null) {
+            ExperimentalKernelStore.Verify kv =
+                    ExperimentalKernelStore.verify(r.nativeLibraryDir, r.expectedExperimentalKernelSha);
+            candidatePathOk = kv.ok;
+            o.kernelVerifyError = kv.detail;
+            if (kv.sha256.length() == 64) o.experimentalKernelSha = kv.sha256;
+        } else {
+            o.kernelVerifyError = "nativeLibraryDir_missing";
+            candidatePathOk = false;
+        }
+        a.experimentalCandidatePresent = candidatePathOk;
+        a.hostApkHashMatchesManifest = legacyHostOk && signedHostOk;
+        a.experimentalKernelHashMatchesManifest = candidatePathOk && legacyKernelOk && signedKernelOk;
+        a.hostApkIdentityValid = ApprovedBuildHashes.PACKAGE_NAME.equals(r.packageName)
+                && ApprovedBuildHashes.VERSION_CODE == r.versionCode
+                && ApprovedBuildHashes.VERSION_NAME.equals(r.versionName)
+                && ApprovedBuildHashes.PREVIEW_CERT_SHA256.equals(r.signerCertSha256);
+        a.guestIdentityValid = lg.valid && signedGuestOk;
+        a.experimentalProfileKnown = lg.valid && GuestIdentity.TARGET_BUILD.equals(lg.build);
+        a.generationValid = signedGenOk;
 
         if (a.experimentalCandidatePresent && a.manifestValid && a.manifestHashApproved
                 && a.hostApkHashMatchesManifest && a.experimentalKernelHashMatchesManifest
@@ -141,8 +215,8 @@ final class ExperimentalIntegrationController {
                     ? "r117.1.4c-" + r.nowEpochSeconds : r.sessionId;
             ExperimentSessionManager manager = new ExperimentSessionManager(
                     r.ios18Dir, r.ownerKeyConfigured, r.ownerPublicKey, false);
-            ExperimentSessionManager.BeginResult br = manager.beginSession(sid, gi.build,
-                    gi.machine, gi.build, gi.darwin, o.experimentalKernelSha,
+            ExperimentSessionManager.BeginResult br = manager.beginSession(sid, lg.build,
+                    lg.machine, lg.build, lg.darwin, o.experimentalKernelSha,
                     o.hostApkSha, manifestJson, r.nowEpochSeconds);
             o.session = br;
             a.tokenAuthorized = br.authorized;

@@ -14,8 +14,10 @@ final class ApprovedBuildHashes {
     static final String EXPERIMENTAL_KERNEL_SHA256 =
             "2523da21e459248707c6f92e7666e6d7203bc0a27c5c7ce309fd491c2cbf03e0";
 
-    // Optional immutable manifest hash pin; empty in the two-phase self-hash
-    // build and filled when a deployment pins a manifest built outside the APK.
+    // Deprecated compatibility field. R117.1.4E no longer trusts a manifest by
+    // comparing its own hash with a value embedded in the APK: that created a
+    // circular dependency. External manifests are authenticated by Ed25519 over
+    // their canonical payload (see ExperimentalDeploymentManifest).
     static final String APPROVED_MANIFEST_SHA256 = "";
 
     // Preview signing certificate SHA-256 (same certificate as 1213/1214/1215).
@@ -30,4 +32,13 @@ final class ApprovedBuildHashes {
     // owner private key exists in this build. Unit tests pass a test key API-side.
     static final boolean OWNER_KEY_CONFIGURED = false;
     static final String OWNER_PUBLIC_KEY_HEX = "";
+
+    // R117.1.4E Stage 1: immutable trust configuration embedded in the Host APK.
+    // These values are compile-time constants, never derived from a mutable file.
+    static final String TARGET_MACHINE = "iPhone14,7";
+    static final String TARGET_OS_BUILD = "22G100";
+    static final String TARGET_DARWIN = "24.6.0";
+    static final String AUTHORIZATION_PUBLIC_KEY_HEX = "";
+    static final boolean PRODUCTION_H4_GATE = false;
+    static final boolean EXPERIMENTAL_H4_DEFAULT = false;
 }

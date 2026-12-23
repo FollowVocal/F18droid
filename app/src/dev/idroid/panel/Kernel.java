@@ -260,8 +260,12 @@ final class Kernel {
         r.guestRoot = new File(home, "root");
         r.hostApk = new File(c.getApplicationInfo().sourceDir);
         String libDir = c.getApplicationInfo().nativeLibraryDir;
-        r.productionKernel = new File(libDir, "libikernel.so");
-        r.experimentalKernel = new File(libDir, "libikernel_exp22g100.so");
+        r.nativeLibraryDir = new File(libDir);
+        r.productionKernel = new File(libDir, ExperimentalKernelStore.PRODUCTION_NAME);
+        // Independent package-managed Experimental Kernel location; production
+        // libikernel.so is never overwritten or copied over.
+        r.experimentalKernel = ExperimentalKernelStore.target(new File(libDir));
+        r.manifestPublicKey = null; // use compile-time embedded public key
         r.packageName = c.getPackageName();
         r.versionName = "";
         r.versionCode = -1;
@@ -290,7 +294,20 @@ final class Kernel {
                                                  ExperimentalIntegrationController.Outcome sel)
             throws IOException {
         String libDir = c.getApplicationInfo().nativeLibraryDir;
-        String exp = libDir + "/libikernel_exp22g100.so";
+        ExperimentalKernelStore.Verify kv =
+                ExperimentalKernelStore.verify(new File(libDir), sel.experimentalKernelSha);
+        if (!kv.ok) {
+            recordExperimentalLaunchFailure(home, "kernel_verify:" + kv.detail);
+            throw new IOException("experimental kernel verify failed: " + kv.detail);
+        }
+        File candidate = sel.selectedKernel != null
+                ? sel.selectedKernel : ExperimentalKernelStore.target(new File(libDir));
+        String exp = candidate.getCanonicalPath();
+        if (!exp.equals(ExperimentalKernelStore.target(new File(libDir)).getCanonicalPath())
+                || exp.equals(new File(libDir, ExperimentalKernelStore.PRODUCTION_NAME).getCanonicalPath())) {
+            recordExperimentalLaunchFailure(home, "kernel_path_invalid");
+            throw new IOException("experimental kernel path invalid");
+        }
         int port = freePorts();
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(exp);
@@ -317,11 +334,22 @@ final class Kernel {
                 .start();
         try {
             int launchedPid = processPid(p);
-        HostRuntimeHash.ProcessIdentity id = HostRuntimeHash.capture(launchedPid, new File("/proc"));
+            HostRuntimeHash.ProcessIdentity id = HostRuntimeHash.capture(launchedPid, new File("/proc"));
             String expectedExe = new File(exp).getCanonicalPath();
-            if (!id.sha256.equals(sel.experimentalKernelSha)
-                    || !expectedExe.equals(id.realPath)) {
+            int myUid = android.os.Process.myUid();
+            boolean ours = id != null && id.isValid() && id.uid == myUid
+                    && expectedExe.equals(id.realPath)
+                    && id.sha256.equals(sel.experimentalKernelSha);
+            if (!ours || !p.isAlive()) {
+                if (ours) {
+                    HostRuntimeHash.ProcessIdentity verified =
+                            HostRuntimeHash.capture(launchedPid, new File("/proc"));
+                    if (HostRuntimeHash.matches(id, verified)) {
+                        android.os.Process.killProcess((int) id.pid);
+                    }
+                }
                 p.destroyForcibly();
+                recordExperimentalLaunchFailure(home, "process_identity_mismatch");
                 throw new IOException("experimental process identity mismatch");
             }
             File record = new File(home, "experiment-process.record");
@@ -342,8 +370,22 @@ final class Kernel {
             watchEnd(c.getApplicationContext(), p, ended, thisBoot);
         } catch (IOException e) {
             try { p.destroyForcibly(); } catch (Exception ignored) { }
+            recordExperimentalLaunchFailure(home, "launch_io:" + e.getMessage());
             throw e;
         }
+    }
+
+    private static void recordExperimentalLaunchFailure(File home, String reason) {
+        try {
+            if (home == null) return;
+            File log = new File(home, "experiment-launch-failures.log");
+            String line = "event=experimental_launch_failed reason=" + reason
+                    + " t=" + android.os.SystemClock.elapsedRealtime() + "\n";
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(log, true)) {
+                out.write(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.getFD().sync();
+            }
+        } catch (Exception ignored) { }
     }
 
     private static void killManagedExperimental(File home) {
@@ -735,6 +777,19 @@ final class Kernel {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
+                } else if (exe.endsWith("/libikernel_exp22g100.so")) {
+                    // Orphaned experimental process from an earlier app crash:
+                    // verify full PID/UID/starttime/exe/SHA-256 before killing.
+                    try {
+                        HostRuntimeHash.ProcessIdentity orphan =
+                                HostRuntimeHash.capture(pid, new File("/proc"));
+                        if (orphan.uid == uid
+                                && orphan.sha256.equals(ApprovedBuildHashes.EXPERIMENTAL_KERNEL_SHA256)) {
+                            android.os.Process.killProcess(pid);
+                        }
+                    } catch (IOException ignored) {
+                        // gone or not ours
+                    }
                 } else if (exe.endsWith("/" + Gpu.HOST)) {
                     hosts.add(pid);
                 } else {

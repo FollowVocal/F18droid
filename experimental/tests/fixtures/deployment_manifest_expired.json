@@ -1,0 +1,14 @@
+{
+  "manifest_version": 1,
+  "host_apk_sha256": "03e79a09cd6a6eac70456547402a74b90879f3dade21003c8265569ba312c85e",
+  "experimental_kernel_sha256": "bfa2a6181e2b178dfd53bcddfafdcdd351ad4f203fc02e2e206a18261c4faca9",
+  "guest_machine": "iPhone14,7",
+  "guest_os_build": "22G100",
+  "guest_darwin": "24.6.0",
+  "guest_generation": 7,
+  "experiment_purpose": "22G100_EXPERIMENTAL_KERNEL_DEPLOYMENT_REVIEW",
+  "expires_epoch": 1700000000,
+  "serial": 1001,
+  "nonce": "r11714e-expired",
+  "signature": "cf4a7d30a794233e6c86954735715fe59083a79a24665bae0a5f7167e1b6012385a8a8268904ec8427f459dcc9f07389a9eafc8b1775b785d96f72d7240d200e"
+}
