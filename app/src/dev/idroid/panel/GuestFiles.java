@@ -100,7 +100,7 @@ final class GuestFiles {
                 file.failWrite(out);
                 throw e;
             }
-        } else if (!new File(root, "System/Library/MediaCapture/ISP.mediacapture").isFile()
+        } else if (!new File(root, "System/Library/MediaCapture/H13ISP.mediacapture").isFile()
                 || !inventory.isFile()) {
             return null;
         }
@@ -125,7 +125,7 @@ final class GuestFiles {
             // R0200 has no Android microphone input bridge (no MicLink): keep the firmware's
             // microphone device out of the profile so video capture does not stall at audio startup.
             ProcessBuilder camera = cameraCommand(fwprepBinary(c), root,
-                    new File(staging, "ISP.mediacapture"), new File(c.getFilesDir(), "camera-capabilities.json"),
+                    new File(staging, "H13ISP.mediacapture"), new File(c.getFilesDir(), "camera-capabilities.json"),
                     lenses, false);
             if (camera == null) return;
             Process p = camera.redirectErrorStream(true).redirectOutput(log).start();

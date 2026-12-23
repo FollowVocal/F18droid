@@ -326,6 +326,13 @@ func cameraServices(id *ids) []*regNode {
 			}},
 		}, id),
 		service("iDroidCamera", "AppleCamera", base, vDict{{"FirmwareLoaded", vBool(true)}}, id),
+		// 22G100 CMCapture probes only AppleH16/H13/H10/H9/H6CamIn via IOServiceMatching
+		// (_sCameraDriverInfo). Publish the D27/A15 name alongside the legacy entry so the
+		// system's camera driver service lookup succeeds. The legacy iDroidCamera remains
+		// for compatibility with existing consumers and boot paths.
+		service("AppleH13CamIn", "AppleH13CamIn", base, vDict{
+			{"FirmwareLoaded", vBool(true)},
+		}, id),
 	}
 }
 

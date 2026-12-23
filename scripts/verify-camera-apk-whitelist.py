@@ -78,7 +78,7 @@ def main():
             result["checks"]["dex_excludes_" + forbidden[:8]] = True
 
         for label, member, want in (
-            ("isp", "assets/camera/ISP.mediacapture", args.isp),
+            ("isp", "assets/camera/H13ISP.mediacapture", args.isp),
             ("zoom", "assets/daemons/idroid-camera-zoom.dylib", args.zoom),
             ("fwprep", "lib/arm64-v8a/libfwprep.so", args.fwprep),
             ("panel", "lib/arm64-v8a/libidroidpanel.so", args.panel),

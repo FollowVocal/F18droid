@@ -98,7 +98,7 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	if !bytes.Equal(original, read(profilePath+".idroid-original")) {
 		t.Fatal("upgrade replaced source profile")
 	}
-	if string(read(filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture"))) != "updated" {
+	if string(read(filepath.Join(root, "System/Library/MediaCapture/H13ISP.mediacapture"))) != "updated" {
 		t.Fatal("provider was not upgraded")
 	}
 	var got map[string]any
@@ -128,9 +128,65 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	if pools["RealTime"] != uint64(24) || common["BackgroundBlurSupported"] != false || common["SemanticRenderingVersion"] != uint64(0) {
 		t.Fatalf("common camera settings not trimmed: %#v", common)
 	}
-	for _, class := range []string{"AppleCamera", "AppleM2ScalerCSCDriver"} {
+	for _, class := range []string{"AppleCamera", "AppleH13CamIn", "AppleM2ScalerCSCDriver"} {
 		if !bytes.Contains(first, []byte(class)) {
 			t.Fatalf("missing registry class %s", class)
+		}
+	}
+	for _, want := range []string{"AppleH13CamInUserClient", "iDroidCamera", "AppleCamera"} {
+		if !bytes.Contains(first, []byte(want)) {
+			t.Fatalf("missing registry entry %s", want)
+		}
+	}
+	regValue, err := readRegistry(registry)
+	if err != nil {
+		t.Fatalf("decode registry: %v", err)
+	}
+	findNode := func(name string) vDict {
+		var walk func(value) vDict
+		walk = func(v value) vDict {
+			d, ok := v.(vDict)
+			if !ok {
+				return nil
+			}
+			if n, _ := d.get("name"); n == vStr(name) {
+				return d
+			}
+			children, _ := d.get("children")
+			if arr, ok := children.(vArray); ok {
+				for _, child := range arr {
+					if r := walk(child); r != nil {
+						return r
+					}
+				}
+			}
+			return nil
+		}
+		return walk(regValue)
+	}
+	for _, name := range []string{"iDroidCamera", "AppleH13CamIn"} {
+		node := findNode(name)
+		if node == nil {
+			t.Fatalf("registry missing published service %s", name)
+		}
+		wantCls := map[string]string{"iDroidCamera": "AppleCamera", "AppleH13CamIn": "AppleH13CamIn"}[name]
+		if cls, _ := node.get("class"); cls != vStr(wantCls) {
+			t.Fatalf("%s class = %v, want %s", name, cls, wantCls)
+		}
+		props, _ := node.get("props")
+		pd, ok := props.(vDict)
+		if !ok {
+			t.Fatalf("%s has no properties", name)
+		}
+		for key, want := range map[string]value{
+			"IOClass":           vStr(wantCls),
+			"IOProviderClass":   vStr("IOResources"),
+			"IOUserClientClass": vStr(wantCls + "UserClient"),
+			"FirmwareLoaded":    vBool(true),
+		} {
+			if got, _ := pd.get(key); got != want {
+				t.Fatalf("%s property %s = %#v, want %#v", name, key, got, want)
+			}
 		}
 	}
 }

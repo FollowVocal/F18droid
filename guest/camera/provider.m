@@ -1023,6 +1023,14 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
   fprintf(stderr, "camera-provider create %d\n", err);
   return camera_diag_create_exit(err);
 }
+
+/* 22G100 CMCapture's _sCameraDriverInfo[AppleH13CamIn] dlsym()s this exact name from
+   /System/Library/MediaCapture/H13ISP.mediacapture. Keep ISPCaptureDeviceCreate above
+   as the original entry and forward with the same (allocator, deviceID, out) ABI. */
+int H13ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
+                              CFTypeRef *out) {
+  return ISPCaptureDeviceCreate(alloc, deviceID, out);
+}
 __attribute__((constructor)) static void registerCameraEncoder(void) {
   registerVideoEncoder(kCMVideoCodecType_H264, nil);
 }

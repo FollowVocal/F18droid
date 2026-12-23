@@ -95,7 +95,7 @@ func cameraCmd(args []string) error {
 	if len(module) == 0 {
 		return fmt.Errorf("empty camera provider")
 	}
-	target := filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture")
+	target := filepath.Join(root, "System/Library/MediaCapture/H13ISP.mediacapture")
 	if err = os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 		return err
 	}

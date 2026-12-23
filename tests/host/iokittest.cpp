@@ -470,6 +470,17 @@ int main() {
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
+  Val h13camera = Val::dictOf({
+      {"name", Val("AppleH13CamIn")}, {"class", Val("AppleH13CamIn")}, {"id", Val(9)},
+      {"chain", Val::arrOf({Val("AppleH13CamIn"), Val("IOService")})},
+      {"props", Val::dictOf({
+          {"FirmwareLoaded", Val(true)},
+          {"IOClass", Val("AppleH13CamIn")},
+          {"IOProviderClass", Val("IOResources")},
+          {"IOMatchCategory", Val("AppleH13CamIn")},
+          {"IOUserClientClass", Val("AppleH13CamInUserClient")},
+      })},
+  });
   Val empty = Val::dictOf({
       {"name", Val("empty")}, {"class", Val("IOService")}, {"id", Val(6)},
       {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry")})},
@@ -494,7 +505,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, empty, large, platform})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, h13camera, empty, large, platform})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -535,7 +546,10 @@ int main() {
     if (child == 0) {
       gpu::available = true;
       gpu::excluded = excluded;
-      _exit(ask(2860, 0, cameraClass) == (excluded ? notFound : 0) ? 0 : 1);
+      std::string h13Class;
+      putCStr(h13Class, "AppleH13CamIn");
+      _exit(ask(2860, 0, cameraClass) == (excluded ? notFound : 0) &&
+            ask(2860, 0, h13Class) == (excluded ? notFound : 0) ? 0 : 1);
     }
     int status = 0;
     expect(excluded ? "camera excluded" : "camera accelerated",
@@ -551,6 +565,24 @@ int main() {
   expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
 
   expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
+  {
+    // 22G100 CMCapture's IOServiceMatching("AppleH13CamIn") is an IOProviderClass /
+    // IOClass match on the published service; check both and the retained legacy entry.
+    const std::string h13provider =
+        "<dict><key>IOProviderClass</key><string>AppleH13CamIn</string></dict>";
+    const std::string h13class =
+        "<dict><key>IOClass</key><string>AppleH13CamIn</string></dict>";
+    const std::string h13props =
+        "<dict><key>IOPropertyMatch</key><dict><key>FirmwareLoaded</key><true/></dict></dict>";
+    const std::string wrong =
+        "<dict><key>IOProviderClass</key><string>AppleH16CamIn</string></dict>";
+    expect("AppleH13CamIn provider match", ask(2844, 9, h13provider), 1);
+    expect("AppleH13CamIn class match", ask(2844, 9, h13class), 1);
+    expect("AppleH13CamIn properties match", ask(2844, 9, h13props), 1);
+    expect("AppleH16CamIn does not match H13", ask(2844, 9, wrong), 0);
+    expect("legacy iDroidCamera provider match",
+           ask(2844, 5, "<dict><key>IOProviderClass</key><string>AppleCamera</string></dict>"), 1);
+  }
 
   std::string payload;
   // XNU's IORegistryEntry::copyProperty answers the virtual name

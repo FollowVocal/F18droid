@@ -513,9 +513,9 @@ int add_node(const Value& v, int parent) {
       // accelerator for cameracaptured, announcing the camera makes the
       // service abort repeatedly ("Output can't be nil", #1672).
       const Value* name = c.get("name");
-      if (name && name->s == "iDroidCamera") {
+      if (name && (name->s == "iDroidCamera" || name->s == "AppleH13CamIn")) {
         const Value* cls = c.get("class");
-        if (cls && cls->s == "AppleCamera" &&
+        if (cls && (cls->s == "AppleCamera" || cls->s == "AppleH13CamIn") &&
             (!gpu::present() || gpu::kept_from("cameracaptured"))) continue;
       }
       int ci = add_node(c, idx);

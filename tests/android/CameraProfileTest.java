@@ -11,7 +11,7 @@ import org.json.JSONObject;
 public final class CameraProfileTest {
     public static void main(String[] args) throws Exception {
         File root = Files.createTempDirectory(new File(args[0]).toPath(), "camera").toFile();
-        File provider = new File(root, "System/Library/MediaCapture/ISP.mediacapture");
+        File provider = new File(root, "System/Library/MediaCapture/H13ISP.mediacapture");
         File inventory = new File(root, "inventory.json");
         File tool = new File(root, "fwprep");
         try {

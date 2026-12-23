@@ -341,7 +341,11 @@ def build_apk(args, repo, sdk, work, prep):
     shutil.copy2(args.fwprep, os.path.join(libdir, "libfwprep.so"))
     os.makedirs(os.path.join(payload, "assets", "camera"), exist_ok=True)
     os.makedirs(os.path.join(payload, "assets", "daemons"), exist_ok=True)
-    shutil.copy2(args.isp, os.path.join(payload, "assets", "camera", "ISP.mediacapture"))
+    for stale_camera in ("ISP.mediacapture",):
+        stale_path = os.path.join(payload, "assets", "camera", stale_camera)
+        if os.path.exists(stale_path):
+            os.unlink(stale_path)
+    shutil.copy2(args.isp, os.path.join(payload, "assets", "camera", "H13ISP.mediacapture"))
     shutil.copy2(args.zoom, os.path.join(payload, "assets", "daemons", "idroid-camera-zoom.dylib"))
 
     ndk = os.environ.get("ANDROID_NDK") or os.path.expanduser("~/dev/env/android-sdk/ndk/29.0.14206865")
