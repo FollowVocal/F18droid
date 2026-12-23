@@ -5,7 +5,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -35,6 +42,10 @@ final class AuthorizationStore {
     private final File ios18Dir;
     private final File tokenFile;
     private final File revocationFile;
+    private final File nonceFile;
+    private final File nonceLockFile;
+    private static final String NONCE_HEADER = "# f18droid-used-nonces-v1";
+    private static final Object NONCE_LOCK = new Object();
     private final boolean ownerKeyConfigured;
     private byte[] ownerPublicKey; // null/empty when unconfigured
     private String tokenJson; // memory only
@@ -46,6 +57,8 @@ final class AuthorizationStore {
         this.ios18Dir = ios18Dir;
         this.tokenFile = new File(ios18Dir, "experiment-auth.json");
         this.revocationFile = new File(ios18Dir, "experiment-auth-revoked.json");
+        this.nonceFile = new File(ios18Dir, "experiment-used-nonces.tsv");
+        this.nonceLockFile = new File(ios18Dir, "experiment-used-nonces.lock");
         this.ownerKeyConfigured = ownerKeyConfigured;
         this.ownerPublicKey = ownerPublicKey == null ? null : Arrays.copyOf(ownerPublicKey, ownerPublicKey.length);
         reload();
@@ -74,7 +87,8 @@ final class AuthorizationStore {
         tokenJson = null;
         tokenPresent = false;
         if (ownerPublicKey != null) Arrays.fill(ownerPublicKey, (byte) 0);
-        usedNonces.clear();
+        // Persistent consumed/reserved nonces are intentionally NOT cleared: a
+        // restart or clearMemory must never make a token reusable.
     }
 
     synchronized void deleteTokenFile() {
@@ -84,7 +98,10 @@ final class AuthorizationStore {
 
     synchronized void resetReplayCacheForTest() {
         usedNonces.clear();
+        if (nonceFile.exists()) nonceFile.delete();
     }
+
+    synchronized boolean nonceFilePresent() { return nonceFile.exists(); }
 
     synchronized boolean tokenFileExists() {
         return tokenFile.exists();
@@ -251,21 +268,126 @@ final class AuthorizationStore {
                 return out;
             }
         }
-        if (enforceReplay && usedNonces.contains(t.nonce)) {
-            out.status = "replay_detected";
-            out.detail = "nonce already used";
-            return out;
-        }
         if (profile == null || !profile.isExperimental22G100()) {
             out.status = "experimental_profile_required";
             out.detail = "experimental 22G100 profile required";
             return out;
         }
-        if (enforceReplay) usedNonces.add(t.nonce);
+        if (enforceReplay) {
+            String nr = reserveNonce(t.nonce, generation, kernelSha256);
+            if (nr != null) {
+                out.status = nr;
+                out.detail = nr.equals("replay_detected") ? "nonce already used"
+                        : ("nonce_state_error:" + nr);
+                return out;
+            }
+        }
         out.authorized = true;
         out.status = "authorized";
         out.detail = "authorized";
         return out;
+    }
+
+    /**
+     * Reserve a nonce in the persistent used-nonce file before a Kernel may be
+     * launched. The Kernel changes reserved -> consumed after its own checks.
+     * Any existing record (reserved or consumed) rejects replay. File writes are
+     * locked, fsynced and atomically replaced; corruption fails closed.
+     */
+    private String reserveNonce(String nonce, long generation, String kernelSha256) {
+        if (!ios18Dir.isDirectory() && !ios18Dir.mkdirs()) return "nonce_state_io";
+        synchronized (NONCE_LOCK) {
+        try (FileChannel lockChannel = FileChannel.open(nonceLockFile.toPath(),
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock lock = lockChannel.lock()) {
+            List<String[]> records;
+            try {
+                records = readNonceRecords();
+            } catch (IOException e) {
+                return "nonce_state_corrupt";
+            }
+            for (String[] r : records) {
+                if (r[0].equals(nonce)) return "replay_detected";
+            }
+            records.add(new String[]{nonce, Long.toString(generation), "reserved", kernelSha256});
+            try {
+                writeNonceRecords(records);
+            } catch (IOException e) {
+                return "nonce_state_io";
+            }
+            return null;
+        } catch (IOException e) {
+            return "nonce_state_io";
+        }
+        }
+    }
+
+    private List<String[]> readNonceRecords() throws IOException {
+        List<String[]> out = new ArrayList<String[]>();
+        if (!nonceFile.exists()) return out;
+        if (nonceFile.length() > 262144) throw new IOException("nonce file too large");
+        String text = readLimited(nonceFile, 262144);
+        String[] lines = text.split("\n");
+        if (lines.length == 0 || !NONCE_HEADER.equals(lines[0].trim()))
+            throw new IOException("nonce header");
+        java.util.HashSet<String> seen = new java.util.HashSet<String>();
+        for (int i = 1; i < lines.length; ++i) {
+            String line = lines[i];
+            if (line.isEmpty()) continue;
+            String[] f = line.split("\t", -1);
+            if (f.length != 4) throw new IOException("nonce field count");
+            if (!f[0].startsWith("nonce=") || !f[1].startsWith("generation=")
+                    || !f[2].startsWith("state=") || !f[3].startsWith("kernel_sha256="))
+                throw new IOException("nonce field prefix");
+            String nonce = f[0].substring(6);
+            String gen = f[1].substring(11);
+            String state = f[2].substring(6);
+            String sha = f[3].substring(14);
+            if (nonce.length() < 8 || nonce.length() > 128) throw new IOException("nonce value");
+            for (int j = 0; j < nonce.length(); ++j) {
+                char c = nonce.charAt(j);
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':'))
+                    throw new IOException("nonce charset");
+            }
+            if (!state.equals("reserved") && !state.equals("consumed"))
+                throw new IOException("nonce state");
+            long g;
+            try { g = Long.parseLong(gen); } catch (NumberFormatException e) { throw new IOException("nonce generation"); }
+            if (g <= 0 || sha.length() != 64) throw new IOException("nonce values");
+            for (int j = 0; j < 64; ++j) {
+                char c = sha.charAt(j);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) throw new IOException("nonce sha");
+            }
+            if (!seen.add(nonce)) throw new IOException("duplicate nonce");
+            out.add(new String[]{nonce, gen, state, sha});
+        }
+        return out;
+    }
+
+    private void writeNonceRecords(List<String[]> records) throws IOException {
+        StringBuilder sb = new StringBuilder(NONCE_HEADER).append('\n');
+        for (String[] r : records) {
+            sb.append("nonce=").append(r[0]).append("\tgeneration=").append(r[1])
+                    .append("\tstate=").append(r[2]).append("\tkernel_sha256=").append(r[3]).append('\n');
+        }
+        File tmp = new File(ios18Dir, "experiment-used-nonces.tsv.tmp");
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        try (FileChannel out = FileChannel.open(tmp.toPath(), StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) out.write(buf);
+            out.force(true);
+        }
+        try {
+            Files.move(tmp.toPath(), nonceFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp.toPath(), nonceFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+        try (FileChannel d = FileChannel.open(ios18Dir.toPath(), StandardOpenOption.READ)) {
+            d.force(true);
+        } catch (Exception ignored) { }
     }
 
     /** Kernel hash helper for Host manifest binding and authorization checks. */

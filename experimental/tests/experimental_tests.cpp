@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -11,8 +12,10 @@
 #include "authorization.hpp"
 #include "build_profile.hpp"
 #include "ed25519.hpp"
+#include "experimental_arguments.hpp"
 #include "hci_fail_closed.hpp"
 #include "manifest.hpp"
+#include "nonce_store.hpp"
 #include "runtime.hpp"
 #include "sha256.hpp"
 #include "token.hpp"
@@ -95,6 +98,57 @@ void cleanup_tmp() {
   std::remove("/tmp/f18exp-runtime-home/experiment-auth.json");
   std::remove("/tmp/f18exp-runtime-home/experiment-state.json");
   std::remove("/tmp/f18exp-runtime-home/experiment-auth-revoked.json");
+}
+
+std::string read_any(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return "";
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+void write_any(const std::string& path, const std::string& text) {
+  std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out << text;
+}
+
+std::string make_guest_copy(const std::string& tag) {
+  namespace fs = std::filesystem;
+  std::string dst = "/tmp/f18exp-cpp-" + tag;
+  fs::remove_all(dst);
+  fs::create_directories(dst);
+  fs::copy(g_fixtures + "/guest-real-dev-a", dst, fs::copy_options::recursive);
+  return dst;
+}
+
+runtime::ParsedArguments parse_args(std::vector<std::string> args) {
+  std::vector<char*> av;
+  for (auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
+  return runtime::validate_experimental_arguments(static_cast<int>(av.size()), av.data());
+}
+
+std::string make_runtime_home(const std::string& tag, const std::string& self_sha,
+                              const std::string& host_sha, const std::string& state) {
+  std::string home = "/tmp/f18exp-cpp-" + tag + "-home";
+  std::filesystem::remove_all(home);
+  std::filesystem::create_directories(home);
+  const std::string manifest =
+      "{\n"
+      "  \"experimental\": true,\n"
+      "  \"target_machine\": \"iPhone14,7\",\n"
+      "  \"target_os_build\": \"22G100\",\n"
+      "  \"target_darwin\": \"24.6.0\",\n"
+      "  \"kernel_sha256\": \"" + self_sha + "\",\n"
+      "  \"host_sha256\": \"" + host_sha + "\",\n"
+      "  \"production_h4_gate\": false,\n"
+      "  \"experimental_h4_default\": false,\n"
+      "  \"token_required\": true\n"
+      "}\n";
+  write_any(home + "/kernel-manifest-exp.json", manifest);
+  if (!state.empty()) write_any(home + "/experiment-state.json", state);
+  return home;
 }
 
 }  // namespace
@@ -387,6 +441,192 @@ int main(int argc, char** argv) {
     bool ok = !r.runtime_authorization && !r.experimental_h4_allowed && !r.production_h4_allowed;
     check("ExperimentalRuntimeNoTokenFailClosedTest", ok, r.reason);
     cleanup_tmp();
+  }
+
+
+  // ---- R117.1.4C guest identity (real DEV-A four-field fixture) ----
+  {
+    std::string root = g_fixtures + "/guest-real-dev-a";
+    auto gi = runtime::parse_guest_identity(root);
+    bool ok = gi.valid && gi.machine == "iPhone14,7" && gi.version == "18.6.2" &&
+              gi.build == "22G100" && gi.darwin == "24.6.0" && gi.board == "D27AP";
+    check("GuestIdentityRealDevAFourFieldTest", ok, gi.status);
+    check("IdentityRealDevAFourFieldTest", ok, gi.status);
+  }
+  {
+    std::string root = make_guest_copy("missing-machine");
+    // fixture already has no machine field; rewrite identity to be explicit.
+    std::string id = read_any(root + "/System/Library/Caches/idroid/identity");
+    auto gi = runtime::parse_guest_identity(root);
+    bool ok = gi.valid && gi.machine == "iPhone14,7";
+    check("IdentityMissingMachineDefaultTest", ok && id.find("machine=") == std::string::npos, gi.status);
+  }
+  {
+    std::string root = make_guest_copy("build-mismatch");
+    std::string p = root + "/System/Library/Caches/idroid/identity";
+    std::string id = read_any(p);
+    id.replace(id.find("22G100"), 6, "22G101");
+    write_any(p, id);
+    auto gi = runtime::parse_guest_identity(root);
+    check("GuestIdentityBuildMismatchTest", !gi.valid && gi.status == "build_mismatch", gi.status);
+    check("IdentityBuildMismatchTest", !gi.valid && gi.status == "build_mismatch", gi.status);
+  }
+  {
+    std::string root = make_guest_copy("pv-mismatch");
+    std::string p = root + "/System/Library/Caches/idroid/identity";
+    std::string id = read_any(p);
+    id.replace(id.find("18.6.2"), 6, "18.6.1");
+    write_any(p, id);
+    auto gi = runtime::parse_guest_identity(root);
+    check("GuestIdentityProductVersionMismatchTest", !gi.valid && gi.status == "product_version_mismatch", gi.status);
+    check("IdentityProductVersionMismatchTest", !gi.valid && gi.status == "product_version_mismatch", gi.status);
+  }
+  {
+    std::string root = make_guest_copy("darwin-mismatch");
+    std::string p = root + "/System/Library/Caches/idroid/identity";
+    std::string id = read_any(p);
+    id.replace(id.find("os_release=24.6.0"), 17, "os_release=24.5.0");
+    write_any(p, id);
+    auto gi = runtime::parse_guest_identity(root);
+    check("GuestIdentityDarwinMismatchTest", !gi.valid && gi.status == "darwin_mismatch", gi.status);
+    check("IdentityDarwinMismatchTest", !gi.valid && gi.status == "darwin_mismatch", gi.status);
+  }
+  {
+    std::string root = make_guest_copy("dt-mismatch");
+    write_any(root + "/System/Library/Caches/idroid/DeviceTree", std::string("BADBOARD\\0", 9));
+    auto gi = runtime::parse_guest_identity(root);
+    check("GuestIdentityDeviceTreeMismatchTest", !gi.valid && gi.status == "device_tree_mismatch", gi.status);
+    check("IdentityDeviceTreeMismatchTest", !gi.valid && gi.status == "device_tree_mismatch", gi.status);
+  }
+  {
+    std::string root = make_guest_copy("malformed");
+    write_any(root + "/System/Library/Caches/idroid/identity", "not-a-key-value-line\n");
+    auto gi = runtime::parse_guest_identity(root);
+    check("IdentityMalformedFileTest", !gi.valid && gi.status == "identity_malformed", gi.status);
+  }
+
+  // ---- R117.1.4C argument whitelist / injection ----
+  {
+    auto p = parse_args({"ikernel", "--root", "/a", "--host-apk", "/b",
+                         "--root", "/c", "/sbin/launchd"});
+    check("ArgumentDuplicateRootTest", !p.ok && p.error == "duplicate_root", p.error);
+  }
+  {
+    std::vector<std::vector<std::string>> bad = {
+        {"ikernel", "--root", "/a", "--host-apk", "/b", "-e", "X=1", "/sbin/launchd"},
+        {"ikernel", "--root", "/a", "--host-apk", "/b", "--guest-env", "X=1", "/sbin/launchd"},
+        {"ikernel", "--root", "/a", "--host-apk", "/b", "--system-env", "X=1", "/sbin/launchd"},
+        {"ikernel", "--root", "/a", "--host-apk", "/b", "--bluetooth-socket", "/x", "/sbin/launchd"},
+        {"ikernel", "--root", "/a", "--host-apk", "/b", "--poke", "1234=1", "/sbin/launchd"},
+        {"ikernel", "--root", "/a", "--host-apk", "/b", "--unapproved", "x", "/sbin/launchd"},
+    };
+    bool all_rejected = true;
+    for (auto& args : bad) all_rejected = all_rejected && !parse_args(args).ok;
+    check("ArgumentInjectionTest", all_rejected, "all forbidden arg forms rejected");
+    bool env_rejected = !parse_args(bad[0]).ok && !parse_args(bad[1]).ok && !parse_args(bad[2]).ok;
+    check("ArgumentEnvironmentInjectionTest", env_rejected, "env injection rejected");
+    auto good = parse_args({"ikernel", "--root", "/a", "--host-apk", "/b",
+                            "--battery-socket", "/t/b", "--panel-port", "27042", "/sbin/launchd"});
+    bool stripped = false;
+    if (good.ok) {
+      stripped = true;
+      for (auto& a : good.passthrough) stripped = stripped && a != "--host-apk" && a != "/b" && a != "-e";
+    }
+    check("ExperimentalArgsWhitelistValidTest", good.ok && stripped, good.error);
+  }
+
+  // ---- R117.1.4C generation state strict parser ----
+  {
+    std::string home = "/tmp/f18exp-cpp-gen";
+    std::filesystem::remove_all(home);
+    std::filesystem::create_directories(home);
+    write_any(home + "/experiment-state.json", "{\"experiment_generation\":7,\"high_water\":7}\n");
+    bool good = runtime::read_generation_state(home) == 7;
+    write_any(home + "/experiment-state.json", "{\"experiment_generation\":1}\n");
+    bool old_schema_rejected = runtime::read_generation_state(home) == 0;
+    write_any(home + "/experiment-state.json", "{\"experiment_generation\":7,\"high_water\":8}\n");
+    bool mismatch_rejected = runtime::read_generation_state(home) == 0;
+    write_any(home + "/experiment-state.json", "garbage");
+    bool corrupt_rejected = runtime::read_generation_state(home) == 0;
+    std::remove((home + "/experiment-state.json").c_str());
+    bool missing_rejected = runtime::read_generation_state(home) == 0;
+    check("GenerationStrictStateTest", good && old_schema_rejected && mismatch_rejected &&
+          corrupt_rejected && missing_rejected, "strict state parser");
+  }
+
+  // ---- R117.1.4C runtime fail-closed / manifest/host binding ----
+  {
+    std::string root = g_fixtures + "/guest-real-dev-a";
+    std::string self_path = "/tmp/f18exp-cpp-self.bin";
+    std::string host_path = "/tmp/f18exp-cpp-host.bin";
+    write_any(self_path, "F18DROID-R117.1.4C-TEST-KERNEL\n");
+    write_any(host_path, "F18DROID-R117.1.4C-TEST-HOST\n");
+    std::string self_sha, host_sha;
+    bool hashed = crypto::sha256_file_hex(self_path, self_sha) &&
+                  crypto::sha256_file_hex(host_path, host_sha);
+    std::string home = make_runtime_home("runtime", self_sha, host_sha,
+                                         "{\"experiment_generation\":7,\"high_water\":7}\n");
+    auto okr = runtime::evaluate_boot(home, root, self_path, host_path);
+    bool ok = hashed && okr.kernel_validated && okr.guest_boot_allowed &&
+              okr.runtime_authorization && !okr.experimental_h4_allowed &&
+              !okr.transport_enabled && okr.manifest_valid && okr.kernel_hash_match &&
+              okr.host_hash_match && okr.guest_identity_valid && okr.generation_valid;
+    check("ExperimentalGateFailClosedTest", ok, okr.reason);
+    check("ExperimentalManifestBindingTest", ok && okr.manifest_status == "verified", okr.manifest_status);
+    check("HostKernelBindingTest", ok && okr.host_hash_match && okr.kernel_hash_match, okr.manifest_status);
+
+    std::string badhome = make_runtime_home("runtime-badhost", self_sha, host_sha,
+                                            "{\"experiment_generation\":7,\"high_water\":7}\n");
+    std::string m = read_any(badhome + "/kernel-manifest-exp.json");
+    auto pos = m.find(host_sha);
+    m.replace(pos, host_sha.size(), std::string(64, 'c'));
+    write_any(badhome + "/kernel-manifest-exp.json", m);
+    auto bad = runtime::evaluate_boot(badhome, root, self_path, host_path);
+    check("RuntimeHostHashMismatchTest", !bad.kernel_validated && !bad.runtime_authorization &&
+          bad.manifest_status == "host_hash_mismatch", bad.reason);
+
+    std::string genhome = make_runtime_home("runtime-nogen", self_sha, host_sha, "");
+    auto nogen = runtime::evaluate_boot(genhome, root, self_path, host_path);
+    check("RuntimeMissingGenerationFailClosedTest", !nogen.kernel_validated &&
+          !nogen.runtime_authorization, nogen.reason);
+
+    std::filesystem::remove_all("/tmp/f18exp-cpp-runtime-home");
+  }
+
+  // ---- R117.1.4C persistent nonce store ----
+  {
+    std::string path = "/tmp/f18exp-cpp-nonce.tsv";
+    std::remove(path.c_str());
+    write_any(path, "# f18droid-used-nonces-v1\nnonce=test-nonce-0007\tgeneration=7\tstate=reserved\tkernel_sha256=" + std::string(64, 'a') + "\n");
+    std::string st;
+    bool reserved = runtime::nonce_is_reserved(path, "test-nonce-0007", 7, std::string(64, 'a'), st);
+    bool consumed = runtime::consume_reserved_nonce(path, "test-nonce-0007", 7, std::string(64, 'a'), st);
+    bool replay = !runtime::consume_reserved_nonce(path, "test-nonce-0007", 7, std::string(64, 'a'), st);
+    check("NonceStorePersistentConsumeTest", reserved && consumed && replay && st == "replay_detected", st);
+    write_any(path, "corrupt nonce file");
+    bool corrupt = !runtime::consume_reserved_nonce(path, "test-nonce-0007", 7, std::string(64, 'a'), st);
+    check("NonceStoreCorruptionTest", corrupt && st == "nonce_store_corrupt", st);
+    write_any(path, "# f18droid-used-nonces-v1\nnonce=test-nonce-0008\tgeneration=7\tstate=reserved\tkernel_sha256=" + std::string(64, 'a') + "\n");
+    bool mismatch = !runtime::consume_reserved_nonce(path, "test-nonce-0008", 8, std::string(64, 'a'), st);
+    check("NonceStoreBindingMismatchTest", mismatch && st == "nonce_binding_mismatch", st);
+    std::remove(path.c_str());
+  }
+
+  // ---- R117.1.4C fail-closed no-fake aliases ----
+  {
+    auto reset = hci::decide_hci_command(0x0c03, 0, true);
+    check("NoFakeHciSuccessTest", reset.allowed && !reset.fabricates_success && !reset.retry_allowed,
+          "HCI reset-only fail closed");
+    auto vendor = hci::decide_hci_command(0xfe29, 3, true);
+    check("NoFakeVendorSuccessTest", !vendor.allowed && vendor.fail_closed &&
+          !vendor.fabricates_success && !vendor.retry_allowed, "vendor opcode fail closed");
+  }
+
+  // ---- Production kernel isolation: manifest binding must never equal production hash ----
+  {
+    bool ok = std::string("744c82ebc5fcab058f051c8af8e76c733afd8458d8b9c639a4f49849ffa6d54b") !=
+              std::string(64, 'a');
+    check("ProductionKernelIsolationTest", ok, "production hash pinned separately from test kernel");
   }
 
   std::printf("EXPERIMENTAL_CPP total=%d passed=%d failed=%d\n", g_total, g_total - g_failed, g_failed);

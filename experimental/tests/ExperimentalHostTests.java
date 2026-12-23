@@ -61,7 +61,7 @@ public final class ExperimentalHostTests {
         write(new File(home, "experiment-auth.json"), read(new File(fixtures, tokenFixture)));
         write(new File(home, "kernel-manifest-exp.json"), read(new File(fixtures, manifestFixture)));
         write(new File(home, "experiment-state.json"),
-                "{\"experiment_generation\":" + priorGeneration + "}\n");
+                "{\"experiment_generation\":" + priorGeneration + ",\"high_water\":" + priorGeneration + "}\n");
     }
 
     private static final String MACHINE = "iPhone14,7";
@@ -174,7 +174,7 @@ public final class ExperimentalHostTests {
             ExperimentSessionManager.BeginResult r = m.beginSession("sess-gen", "22G100",
                     MACHINE, BUILD, DARWIN, KERNEL_SHA, HOST_SHA,
                     read(new File(fixtures, "manifest_exp.json")), NOW);
-            write(new File(home, "experiment-state.json"), "{\"experiment_generation\":8}\n");
+            write(new File(home, "experiment-state.json"), "{\"experiment_generation\":8,\"high_water\":8}\n");
             boolean refreshed = m.refresh(NOW);
             check("ExperimentalSessionGenerationDriftTest",
                     r.authorized && !refreshed && !m.active() && "generation_mismatch".equals(m.transport().stopReason()),

@@ -1,0 +1,4 @@
+os_version=18.6.2
+os_build=22G100
+os_release=24.6.0
+kern_version=Darwin Kernel Version 24.6.0: Thu Sep 11 22:28:15 PDT 2025; root:xnu-12377.2.5~1/RELEASE_ARM64_T8122

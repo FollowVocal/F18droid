@@ -16,6 +16,7 @@ final class ExperimentSessionManager {
         String detail = "";
         String sessionId = "";
         long generation;
+        boolean h4Authorized;
     }
 
     private final File ios18Dir;
@@ -119,12 +120,18 @@ final class ExperimentSessionManager {
 
         boolean opened = transport.connect(gate, generation, currentGenerationSafe());
         if (!opened) {
-            res.status = "transport_closed_fail_closed";
-            res.detail = "no hardware transport path in experimental build";
+            // R117.1.4C: a granted experimental token permits only the restricted
+            // Experimental Kernel/Guest path while real H4 transport stays closed.
+            // This is NOT H4 authorization; active/H4 remains false.
+            active = false;
+            res.authorized = true;
+            res.h4Authorized = false;
+            res.status = "authorized_restricted_guest_h4_closed";
+            res.detail = "token admitted kernel path; real H4 transport remains closed";
             gate.close("transport_unavailable");
             store.clearMemory();
             try {
-                logs.writeHost("transport_denied", gate.status(), transport.state(), "none",
+                logs.writeHost("restricted_guest_h4_closed", gate.status(), transport.state(), "none",
                         "transport_unavailable");
                 logs.writeStopped("transport_unavailable", true, false);
             } catch (IOException ignored) { }
@@ -132,6 +139,7 @@ final class ExperimentSessionManager {
         }
         active = true;
         res.authorized = true;
+        res.h4Authorized = true;
         res.status = "authorized";
         res.detail = "experimental session active";
         try {

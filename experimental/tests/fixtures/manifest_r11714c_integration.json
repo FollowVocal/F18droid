@@ -1,0 +1,11 @@
+{
+  "experimental": true,
+  "target_machine": "iPhone14,7",
+  "target_os_build": "22G100",
+  "target_darwin": "24.6.0",
+  "kernel_sha256": "bfa2a6181e2b178dfd53bcddfafdcdd351ad4f203fc02e2e206a18261c4faca9",
+  "host_sha256": "03e79a09cd6a6eac70456547402a74b90879f3dade21003c8265569ba312c85e",
+  "production_h4_gate": false,
+  "experimental_h4_default": false,
+  "token_required": true
+}

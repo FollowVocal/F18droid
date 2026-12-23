@@ -28,6 +28,8 @@ final class Kernel {
     static volatile int panelPort = PanelLink.PORT;
     static volatile BootStats stats;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static volatile HostRuntimeHash.ProcessIdentity managedExperimental;
+    private static volatile File managedExperimentalRecord;
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
@@ -80,7 +82,7 @@ final class Kernel {
         plan.alreadyRunning = Kernel::panelAnswers;
         plan.beforePrepare = () -> {
             synchronized (bootLock) {
-                killAll();  // what is left of a boot that no longer serves the panel
+                killAll(home);  // what is left of a boot that no longer serves the panel
                 ++generation;  // a watcher of the last boot's end belongs to that one, not this
             }
             BootStats b = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
@@ -114,6 +116,21 @@ final class Kernel {
      * never reached on a guard failure.
      */
     private static void launchKernel(Context c, File home, BootStats boot, boolean camera) throws IOException {
+        // R117.1.4C real boot integration: selection runs on every boot before any
+        // ikernel.args / ikernel.run is read. No experiment token => production.
+        ExperimentalIntegrationController.Outcome selection =
+                ExperimentalIntegrationController.evaluate(experimentalRequest(c, home));
+        if (selection.decision == KernelSelectionPolicy.Decision.BLOCKED) {
+            throw new IOException("kernel selection blocked: " + selection.reason);
+        }
+        if (selection.decision == KernelSelectionPolicy.Decision.RUN_EXPERIMENTAL_22G100) {
+            launchExperimentalKernel(c, home, boot, selection);
+            return;
+        }
+        if (selection.experimentalRejected) {
+            Log.w(TAG, "experimental kernel rejected (" + selection.reason
+                    + "); using verified production kernel");
+        }
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
@@ -218,6 +235,133 @@ final class Kernel {
         } catch (IOException e) {
             throw e;
         }
+    }
+
+    private static String signerCertSha256(Context c) {
+        try {
+            android.content.pm.PackageInfo pi = c.getPackageManager().getPackageInfo(
+                    c.getPackageName(), android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+            byte[] cert = null;
+            if (android.os.Build.VERSION.SDK_INT >= 28 && pi.signingInfo != null) {
+                android.content.pm.Signature[] arr = pi.signingInfo.getApkContentsSigners();
+                if (arr != null && arr.length > 0) cert = arr[0].toByteArray();
+            }
+            if (cert == null && pi.signatures != null && pi.signatures.length > 0)
+                cert = pi.signatures[0].toByteArray();
+            return cert == null ? "" : HostRuntimeHash.sha256Hex(cert);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static ExperimentalIntegrationController.Request experimentalRequest(Context c, File home) {
+        ExperimentalIntegrationController.Request r = new ExperimentalIntegrationController.Request();
+        r.ios18Dir = home;
+        r.guestRoot = new File(home, "root");
+        r.hostApk = new File(c.getApplicationInfo().sourceDir);
+        String libDir = c.getApplicationInfo().nativeLibraryDir;
+        r.productionKernel = new File(libDir, "libikernel.so");
+        r.experimentalKernel = new File(libDir, "libikernel_exp22g100.so");
+        r.packageName = c.getPackageName();
+        r.versionName = "";
+        r.versionCode = -1;
+        try {
+            android.content.pm.PackageInfo pi = c.getPackageManager().getPackageInfo(
+                    c.getPackageName(), 0);
+            r.versionCode = (int) pi.versionCode;
+            r.versionName = pi.versionName == null ? "" : pi.versionName;
+        } catch (Exception ignored) { }
+        r.signerCertSha256 = signerCertSha256(c);
+        r.ownerKeyConfigured = ApprovedBuildHashes.OWNER_KEY_CONFIGURED;
+        r.ownerPublicKey = null;
+        r.nowEpochSeconds = System.currentTimeMillis() / 1000L;
+        r.sessionId = "app-" + r.nowEpochSeconds;
+        r.procRoot = new File("/proc");
+        return r;
+    }
+
+    /**
+     * Runs the independent Experimental22G100 binary with fixed, whitelisted
+     * args only. It never reads ikernel.args / ikernel.run and never passes
+     * -e, --system-env, --guest-env or --bluetooth-socket. Post-start process
+     * identity (/proc/pid/exe, uid, starttime, SHA-256) must match.
+     */
+    private static void launchExperimentalKernel(Context c, File home, BootStats boot,
+                                                 ExperimentalIntegrationController.Outcome sel)
+            throws IOException {
+        String libDir = c.getApplicationInfo().nativeLibraryDir;
+        String exp = libDir + "/libikernel_exp22g100.so";
+        int port = freePorts();
+        java.util.List<String> cmd = new java.util.ArrayList<>();
+        cmd.add(exp);
+        cmd.add("--root");
+        cmd.add(new File(home, "root").getPath());
+        cmd.add("--battery-socket");
+        cmd.add(BatteryLink.socketPath(c).getPath());
+        cmd.add("--torch-socket");
+        cmd.add(TorchLink.socketPath(c).getPath());
+        cmd.add("--wifi-socket");
+        cmd.add(WifiLink.socketPath(c).getPath());
+        cmd.add("--panel-port");
+        cmd.add(String.valueOf(port));
+        cmd.add("--host-apk");
+        cmd.add(c.getApplicationInfo().sourceDir);
+        cmd.add("/sbin/launchd");
+        File ended = new File(home, "ikernel.reboot");
+        ended.delete();
+        final int thisBoot = generation;
+        Process p = new ProcessBuilder(cmd)
+                .directory(home)
+                .redirectErrorStream(true)
+                .redirectOutput(new File(home, "ikernel.log"))
+                .start();
+        try {
+            int launchedPid = processPid(p);
+        HostRuntimeHash.ProcessIdentity id = HostRuntimeHash.capture(launchedPid, new File("/proc"));
+            String expectedExe = new File(exp).getCanonicalPath();
+            if (!id.sha256.equals(sel.experimentalKernelSha)
+                    || !expectedExe.equals(id.realPath)) {
+                p.destroyForcibly();
+                throw new IOException("experimental process identity mismatch");
+            }
+            File record = new File(home, "experiment-process.record");
+            HostRuntimeHash.writeProcessRecord(record, id);
+            managedExperimental = id;
+            managedExperimentalRecord = record;
+            synchronized (boot) {
+                boot.launched = android.os.SystemClock.elapsedRealtime();
+                boot.child = p;
+                boot.gpu = false;
+                boot.serviceGpu = false;
+            }
+            process = p;
+            ExitReport.watch(c, p);
+            panelPort = port;
+            savePort(c, port);
+            Log.i(TAG, "booted experimental: " + exp + " sha256=" + id.sha256);
+            watchEnd(c.getApplicationContext(), p, ended, thisBoot);
+        } catch (IOException e) {
+            try { p.destroyForcibly(); } catch (Exception ignored) { }
+            throw e;
+        }
+    }
+
+    private static void killManagedExperimental(File home) {
+        File rec = home != null ? new File(home, "experiment-process.record") : managedExperimentalRecord;
+        HostRuntimeHash.ProcessIdentity id = rec != null && rec.isFile()
+                ? HostRuntimeHash.readProcessRecord(rec) : managedExperimental;
+        if (id != null && HostRuntimeHash.verify(id, new File("/proc"))) {
+            android.os.Process.killProcess((int) id.pid);
+            long deadline = android.os.SystemClock.uptimeMillis() + 3000;
+            while (new File("/proc/" + id.pid).exists()
+                    && android.os.SystemClock.uptimeMillis() < deadline) {
+                try { Thread.sleep(50); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt(); break;
+                }
+            }
+        }
+        managedExperimental = null;
+        if (rec != null && rec.exists()) rec.delete();
     }
 
     private static State bootGuardFailed(Context c, BootStats boot, String detail) {
@@ -326,7 +470,7 @@ final class Kernel {
         if (process == null) panelPort = savedPort(c);
         BackgroundService.stop();
         ExitReport.finish();
-        killAll();
+        killAll(home(c));
         stats = null;
         process = null;
         // The processes are ending, not ended: until the old system's panel link is gone a
@@ -439,7 +583,7 @@ final class Kernel {
         BackgroundService.stop();
         ExitReport.finish();
         TorchLink.turnOff();
-        killAll();
+        killAll(managedExperimentalRecord != null ? managedExperimentalRecord.getParentFile() : null);
         stats = null;
         process = null;
     }
@@ -559,7 +703,8 @@ final class Kernel {
      * this one did (seconds of stalls on a driver whose creates are slow). A host that has not
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
-    private static void killAll() {
+    private static void killAll(File home) {
+        killManagedExperimental(home);
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
@@ -633,4 +778,14 @@ final class Kernel {
      * time still reaches the last write.
      */
     private static final long HOST_EXIT_MS = 3000;
+
+    /** API 26 android.os.Process pid(), accessed reflectively so --release 8 builds. */
+    private static int processPid(Process p) throws IOException {
+        try {
+            Object r = Process.class.getMethod("pid").invoke(p);
+            return ((Integer) r).intValue();
+        } catch (Exception e) {
+            throw new IOException("process pid unavailable: " + e);
+        }
+    }
 }

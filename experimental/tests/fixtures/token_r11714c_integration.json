@@ -1,0 +1,22 @@
+{
+  "payload": {
+    "version": 1,
+    "purpose": "22G100_H4_MINIMAL_BRINGUP",
+    "machine": "iPhone14,7",
+    "os_build": "22G100",
+    "darwin": "24.6.0",
+    "kernel_build_sha256": "bfa2a6181e2b178dfd53bcddfafdcdd351ad4f203fc02e2e206a18261c4faca9",
+    "experiment_generation": 7,
+    "serial": 4242,
+    "nonce": "test-nonce-0007",
+    "issued_at": "2026-12-20T00:00:00Z",
+    "not_before": "2026-12-20T00:00:00Z",
+    "expires_at": "2027-01-20T00:00:00Z",
+    "permissions": [
+      "H4_BRINGUP",
+      "HCI_RESET_ONLY",
+      "RECORD_LOGS"
+    ]
+  },
+  "signature": "NT5JBI0J3izgXaowJZ4BEDHqKg5h91tJEzTvWxCH8cLUTmL4TXy5/wWuGwjkra3m6H9aKI7ez35Snif6UXEEBg=="
+}
