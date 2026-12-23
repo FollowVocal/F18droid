@@ -76,7 +76,7 @@ func usage() {
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
-       fwprep camera ROOT PROVIDER CAPABILITIES.json
+       fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [-device MODEL] [DEVICETREE]
        fwprep verify -root DIR [-device MODEL]

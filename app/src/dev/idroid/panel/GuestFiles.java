@@ -86,16 +86,12 @@ final class GuestFiles {
         camera(c, root);
     }
 
-    private static void camera(Context c, File root) {
-        File staging = new File(c.getFilesDir(), "camera-provider");
-        if (copy(c, "assets/camera/", staging) == 0) return;
-        File log = cameraLog(c);
-        String logPath = displayPath(c, log);
-        try {
-            // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
-            org.json.JSONObject lenses = CameraLink.capabilities(c);
-            File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
-            android.util.AtomicFile file = new android.util.AtomicFile(inventory);
+    // A transient Camera2 failure leaves the installed ISP usable. Rebuild its profile
+    // with the last lens inventory so a microphone setting change still takes effect.
+    static ProcessBuilder cameraCommand(File fwprep, File root, File provider, File inventory,
+                                        org.json.JSONObject lenses, boolean microphone) throws IOException {
+        android.util.AtomicFile file = new android.util.AtomicFile(inventory);
+        if (lenses != null && lenses.length() != 0) {
             FileOutputStream out = file.startWrite();
             try {
                 out.write(lenses.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -104,12 +100,35 @@ final class GuestFiles {
                 file.failWrite(out);
                 throw e;
             }
-            if (lenses.length() == 0) return;
-            File fwprep = fwprepBinary(c);
-            Process p = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
-                    new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
-                    .redirectErrorStream(true)
-                    .redirectOutput(log).start();
+        } else if (!new File(root, "System/Library/MediaCapture/ISP.mediacapture").isFile()
+                || !inventory.isFile()) {
+            return null;
+        }
+        ProcessBuilder camera = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
+                provider.getPath(), inventory.getPath());
+        if (microphone) camera.command().add("-microphone");
+        return camera;
+    }
+
+    private static void camera(Context c, File root) {
+        File staging = new File(c.getFilesDir(), "camera-provider");
+        if (copy(c, "assets/camera/", staging) == 0) return;
+        File log = cameraLog(c);
+        String logPath = displayPath(c, log);
+        org.json.JSONObject lenses = null;
+        try {
+            lenses = CameraLink.capabilities(c);
+        } catch (android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
+            Log.w(TAG, "cannot refresh camera inventory (see " + logPath + ")", e);
+        }
+        try {
+            // R0200 has no Android microphone input bridge (no MicLink): keep the firmware's
+            // microphone device out of the profile so video capture does not stall at audio startup.
+            ProcessBuilder camera = cameraCommand(fwprepBinary(c), root,
+                    new File(staging, "ISP.mediacapture"), new File(c.getFilesDir(), "camera-capabilities.json"),
+                    lenses, false);
+            if (camera == null) return;
+            Process p = camera.redirectErrorStream(true).redirectOutput(log).start();
             if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
                 Log.w(TAG, "camera preparation timed out (see " + logPath + ")");
                 String term = BootGuard.terminate(p);
@@ -117,7 +136,7 @@ final class GuestFiles {
             } else if (p.exitValue() != 0) {
                 Log.w(TAG, "camera preparation failed (see " + logPath + ")");
             }
-        } catch (IOException | android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
+        } catch (IOException | SecurityException e) {
             Log.w(TAG, "cannot prepare camera (see " + logPath + ")", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
