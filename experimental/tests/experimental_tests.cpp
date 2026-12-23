@@ -535,6 +535,40 @@ int main(int argc, char** argv) {
     check("ExperimentalArgsWhitelistValidTest", good.ok && stripped, good.error);
   }
 
+  // ---- R117.1.4G approved GPU Core Animation --system-env pass-through ----
+  {
+    auto gpu = parse_args({"ikernel", "--root", "/a", "--host-apk", "/b",
+                           "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+                           "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
+                           "--system-env", "RB_DISABLE_GPU=1",
+                           "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
+                           "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
+                           "--gpu", "/gpu.sock", "/sbin/launchd"});
+    int env_pairs = 0;
+    bool has_gpu_socket = false;
+    if (gpu.ok) {
+      for (size_t k = 0; k + 1 < gpu.passthrough.size(); ++k) {
+        if (gpu.passthrough[k] == "--system-env") ++env_pairs;
+        if (gpu.passthrough[k] == "--gpu") has_gpu_socket = true;
+      }
+    }
+    check("ExperimentalGpuSystemEnvApprovedTest",
+          gpu.ok && env_pairs == 5 && has_gpu_socket, gpu.error);
+    auto bad = parse_args({"ikernel", "--root", "/a", "--host-apk", "/b",
+                           "--system-env", "DYLD_INSERT_LIBRARIES=/x", "/sbin/launchd"});
+    check("ExperimentalGpuSystemEnvUnknownRejectTest",
+          !bad.ok && bad.error == "forbidden_argument:--system-env", bad.error);
+    auto dup = parse_args({"ikernel", "--root", "/a", "--host-apk", "/b",
+                           "--system-env", "RB_DISABLE_GPU=1",
+                           "--system-env", "RB_DISABLE_GPU=1", "/sbin/launchd"});
+    check("ExperimentalGpuSystemEnvDuplicateRejectTest",
+          !dup.ok && dup.error == "duplicate_system_env", dup.error);
+    auto missing = parse_args({"ikernel", "--root", "/a", "--host-apk", "/b",
+                               "--system-env"});
+    check("ExperimentalGpuSystemEnvMissingValueRejectTest",
+          !missing.ok && missing.error == "missing_value:--system-env", missing.error);
+  }
+
   // ---- R117.1.4C generation state strict parser ----
   {
     std::string home = "/tmp/f18exp-cpp-gen";

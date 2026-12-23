@@ -10,6 +10,27 @@ bool is_value_option(const std::string& s) {
          s == "--refresh" || s == "--gpu" || s == "--gpu-not" || s == "--gpu-only" ||
          s == "--scratch" || s == "--log";
 }
+
+// R117.1.4G: the only --system-env values the Experimental Guest may receive
+// are the fixed Core Animation / RenderBox GPU flags emitted by Gpu.start().
+// Production main.cpp receives them unchanged; arbitrary environment injection
+// (including -e / --guest-env and unknown --system-env values) stays rejected.
+bool approved_gpu_system_env(const std::string& s, int* slot) {
+  static const char* const kApproved[] = {
+      "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+      "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
+      "RB_DISABLE_GPU=1",
+      "CA_DISABLE_COMPUTE_BLUR=1",
+      "CA_DISABLE_BACKDROP_COMPUTE=1",
+  };
+  for (int i = 0; i < 5; ++i) {
+    if (s == kApproved[i]) {
+      if (slot) *slot = i;
+      return true;
+    }
+  }
+  return false;
+}
 }  // namespace
 
 ParsedArguments validate_experimental_arguments(int argc, char** argv) {
@@ -17,11 +38,33 @@ ParsedArguments validate_experimental_arguments(int argc, char** argv) {
   if (argc < 1 || !argv) { out.error = "argv_missing"; return out; }
   out.passthrough.emplace_back(argv[0]);
   int roots = 0, host = 0;
+  bool seen_system_env[5] = {false, false, false, false, false};
   int i = 1;
   while (i < argc) {
     std::string a = argv[i] ? argv[i] : "";
     if (a.empty() || a[0] != '-') break;
-    if (a == "-e" || a == "--guest-env" || a == "--system-env" ||
+    if (a == "--system-env") {
+      if (i + 1 >= argc || !argv[i + 1]) {
+        out.error = "missing_value:" + a;
+        return out;
+      }
+      std::string v = argv[i + 1];
+      int slot = -1;
+      if (!approved_gpu_system_env(v, &slot)) {
+        out.error = "forbidden_argument:--system-env";
+        return out;
+      }
+      if (seen_system_env[slot]) {
+        out.error = "duplicate_system_env";
+        return out;
+      }
+      seen_system_env[slot] = true;
+      out.passthrough.push_back(a);
+      out.passthrough.push_back(v);
+      i += 2;
+      continue;
+    }
+    if (a == "-e" || a == "--guest-env" ||
         a == "--bluetooth-socket" || a == "--probe" || a == "--probe-after" ||
         a == "--poke" || a == "--pid") {
       out.error = "forbidden_argument:" + a;

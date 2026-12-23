@@ -387,9 +387,44 @@ final class Kernel {
     /**
      * Runs the independent Experimental22G100 binary with fixed, whitelisted
      * args only. It never reads ikernel.args / ikernel.run and never passes
-     * -e, --system-env, --guest-env or --bluetooth-socket. Post-start process
+     * -e, --guest-env or --bluetooth-socket. The five fixed GPU/Core Animation
+     * --system-env values emitted by Gpu.start() are passed through after an
+     * exact allowlist check; unknown values are dropped. Post-start process
      * identity (/proc/pid/exe, uid, starttime, SHA-256) must match.
      */
+    private static final java.util.Set<String> EXPERIMENTAL_GPU_SYSTEM_ENV =
+            new java.util.HashSet<String>(java.util.Arrays.asList(
+                    "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+                    "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
+                    "RB_DISABLE_GPU=1",
+                    "CA_DISABLE_COMPUTE_BLUR=1",
+                    "CA_DISABLE_BACKDROP_COMPUTE=1"));
+
+    /** R117.1.4G: keep only approved GPU --system-env pairs from Gpu.start(). */
+    static java.util.List<String> experimentalGpuOptions(java.util.List<String> gpu) {
+        java.util.List<String> out = new java.util.ArrayList<String>();
+        for (int i = 0; i < gpu.size(); i++) {
+            String a = gpu.get(i);
+            if ("--system-env".equals(a)) {
+                if (i + 1 < gpu.size()
+                        && EXPERIMENTAL_GPU_SYSTEM_ENV.contains(gpu.get(i + 1))) {
+                    out.add(a);
+                    out.add(gpu.get(++i));
+                } else if (i + 1 < gpu.size() && !gpu.get(i + 1).startsWith("--")) {
+                    i++;
+                }
+                continue;
+            }
+            if ("--bluetooth-socket".equals(a) || "-e".equals(a)
+                    || "--guest-env".equals(a)) {
+                if (i + 1 < gpu.size() && !gpu.get(i + 1).startsWith("--")) i++;
+                continue;
+            }
+            out.add(a);
+        }
+        return out;
+    }
+
     private static void launchExperimentalKernel(Context c, File home, File runHome, File guestRoot,
                                                  BootStats boot,
                                                  ExperimentalIntegrationController.Outcome sel,
@@ -442,16 +477,9 @@ final class Kernel {
             cmd.add(display.spec());
         }
         java.util.List<String> gpu = Gpu.start(c, runHome, display, camera);
-        // Experimental kernel's strict argument validator forbids --system-env.
-        // Keep only whitelisted display/GPU/refresh options; never add sockets.
-        for (int i = 0; i < gpu.size(); i++) {
-            String a = gpu.get(i);
-            if ("--system-env".equals(a)) {
-                i++;
-                continue;
-            }
-            cmd.add(a);
-        }
+        // R117.1.4G: pass only the fixed GPU/Core Animation --system-env values
+        // already emitted by Gpu.start(); never add arbitrary env or sockets.
+        cmd.addAll(experimentalGpuOptions(gpu));
         cmd.add("--host-apk");
         cmd.add(c.getApplicationInfo().sourceDir);
         cmd.add("/sbin/launchd");

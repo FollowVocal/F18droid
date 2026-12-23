@@ -104,8 +104,8 @@ public final class R11714FTests {
         // Static build identity and H4/owner isolation.
         check("TestBuildFlagsAndOwnerFalseTest",
                 ApprovedBuildHashes.TEST_KEY_BUILD
-                        && ApprovedBuildHashes.VERSION_CODE == 1218
-                        && "r117.1.4F-exp22g100-test".equals(ApprovedBuildHashes.VERSION_NAME)
+                        && ApprovedBuildHashes.VERSION_CODE == 1220
+                        && "r117.1.4G-exp22g100-test".equals(ApprovedBuildHashes.VERSION_NAME)
                         && !ApprovedBuildHashes.OWNER_KEY_CONFIGURED
                         && ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX.isEmpty()
                         && !ApprovedBuildHashes.PRODUCTION_H4_GATE
@@ -113,7 +113,7 @@ public final class R11714FTests {
                         && ApprovedBuildHashes.TEST_DEPLOYMENT_PUBLIC_KEY_HEX.length() == 64
                         && !ApprovedBuildHashes.TEST_DEPLOYMENT_PUBLIC_KEY_HEX.equals(
                                 ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX),
-                "1218 TEST_KEY_BUILD; owner key unconfigured; H4 false");
+                "1220 TEST_KEY_BUILD; owner key unconfigured; H4 false");
 
         // Test-signed manifest admits without owner token, consumes nonce, increments generation.
         {

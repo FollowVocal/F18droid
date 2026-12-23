@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// R117.1.4C experimental argument whitelist. Never accepts env injection or
-// bluetooth socket in Experimental22G100 mode. Production main.cpp parser is
-// untouched; this wrapper validates and strips only --host-apk before delegating.
+// R117.1.4C/G experimental argument whitelist. Never accepts arbitrary env
+// injection or a bluetooth socket in Experimental22G100 mode. R117.1.4G allows
+// only the five fixed GPU/Core Animation --system-env values emitted by
+// Gpu.start(). Production main.cpp parser is untouched; this wrapper validates
+// and strips only --host-apk before delegating.
 #pragma once
 #include <string>
 #include <vector>

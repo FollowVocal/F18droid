@@ -12,7 +12,7 @@ final class ApprovedBuildHashes {
 
     // Replaced by the R117.1.4C kernel build script.
     static final String EXPERIMENTAL_KERNEL_SHA256 =
-            "2523da21e459248707c6f92e7666e6d7203bc0a27c5c7ce309fd491c2cbf03e0";
+            "07d3e55b4e2509dd4fa20e4e592240e7c563b8ed2163f76186d57f7450722ee2";
 
     // Deprecated compatibility field. R117.1.4E no longer trusts a manifest by
     // comparing its own hash with a value embedded in the APK: that created a
@@ -24,8 +24,8 @@ final class ApprovedBuildHashes {
     static final String PREVIEW_CERT_SHA256 =
             "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f";
 
-    static final int VERSION_CODE = 1218;
-    static final String VERSION_NAME = "r117.1.4F-exp22g100-test";
+    static final int VERSION_CODE = 1220;
+    static final String VERSION_NAME = "r117.1.4G-exp22g100-test";
     static final String PACKAGE_NAME = "org.f18droid.panel.preview";
 
     // Real owner key must be provisioned at deployment review; no real token or
@@ -38,11 +38,11 @@ final class ApprovedBuildHashes {
     static final String TARGET_MACHINE = "iPhone14,7";
     static final String TARGET_OS_BUILD = "22G100";
     static final String TARGET_DARWIN = "24.6.0";
-    // R117.1.4F limited device validation build: a dedicated TEST key is embedded
-    // only for this 1218 validation APK. It is NOT the owner key.
+    // R117.1.4G limited device regression-isolation build: a dedicated TEST key is
+    // embedded only for this 1220 validation APK. It is NOT the owner key.
     static final boolean TEST_KEY_BUILD = true;
     static final String TEST_DEPLOYMENT_PUBLIC_KEY_HEX =
-            "9b421dd5c331447e0267031c159d586d979960b6a2673a101ad7a8f5ede85488";
+            "dfb255da6cba0bea5c546830961409d441d4691b3fb5cb86b413fe88eab045c6";
     static final String AUTHORIZATION_PUBLIC_KEY_HEX = "";
     static final boolean PRODUCTION_H4_GATE = false;
     static final boolean EXPERIMENTAL_H4_DEFAULT = false;
