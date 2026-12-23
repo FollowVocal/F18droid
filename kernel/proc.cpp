@@ -265,6 +265,12 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = "CI_LOSSLESS_COMPRESSED_INTERMEDIATES=0";
     out[n++] = "CI_LOSSY_COMPRESSED_INTERMEDIATES=0";
   }
+  // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
+  if (std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+    char host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+  }
   if (g_panel_env) out[n++] = g_panel_env;
   // Only the guest bluetoothd gets the VIRT transport, and only when main.cpp kept the
   // verified Bluetooth link enabled (null on the current 22G100 target).
