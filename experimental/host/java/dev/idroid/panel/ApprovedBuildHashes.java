@@ -24,8 +24,8 @@ final class ApprovedBuildHashes {
     static final String PREVIEW_CERT_SHA256 =
             "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f";
 
-    static final int VERSION_CODE = 1216;
-    static final String VERSION_NAME = "r117.1.4C-exp22g100";
+    static final int VERSION_CODE = 1218;
+    static final String VERSION_NAME = "r117.1.4F-exp22g100-test";
     static final String PACKAGE_NAME = "org.f18droid.panel.preview";
 
     // Real owner key must be provisioned at deployment review; no real token or
@@ -38,6 +38,11 @@ final class ApprovedBuildHashes {
     static final String TARGET_MACHINE = "iPhone14,7";
     static final String TARGET_OS_BUILD = "22G100";
     static final String TARGET_DARWIN = "24.6.0";
+    // R117.1.4F limited device validation build: a dedicated TEST key is embedded
+    // only for this 1218 validation APK. It is NOT the owner key.
+    static final boolean TEST_KEY_BUILD = true;
+    static final String TEST_DEPLOYMENT_PUBLIC_KEY_HEX =
+            "9b421dd5c331447e0267031c159d586d979960b6a2673a101ad7a8f5ede85488";
     static final String AUTHORIZATION_PUBLIC_KEY_HEX = "";
     static final boolean PRODUCTION_H4_GATE = false;
     static final boolean EXPERIMENTAL_H4_DEFAULT = false;

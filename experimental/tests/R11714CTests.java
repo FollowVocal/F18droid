@@ -102,6 +102,7 @@ public final class R11714CTests {
         r.ownerKeyConfigured = true;
         r.ownerPublicKey = publicKey();
         r.nowEpochSeconds = 1798027200L;
+        r.deviceSerial = "3B169C00P0B00000";
         r.sessionId = "r11714c-test-session";
         r.expectedProductionKernelSha = HostRuntimeHash.sha256(prod);
         r.expectedExperimentalKernelSha = HostRuntimeHash.sha256(kernel);
@@ -335,7 +336,10 @@ public final class R11714CTests {
             File prod = new File(base, "prod.so");
             File token = new File(home, "experiment-auth.json");
             File tokenBak = new File(base, "token.bak");
+            File signed = new File(home, "kernel-deployment-manifest.json");
+            File signedBak = new File(base, "signed.bak");
             Files.move(token.toPath(), tokenBak.toPath());
+            Files.move(signed.toPath(), signedBak.toPath());
             ExperimentalIntegrationController.Outcome prodFirst =
                     ExperimentalIntegrationController.evaluate(
                             integrationRequest(home, guest, kernel, host, prod));
@@ -343,6 +347,7 @@ public final class R11714CTests {
                     prodFirst.decision == KernelSelectionPolicy.Decision.RUN_PRODUCTION
                             && prodFirst.selectedKernel.equals(prod), prodFirst.reason);
             Files.move(tokenBak.toPath(), token.toPath());
+            Files.move(signedBak.toPath(), signed.toPath());
             ExperimentalIntegrationController.Outcome full =
                     ExperimentalIntegrationController.evaluate(
                             integrationRequest(home, guest, kernel, host, prod));

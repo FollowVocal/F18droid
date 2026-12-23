@@ -26,6 +26,7 @@ final class ExperimentalDeploymentManifest {
         String guestMachine;
         String guestOsBuild;
         String guestDarwin;
+        String deviceSerial;
         long guestGeneration;
         String experimentPurpose;
         long expiresEpoch;
@@ -94,6 +95,7 @@ final class ExperimentalDeploymentManifest {
                 + ",\"guest_machine\":" + jsonString(m.guestMachine)
                 + ",\"guest_os_build\":" + jsonString(m.guestOsBuild)
                 + ",\"guest_darwin\":" + jsonString(m.guestDarwin)
+                + ",\"device_serial\":" + jsonString(m.deviceSerial)
                 + ",\"guest_generation\":" + m.guestGeneration
                 + ",\"experiment_purpose\":" + jsonString(m.experimentPurpose)
                 + ",\"expires_epoch\":" + m.expiresEpoch
@@ -116,8 +118,8 @@ final class ExperimentalDeploymentManifest {
         if (!(root instanceof Map)) return fail("manifest_malformed", "root not object");
         Map<String, Object> obj = (Map<String, Object>) root;
         List<String> strKeys = Arrays.asList("host_apk_sha256", "experimental_kernel_sha256",
-                "guest_machine", "guest_os_build", "guest_darwin", "experiment_purpose",
-                "nonce", "signature");
+                "guest_machine", "guest_os_build", "guest_darwin", "device_serial",
+                "experiment_purpose", "nonce", "signature");
         List<String> numKeys = Arrays.asList("manifest_version", "guest_generation",
                 "expires_epoch", "serial");
         if (obj.size() != strKeys.size() + numKeys.size())
@@ -140,6 +142,7 @@ final class ExperimentalDeploymentManifest {
         m.guestMachine = (String) obj.get("guest_machine");
         m.guestOsBuild = (String) obj.get("guest_os_build");
         m.guestDarwin = (String) obj.get("guest_darwin");
+        m.deviceSerial = (String) obj.get("device_serial");
         m.guestGeneration = (Long) obj.get("guest_generation");
         m.experimentPurpose = (String) obj.get("experiment_purpose");
         m.expiresEpoch = (Long) obj.get("expires_epoch");
@@ -154,6 +157,9 @@ final class ExperimentalDeploymentManifest {
         if (m.guestGeneration <= 0) return fail("manifest_malformed", "generation");
         if (m.expiresEpoch <= 0) return fail("manifest_malformed", "expires");
         if (m.serial <= 0) return fail("manifest_malformed", "serial");
+        if (m.deviceSerial == null || m.deviceSerial.isEmpty() || m.deviceSerial.length() > 64
+                || !m.deviceSerial.matches("[A-Za-z0-9._:-]+"))
+            return fail("manifest_malformed", "device_serial");
         if (m.experimentPurpose == null || m.experimentPurpose.isEmpty() || m.experimentPurpose.length() > 96)
             return fail("manifest_malformed", "purpose");
         if (m.nonce == null || m.nonce.isEmpty() || m.nonce.length() > 128)
@@ -177,6 +183,7 @@ final class ExperimentalDeploymentManifest {
     static String verifyBinding(Outcome parsed, byte[] trustedPublicKey, String embeddedPublicKeyHex,
                                 String actualHostSha, String actualKernelSha,
                                 String actualMachine, String actualBuild, String actualDarwin,
+                                String actualDeviceSerial,
                                 long currentGeneration, long nowEpochSeconds,
                                 String embeddedMachine, String embeddedBuild, String embeddedDarwin) {
         if (parsed == null || parsed.manifest == null)
@@ -198,6 +205,9 @@ final class ExperimentalDeploymentManifest {
             return "host_apk_hash_mismatch";
         if (actualKernelSha == null || !actualKernelSha.equals(m.experimentalKernelSha256))
             return "experimental_kernel_hash_mismatch";
+        if (actualDeviceSerial == null || actualDeviceSerial.isEmpty()
+                || !actualDeviceSerial.equals(m.deviceSerial))
+            return "manifest_device_serial_mismatch";
         if (currentGeneration < 0 || m.guestGeneration != currentGeneration + 1)
             return "manifest_generation_mismatch";
         return "ok";

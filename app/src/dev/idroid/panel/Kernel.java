@@ -66,6 +66,13 @@ final class Kernel {
         CellularLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         final File home = home(c);
+        // R117.1.4F limited validation: a TEST_KEY_BUILD with a signed deployment
+        // manifest uses the isolated experimental-test-root and never touches the
+        // production root (no BootGuard/prepareRoot/HomeReady on files/ios18/root).
+        if (ApprovedBuildHashes.TEST_KEY_BUILD
+                && new File(home, ExperimentalDeploymentManifest.FILE_NAME).isFile()) {
+            return bootExperimentalTest(c, home);
+        }
         final File root = new File(home, "root");
         final boolean camera = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(CameraLink.ENABLED, true);
@@ -124,7 +131,7 @@ final class Kernel {
             throw new IOException("kernel selection blocked: " + selection.reason);
         }
         if (selection.decision == KernelSelectionPolicy.Decision.RUN_EXPERIMENTAL_22G100) {
-            launchExperimentalKernel(c, home, boot, selection);
+            launchExperimentalKernel(c, home, home, new File(home, "root"), boot, selection, camera);
             return;
         }
         if (selection.experimentalRejected) {
@@ -255,9 +262,15 @@ final class Kernel {
     }
 
     private static ExperimentalIntegrationController.Request experimentalRequest(Context c, File home) {
+        return experimentalRequest(c, home, new File(home, "root"));
+    }
+
+    private static ExperimentalIntegrationController.Request experimentalRequest(Context c, File home,
+                                                                                File guestRoot) {
         ExperimentalIntegrationController.Request r = new ExperimentalIntegrationController.Request();
         r.ios18Dir = home;
-        r.guestRoot = new File(home, "root");
+        r.guestRoot = guestRoot;
+        r.deviceSerial = deviceSerial(c, home);
         r.hostApk = new File(c.getApplicationInfo().sourceDir);
         String libDir = c.getApplicationInfo().nativeLibraryDir;
         r.nativeLibraryDir = new File(libDir);
@@ -290,8 +303,97 @@ final class Kernel {
      * -e, --system-env, --guest-env or --bluetooth-socket. Post-start process
      * identity (/proc/pid/exe, uid, starttime, SHA-256) must match.
      */
-    private static void launchExperimentalKernel(Context c, File home, BootStats boot,
-                                                 ExperimentalIntegrationController.Outcome sel)
+    /**
+     * R117.1.4F test-path boot: validates the signed test manifest and launches the
+     * Experimental Kernel against files/ios18/experimental-test-root. The original
+     * Production root is never modified. Fails closed on any admission error.
+     */
+    private static State bootExperimentalTest(Context c, File home) {
+        if (panelAnswers()) {
+            lastFailure = "production panel still answers; refusing experimental test boot";
+            Log.e(TAG, lastFailure);
+            return State.FAILED;
+        }
+        final File testRoot = new File(home, "experimental-test-root");
+        final File testHome = new File(home, "experimental-test-home");
+        if (!new File(testRoot, "sbin/launchd").exists()) {
+            lastFailure = "experimental test root missing launchd";
+            Log.e(TAG, lastFailure);
+            return State.FAILED;
+        }
+        if (!testHome.isDirectory() && !testHome.mkdirs()) {
+            lastFailure = "experimental test home could not be created";
+            Log.e(TAG, lastFailure);
+            return State.FAILED;
+        }
+        File rootLink = new File(testHome, "root");
+        if (!rootLink.exists()) {
+            try {
+                Os.symlink("../experimental-test-root", rootLink.getPath());
+            } catch (ErrnoException e) {
+                lastFailure = "experimental test home root link failed: " + e;
+                Log.e(TAG, lastFailure);
+                return State.FAILED;
+            }
+        }
+        boolean camera = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(CameraLink.ENABLED, true);
+        BootStats b = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
+        synchronized (bootLock) {
+            ++generation;
+            stats = b;
+        }
+        lastFailure = null;
+        ExperimentalIntegrationController.Outcome sel =
+                ExperimentalIntegrationController.evaluate(experimentalRequest(c, home, testRoot));
+        Log.i(TAG, "experimental test admission decision=" + sel.decision + " reason=" + sel.reason
+                + " trust=" + sel.manifestTrustError + " kernel=" + sel.kernelVerifyError
+                + " test_manifest=" + sel.testManifestAdmission + " test_error=" + sel.testAdmissionError
+                + " generation=" + sel.testGeneration);
+        if (sel.decision != KernelSelectionPolicy.Decision.RUN_EXPERIMENTAL_22G100
+                || sel.selectedKernel == null || !sel.testManifestAdmission) {
+            lastFailure = "experimental test admission rejected: " + sel.reason
+                    + " trust=" + sel.manifestTrustError + " test=" + sel.testAdmissionError
+                    + " kernel=" + sel.kernelVerifyError;
+            Log.e(TAG, lastFailure);
+            return State.FAILED;
+        }
+        try {
+            launchExperimentalKernel(c, home, testHome, testRoot, b, sel, camera);
+            return State.RUNNING;
+        } catch (IOException e) {
+            lastFailure = "experimental test launch failed: " + e.getMessage();
+            Log.e(TAG, lastFailure, e);
+            return State.FAILED;
+        }
+    }
+
+    /** Reads the device serial for manifest binding; falls back to deployment file. */
+    private static String deviceSerial(Context c, File home) {
+        String s = "";
+        try {
+            s = android.os.Build.getSerial();
+        } catch (Throwable ignored) { }
+        if (s == null || s.isEmpty() || "unknown".equalsIgnoreCase(s)) {
+            try {
+                s = HostRuntimeHash.readText(new File(home, "device-serial.txt"), 128);
+            } catch (Exception e) {
+                s = "";
+            }
+        }
+        return s == null ? "" : s.trim();
+    }
+
+    /**
+     * Runs the independent Experimental22G100 binary with fixed, whitelisted
+     * args only. It never reads ikernel.args / ikernel.run and never passes
+     * -e, --system-env, --guest-env or --bluetooth-socket. Post-start process
+     * identity (/proc/pid/exe, uid, starttime, SHA-256) must match.
+     */
+    private static void launchExperimentalKernel(Context c, File home, File runHome, File guestRoot,
+                                                 BootStats boot,
+                                                 ExperimentalIntegrationController.Outcome sel,
+                                                 boolean camera)
             throws IOException {
         String libDir = c.getApplicationInfo().nativeLibraryDir;
         ExperimentalKernelStore.Verify kv =
@@ -312,7 +414,7 @@ final class Kernel {
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(exp);
         cmd.add("--root");
-        cmd.add(new File(home, "root").getPath());
+        cmd.add(guestRoot.getPath());
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
@@ -321,21 +423,52 @@ final class Kernel {
         cmd.add(WifiLink.socketPath(c).getPath());
         cmd.add("--panel-port");
         cmd.add(String.valueOf(port));
+        // R117.1.4E found the experimental launch lacked display/GPU options.
+        // Add only the minimal display/GPU arguments already in the production
+        // path and allowed by experimental_arguments.cpp; no bluetooth socket.
+        PhoneDisplay display = null;
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS,
+                Context.MODE_PRIVATE);
+        int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+        try {
+            display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality)
+                    .effective(new java.util.ArrayList<String>());
+        } catch (IllegalArgumentException e) {
+            recordExperimentalLaunchFailure(home, "display_options:" + e.getMessage());
+            throw new IOException("Invalid phone display option", e);
+        }
+        if (display != null) {
+            cmd.add("--phone-display");
+            cmd.add(display.spec());
+        }
+        java.util.List<String> gpu = Gpu.start(c, runHome, display, camera);
+        // Experimental kernel's strict argument validator forbids --system-env.
+        // Keep only whitelisted display/GPU/refresh options; never add sockets.
+        for (int i = 0; i < gpu.size(); i++) {
+            String a = gpu.get(i);
+            if ("--system-env".equals(a)) {
+                i++;
+                continue;
+            }
+            cmd.add(a);
+        }
         cmd.add("--host-apk");
         cmd.add(c.getApplicationInfo().sourceDir);
         cmd.add("/sbin/launchd");
-        File ended = new File(home, "ikernel.reboot");
+        File outLog = new File(runHome, runHome.equals(home) ? "ikernel.log" : "ikernel-exp.log");
+        File ended = new File(runHome, "ikernel.reboot");
         ended.delete();
+        writeExperimentalArgv(home, cmd);
         final int thisBoot = generation;
         Process p = new ProcessBuilder(cmd)
-                .directory(home)
+                .directory(runHome)
                 .redirectErrorStream(true)
-                .redirectOutput(new File(home, "ikernel.log"))
+                .redirectOutput(outLog)
                 .start();
         try {
-            int launchedPid = processPid(p);
-            HostRuntimeHash.ProcessIdentity id = HostRuntimeHash.capture(launchedPid, new File("/proc"));
             String expectedExe = new File(exp).getCanonicalPath();
+            int launchedPid = processPid(p, expectedExe);
+            HostRuntimeHash.ProcessIdentity id = HostRuntimeHash.capture(launchedPid, new File("/proc"));
             int myUid = android.os.Process.myUid();
             boolean ours = id != null && id.isValid() && id.uid == myUid
                     && expectedExe.equals(id.realPath)
@@ -359,20 +492,34 @@ final class Kernel {
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = p;
-                boot.gpu = false;
-                boot.serviceGpu = false;
+                boot.gpu = BootStats.requestsGpu(cmd);
+                boot.serviceGpu = gpu.contains("--gpu-only");
             }
             process = p;
             ExitReport.watch(c, p);
             panelPort = port;
             savePort(c, port);
-            Log.i(TAG, "booted experimental: " + exp + " sha256=" + id.sha256);
+            Log.i(TAG, "booted experimental: " + exp + " sha256=" + id.sha256
+                    + " root=" + guestRoot.getPath());
             watchEnd(c.getApplicationContext(), p, ended, thisBoot);
         } catch (IOException e) {
             try { p.destroyForcibly(); } catch (Exception ignored) { }
             recordExperimentalLaunchFailure(home, "launch_io:" + e.getMessage());
             throw e;
         }
+    }
+
+    private static void writeExperimentalArgv(File home, java.util.List<String> cmd) {
+        try {
+            File log = new File(home, "experiment-launch-argv.log");
+            StringBuilder b = new StringBuilder("event=experimental_launch_argv");
+            for (String a : cmd) b.append(" arg=").append(a);
+            b.append("\n");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(log, true)) {
+                out.write(b.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.getFD().sync();
+            }
+        } catch (Exception ignored) { }
     }
 
     private static void recordExperimentalLaunchFailure(File home, String reason) {
@@ -451,7 +598,8 @@ final class Kernel {
      * fails writes the reason last, and the log of a long run is large (64 KiB read).
      */
     static String why(Context c) {
-        File log = new File(home(c), "ikernel.log");
+        File log = new File(home(c), "experimental-test-home/ikernel-exp.log");
+        if (!log.isFile()) log = new File(home(c), "ikernel.log");
         final int tail = 64 * 1024;
         try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(log, "r")) {
             long from = Math.max(0, f.length() - tail);
@@ -834,13 +982,57 @@ final class Kernel {
      */
     private static final long HOST_EXIT_MS = 3000;
 
-    /** API 26 android.os.Process pid(), accessed reflectively so --release 8 builds. */
-    private static int processPid(Process p) throws IOException {
-        try {
-            Object r = Process.class.getMethod("pid").invoke(p);
-            return ((Integer) r).intValue();
-        } catch (Exception e) {
-            throw new IOException("process pid unavailable: " + e);
+    /**
+     * Finds the just-started experimental child PID without java.lang.Process.pid()
+     * (Android's java.lang.Process has no pid() method). Scans /proc for this app's
+     * direct child whose exe canonical path equals expectedExe; process identity is
+     * then captured and verified by the caller before any record is written.
+     */
+    private static int processPid(Process p, String expectedExe) throws IOException {
+        int my = android.os.Process.myPid();
+        int uid = android.os.Process.myUid();
+        long deadline = android.os.SystemClock.uptimeMillis() + 2000;
+        while (android.os.SystemClock.uptimeMillis() <= deadline) {
+            File[] entries = new File("/proc").listFiles();
+            if (entries != null) {
+                for (File e : entries) {
+                    int pid;
+                    try {
+                        pid = Integer.parseInt(e.getName());
+                    } catch (NumberFormatException x) {
+                        continue;
+                    }
+                    if (pid == my) continue;
+                    try {
+                        if (Os.stat(e.getPath()).st_uid != uid) continue;
+                        String exe = Os.readlink("/proc/" + pid + "/exe");
+                        String canonical;
+                        try {
+                            canonical = new File(exe).getCanonicalPath();
+                        } catch (IOException x) {
+                            canonical = exe;
+                        }
+                        if (!expectedExe.equals(exe) && !expectedExe.equals(canonical)) continue;
+                        String status = HostRuntimeHash.readText(new File(e, "status"), 4096);
+                        int ppid = -1;
+                        for (String line : status.split("\n")) {
+                            if (line.startsWith("PPid:")) {
+                                ppid = Integer.parseInt(line.substring(5).trim());
+                                break;
+                            }
+                        }
+                        if (ppid == my) return pid;
+                    } catch (ErrnoException | IOException | NumberFormatException x) {
+                        // gone or not ours
+                    }
+                }
+            }
+            if (!p.isAlive()) break;
+            try { Thread.sleep(20); } catch (InterruptedException x) {
+                Thread.currentThread().interrupt();
+                break;
+            }
         }
+        throw new IOException("process pid unavailable: child exe=" + expectedExe);
     }
 }

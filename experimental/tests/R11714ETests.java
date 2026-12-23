@@ -108,6 +108,7 @@ public final class R11714ETests {
         r.ownerPublicKey = publicKey();
         r.manifestPublicKey = publicKey();
         r.nowEpochSeconds = 1798027200L;
+        r.deviceSerial = "3B169C00P0B00000";
         r.sessionId = "r11714e-test-session";
         r.expectedProductionKernelSha = HostRuntimeHash.sha256(c.prod);
         r.expectedExperimentalKernelSha = HostRuntimeHash.sha256(c.kernel);
@@ -204,7 +205,7 @@ public final class R11714ETests {
         {
             Case c = prepare("no-key", "deployment_manifest_r11714e.json");
             ExperimentalIntegrationController.Request r = request(c);
-            r.manifestPublicKey = null; // embedded AUTHORIZATION_PUBLIC_KEY_HEX is empty
+            r.manifestPublicKey = new byte[0]; // explicitly unconfigured key, no fallback
             ExperimentalIntegrationController.Outcome o = ExperimentalIntegrationController.evaluate(r);
             check("ControllerNoPublicKeyFailClosedTest",
                     o.decision == KernelSelectionPolicy.Decision.REJECTED_EXPERIMENT_FALLBACK_PRODUCTION

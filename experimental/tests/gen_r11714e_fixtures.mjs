@@ -22,6 +22,7 @@ const base = {
   guest_machine: 'iPhone14,7',
   guest_os_build: '22G100',
   guest_darwin: '24.6.0',
+  device_serial: '3B169C00P0B00000',
   guest_generation: 7,
   experiment_purpose: '22G100_EXPERIMENTAL_KERNEL_DEPLOYMENT_REVIEW',
   expires_epoch: 1893456000,
@@ -38,6 +39,7 @@ function canonical(m) {
     + ',"guest_machine":' + q(m.guest_machine)
     + ',"guest_os_build":' + q(m.guest_os_build)
     + ',"guest_darwin":' + q(m.guest_darwin)
+    + ',"device_serial":' + q(m.device_serial)
     + ',"guest_generation":' + m.guest_generation
     + ',"experiment_purpose":' + q(m.experiment_purpose)
     + ',"expires_epoch":' + m.expires_epoch

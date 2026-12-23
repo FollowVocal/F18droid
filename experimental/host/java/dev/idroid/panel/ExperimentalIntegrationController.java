@@ -5,6 +5,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 
 /**
  * R117.1.4C Host-side experimental integration controller. It is called from
@@ -30,6 +34,7 @@ final class ExperimentalIntegrationController {
         byte[] manifestPublicKey;
         File nativeLibraryDir;
         long nowEpochSeconds;
+        String deviceSerial = "";
         String sessionId = "";
         String expectedProductionKernelSha = ApprovedBuildHashes.PRODUCTION_KERNEL_SHA256;
         String expectedExperimentalKernelSha = ApprovedBuildHashes.EXPERIMENTAL_KERNEL_SHA256;
@@ -49,6 +54,9 @@ final class ExperimentalIntegrationController {
         boolean experimentalRejected;
         String manifestTrustError = "";
         String kernelVerifyError = "";
+        boolean testManifestAdmission;
+        long testGeneration;
+        String testAdmissionError = "";
         ExperimentSessionManager.BeginResult session;
     }
 
@@ -73,6 +81,65 @@ final class ExperimentalIntegrationController {
         } catch (Exception ignored) { }
     }
 
+
+    private static void appendSync(File f, String text) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(f, true)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+    }
+
+    private static void writeAtomic(File target, String text) throws IOException {
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+        try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /** Consumes a one-time test nonce and increments the experiment generation. */
+    private static String admitTestManifest(File ios18Dir, ExperimentalDeploymentManifest.Manifest sm,
+                                            byte[] manifestKey, long currentGeneration) {
+        if (!ApprovedBuildHashes.TEST_KEY_BUILD) return "test_key_build_required";
+        byte[] expected = ExperimentalDeploymentManifest.hexBytes(
+                ApprovedBuildHashes.TEST_DEPLOYMENT_PUBLIC_KEY_HEX);
+        if (expected == null || expected.length != 32 || manifestKey == null
+                || !Arrays.equals(expected, manifestKey)) return "test_public_key_unconfigured";
+        try {
+            long cur = new ExperimentGenerationStore(ios18Dir).read();
+            if (cur != currentGeneration) return "test_generation_changed";
+            if (sm.guestGeneration != cur + 1) return "manifest_generation_mismatch";
+            File nonceFile = new File(ios18Dir, "experiment-test-nonces.txt");
+            if (nonceFile.length() > 65536) return "test_nonce_store_too_large";
+            String existing = nonceFile.isFile() ? HostRuntimeHash.readText(nonceFile, 65536) : "";
+            for (String line : existing.split("\n")) {
+                if (line.trim().equals(sm.nonce)) return "test_nonce_replayed";
+            }
+            String updated = existing;
+            if (!updated.isEmpty() && !updated.endsWith("\n")) updated += "\n";
+            updated += sm.nonce + "\n";
+            writeAtomic(nonceFile, updated);
+            long next = new ExperimentGenerationStore(ios18Dir).nextGeneration();
+            if (next != sm.guestGeneration) return "test_generation_state_error";
+            String line = "event=test_manifest_admitted generation=" + next
+                    + " device_serial=" + sm.deviceSerial + " nonce=" + sm.nonce
+                    + " host_sha256=" + sm.hostApkSha256
+                    + " experimental_kernel_sha256=" + sm.experimentalKernelSha256
+                    + " purpose=" + sm.experimentPurpose
+                    + " owner_key_configured=false h4=false transport=false\n";
+            appendSync(new File(ios18Dir, "experiment-test-admission.log"), line);
+            return "ok";
+        } catch (IOException e) {
+            return "test_admission_io_error";
+        }
+    }
+
     private static final class LocalGuest {
         boolean valid;
         String machine = "";
@@ -95,11 +162,18 @@ final class ExperimentalIntegrationController {
         File tokenFile = r == null || r.ios18Dir == null ? null
                 : new File(r.ios18Dir, "experiment-auth.json");
         o.tokenPresent = tokenFile != null && tokenFile.isFile();
+        File signedFile = new File(r.ios18Dir, ExperimentalDeploymentManifest.FILE_NAME);
+        // R117.1.4F limited test-build admission: when this is a TEST_KEY_BUILD and
+        // no owner token exists, a signed deployment manifest in the experiment
+        // directory is the admission input. It is validated by a dedicated test
+        // public key; owner key remains unconfigured and H4/transport stay closed.
+        boolean testManifestMode = ApprovedBuildHashes.TEST_KEY_BUILD && !o.tokenPresent
+                && signedFile.isFile();
 
         KernelSelectionPolicy.Admission a = new KernelSelectionPolicy.Admission();
         a.productionKernelValid = prodValid;
-        a.experimentalTokenPresent = o.tokenPresent;
-        if (!o.tokenPresent) {
+        a.experimentalTokenPresent = o.tokenPresent || testManifestMode;
+        if (!a.experimentalTokenPresent) {
             // Production path: do not read experimental manifest/state/token files.
             KernelSelectionPolicy.Evaluation ev = KernelSelectionPolicy.decide(a);
             o.decision = ev.decision;
@@ -132,7 +206,6 @@ final class ExperimentalIntegrationController {
 
         // R117.1.4E Stage 2: the external Ed25519-signed deployment manifest is
         // the trust anchor. The APK never embeds this manifest's own SHA-256.
-        File signedFile = new File(r.ios18Dir, ExperimentalDeploymentManifest.FILE_NAME);
         String signedJson = null;
         try {
             if (signedFile.isFile() && signedFile.length() <= 16384)
@@ -148,11 +221,21 @@ final class ExperimentalIntegrationController {
         } catch (Exception e) {
             currentGeneration = -1;
         }
-        byte[] manifestKey = r.manifestPublicKey;
-        if (manifestKey == null && ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX != null
-                && !ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX.isEmpty())
+        byte[] manifestKey;
+        if (r.manifestPublicKey != null) {
+            manifestKey = r.manifestPublicKey;
+        } else if (ApprovedBuildHashes.TEST_KEY_BUILD
+                && ApprovedBuildHashes.TEST_DEPLOYMENT_PUBLIC_KEY_HEX != null
+                && !ApprovedBuildHashes.TEST_DEPLOYMENT_PUBLIC_KEY_HEX.isEmpty()) {
+            manifestKey = ExperimentalDeploymentManifest.hexBytes(
+                    ApprovedBuildHashes.TEST_DEPLOYMENT_PUBLIC_KEY_HEX);
+        } else if (ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX != null
+                && !ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX.isEmpty()) {
             manifestKey = ExperimentalDeploymentManifest.hexBytes(
                     ApprovedBuildHashes.AUTHORIZATION_PUBLIC_KEY_HEX);
+        } else {
+            manifestKey = null;
+        }
         boolean signedParsed = signedOutcome != null && signedOutcome.manifest != null;
         ExperimentalDeploymentManifest.Manifest sm = signedParsed ? signedOutcome.manifest : null;
         boolean sigOk = signedParsed && ExperimentalDeploymentManifest.verifySignature(sm, manifestKey);
@@ -170,6 +253,9 @@ final class ExperimentalIntegrationController {
                 && o.hostApkSha.equals(sm.hostApkSha256);
         boolean signedKernelOk = signedParsed && o.experimentalKernelSha.length() == 64
                 && o.experimentalKernelSha.equals(sm.experimentalKernelSha256);
+        boolean signedSerialOk = signedParsed
+                && r.deviceSerial != null && !r.deviceSerial.isEmpty()
+                && r.deviceSerial.equals(sm.deviceSerial);
         boolean signedGenOk = signedParsed && currentGeneration >= 0
                 && sm.guestGeneration == currentGeneration + 1;
         String signedErr = !signedParsed ? (signedOutcome == null ? "manifest_missing" : signedOutcome.error)
@@ -178,11 +264,12 @@ final class ExperimentalIntegrationController {
                 : !expiryOk ? "manifest_expired"
                 : !targetOk ? "manifest_guest_target_mismatch"
                 : !signedGuestOk ? "manifest_guest_identity_mismatch"
+                : !signedSerialOk ? "manifest_device_serial_mismatch"
                 : !signedHostOk ? "host_apk_hash_mismatch"
                 : !signedKernelOk ? "experimental_kernel_hash_mismatch"
                 : !signedGenOk ? "manifest_generation_mismatch" : "ok";
         o.manifestTrustError = signedErr;
-        a.manifestValid = legacyParsed && signedParsed && sigOk && targetOk;
+        a.manifestValid = legacyParsed && signedParsed && sigOk && targetOk && signedSerialOk;
         // Signature + freshness passed.
         a.manifestHashApproved = a.manifestValid && expiryOk;
         boolean candidatePathOk = o.experimentalKernelSha.length() == 64
@@ -213,13 +300,31 @@ final class ExperimentalIntegrationController {
                 && a.hostApkIdentityValid && a.guestIdentityValid && a.generationValid) {
             String sid = (r.sessionId == null || r.sessionId.isEmpty())
                     ? "r117.1.4c-" + r.nowEpochSeconds : r.sessionId;
-            ExperimentSessionManager manager = new ExperimentSessionManager(
-                    r.ios18Dir, r.ownerKeyConfigured, r.ownerPublicKey, false);
-            ExperimentSessionManager.BeginResult br = manager.beginSession(sid, lg.build,
-                    lg.machine, lg.build, lg.darwin, o.experimentalKernelSha,
-                    o.hostApkSha, manifestJson, r.nowEpochSeconds);
-            o.session = br;
-            a.tokenAuthorized = br.authorized;
+            if (testManifestMode && !o.tokenPresent) {
+                String testErr = admitTestManifest(r.ios18Dir, sm, manifestKey, currentGeneration);
+                o.testAdmissionError = testErr;
+                if ("ok".equals(testErr)) {
+                    ExperimentSessionManager.BeginResult br = new ExperimentSessionManager.BeginResult();
+                    br.authorized = true;
+                    br.h4Authorized = false;
+                    br.status = "test_manifest_admitted_h4_closed";
+                    br.detail = "signed test deployment manifest admitted; H4/transport closed";
+                    br.sessionId = sid;
+                    br.generation = sm.guestGeneration;
+                    o.session = br;
+                    o.testManifestAdmission = true;
+                    o.testGeneration = sm.guestGeneration;
+                    a.tokenAuthorized = true;
+                }
+            } else {
+                ExperimentSessionManager manager = new ExperimentSessionManager(
+                        r.ios18Dir, r.ownerKeyConfigured, r.ownerPublicKey, false);
+                ExperimentSessionManager.BeginResult br = manager.beginSession(sid, lg.build,
+                        lg.machine, lg.build, lg.darwin, o.experimentalKernelSha,
+                        o.hostApkSha, manifestJson, r.nowEpochSeconds);
+                o.session = br;
+                a.tokenAuthorized = br.authorized;
+            }
         }
 
         KernelSelectionPolicy.Evaluation ev = KernelSelectionPolicy.decide(a);

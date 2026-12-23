@@ -5,10 +5,11 @@
   "guest_machine": "iPhone14,7",
   "guest_os_build": "22G100",
   "guest_darwin": "24.6.0",
+  "device_serial": "3B169C00P0B00000",
   "guest_generation": 7,
   "experiment_purpose": "22G100_EXPERIMENTAL_KERNEL_DEPLOYMENT_REVIEW",
   "expires_epoch": 1893456000,
   "serial": 1001,
   "nonce": "r11714e-1216-testkey-only",
-  "signature": "8ea7025b9a85c8670b467c6d61c9ef4a4bedc41344d493f58d7d48497134fa85302473ca057e47568541dfceaa0d872510eb1ad7892e9d2eb95249400c3f0d0d"
+  "signature": "133960c1dc2c1e6bbaed7bd11879f09003c4cd7adb4083183c18806e6ff145295bbc2a0db2e13723bcfc655d6b1d49e1e2f5a3d605e422885ffa5fbd9cc66506"
 }
