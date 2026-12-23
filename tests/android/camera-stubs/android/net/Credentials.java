@@ -1,0 +1,6 @@
+package android.net;
+public class Credentials {
+    private final int uid;
+    public Credentials(int uid) { this.uid = uid; }
+    public int getUid() { return uid; }
+}

@@ -13,7 +13,10 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -22,6 +25,30 @@
 #include "nv12.h"
 
 extern bool cameraEncoderStarting(void);
+
+#ifndef IDROID_CAMERA_PROFILE_PATH
+#define IDROID_CAMERA_PROFILE_PATH \
+  "/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
+#endif
+
+/* R117-CAMERA-10.1 diagnostics: read-only instrumentation for the silent failure paths.
+   No production decision depends on these values. */
+static unsigned long long cameraDiagCreateCount = 0;
+
+static unsigned long long camera_diag_now_ms(void) {
+  struct timeval tv;
+  if (gettimeofday(&tv, NULL) != 0) return 0;
+  return (unsigned long long)tv.tv_sec * 1000ULL + (unsigned long long)tv.tv_usec / 1000ULL;
+}
+
+static unsigned long long camera_diag_thread_id(void) {
+  return (unsigned long long)(uintptr_t)pthread_self();
+}
+
+static int camera_diag_create_exit(int status) {
+  fprintf(stderr, "camera-diag: ISPCreate exit status=%d\n", status);
+  return status;
+}
 
 #define TORCH_DEVICE "/dev/idroid-torch"
 #define TORCH_REQUEST_MAGIC 0x52544449u /* 'IDTR' */
@@ -599,8 +626,11 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   pthread_mutex_unlock(&state->lock);
 
   struct FrameSize sizes[2];
-  if (active && read_all(fd, sizes, sizeof(sizes)) &&
-      supported_size(sizes[0]) && supported_size(sizes[1])) {
+  bool handshake = active && read_all(fd, sizes, sizeof(sizes)) &&
+                   supported_size(sizes[0]) && supported_size(sizes[1]);
+  if (handshake) {
+    fprintf(stderr, "camera-diag: pump handshake sizes=%ux%u still=%ux%u\n",
+            sizes[0].width, sizes[0].height, sizes[1].width, sizes[1].height);
     size_t capacity = MAX((size_t)sizes[0].width * sizes[0].height,
                           (size_t)sizes[1].width * sizes[1].height);
     buf = malloc(8 + capacity * 3 / 2);
@@ -688,8 +718,11 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         }
       }
     }
+  } else {
+    fprintf(stderr, "camera-diag: pump handshake fail active=%s\n", active ? "yes" : "no");
   }
   [outputs release];
+  fprintf(stderr, "camera-diag: pump exit frames=%d\n", count);
   free(scratch.bytes);
   free(buf);
   close(fd);
@@ -713,23 +746,47 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
 static int start_stream(CFTypeRef stream) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
   pthread_mutex_lock(&state->lock);
+  fprintf(stderr, "camera-diag: start enter stream=%p device=%s thread=0x%llx\n",
+          stream, state->device ? state->device : "(null)", camera_diag_thread_id());
   if (state->control) {
+    fprintf(stderr, "camera-diag: start exit status=0 reason=already_running\n");
     pthread_mutex_unlock(&state->lock);
     return 0;
   }
   if (state->pumping && state->hasPumpThread &&
       pthread_equal(pthread_self(), state->pumpThread)) {
+    fprintf(stderr, "camera-diag: start exit status=-12780 reason=pump_thread\n");
     pthread_mutex_unlock(&state->lock);
     return -12780;
   }
   while (state->pumping)
     pthread_cond_wait(&state->done, &state->lock);
   if (state->control) {
+    fprintf(stderr, "camera-diag: start exit status=0 reason=already_running_after_wait\n");
     pthread_mutex_unlock(&state->lock);
     return 0;
   }
+  NSDictionary *handlers = state->properties[@"VideoOutputHandlers"];
+  NSUInteger handlerCount = [handlers isKindOfClass:[NSDictionary class]] ? handlers.count : 0;
+  BOOL pixelHandler = NO;
+  if ([handlers isKindOfClass:[NSDictionary class]]) {
+    for (id key in handlers) {
+      id handler = handlers[key];
+      id block = [handler isKindOfClass:[NSDictionary class]] ? handler[@"PixelBufferHandler"] : nil;
+      if (block && block != [NSNull null]) {
+        pixelHandler = YES;
+        break;
+      }
+    }
+  }
   bool hasStillOutput;
-  if (!stream_outputs(state->properties, &hasStillOutput, true).count) {
+  NSArray *outputs = stream_outputs(state->properties, &hasStillOutput, true);
+  NSUInteger outputCount = outputs.count;
+  fprintf(stderr, "camera-diag: start outputs=%lu handlers=%lu pixel_handler=%s still=%s\n",
+          (unsigned long)outputCount, (unsigned long)handlerCount,
+          pixelHandler ? "yes" : "no", hasStillOutput ? "yes" : "no");
+  if (!outputCount) {
+    fprintf(stderr, "camera-diag: start exit status=-12780 reason=no_outputs\n");
     pthread_mutex_unlock(&state->lock);
     return -12780;
   }
@@ -738,16 +795,25 @@ static int start_stream(CFTypeRef stream) {
   uint64_t expectedSession = state->session;
   pthread_mutex_unlock(&state->lock);
 
+  errno = 0;
   int fd = open(device, O_RDWR | O_CLOEXEC);
+  int openErrno = errno;
+  fprintf(stderr, "camera-diag: start open path=%s fd=%d errno=%d\n",
+          device ? device : "(null)", fd, openErrno);
   if (fd < 0) {
     perror("camera-provider open");
+    fprintf(stderr, "camera-diag: start exit status=-12780 reason=open_failed errno=%d\n", openErrno);
     return -12780;
   }
+  errno = 0;
   int control = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  int fcntlErrno = errno;
   if (control < 0) {
     close(fd);
+    fprintf(stderr, "camera-diag: start exit status=-12780 reason=fcntl_failed errno=%d\n", fcntlErrno);
     return -12780;
   }
+  fprintf(stderr, "camera-diag: start control fd=%d state=ok\n", control);
 
   pthread_mutex_lock(&state->lock);
   if (state->control || state->session != expectedSession) {
@@ -755,6 +821,8 @@ static int start_stream(CFTypeRef stream) {
     pthread_mutex_unlock(&state->lock);
     close(control);
     close(fd);
+    fprintf(stderr, "camera-diag: start exit status=%d reason=session_changed already_running=%s\n",
+            alreadyRunning ? 0 : -12780, alreadyRunning ? "yes" : "no");
     return alreadyRunning ? 0 : -12780;
   }
   while (state->pumping)
@@ -764,6 +832,8 @@ static int start_stream(CFTypeRef stream) {
     pthread_mutex_unlock(&state->lock);
     close(control);
     close(fd);
+    fprintf(stderr, "camera-diag: start exit status=%d reason=session_changed_after_wait already_running=%s\n",
+            alreadyRunning ? 0 : -12780, alreadyRunning ? "yes" : "no");
     return alreadyRunning ? 0 : -12780;
   }
   uint64_t session = ++state->session;
@@ -772,6 +842,8 @@ static int start_stream(CFTypeRef stream) {
   state->pumping = true;
   state->hasPumpThread = false;
   CFRetain(stream);
+  fprintf(stderr, "camera-diag: start exit status=0 session=%llu control=%d\n",
+          (unsigned long long)session, control);
   pthread_mutex_unlock(&state->lock);
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
                  ^{
@@ -779,7 +851,6 @@ static int start_stream(CFTypeRef stream) {
                  });
   return 0;
 }
-
 static void stream_dispose(CFTypeRef o) {
   stop_stream(o);
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
@@ -842,14 +913,44 @@ static const struct Base dev_base = {.version = 1,
 static const struct Table dev_table = {NULL, &dev_base, device_methods};
 int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
                            CFTypeRef *out) {
+  unsigned long long callId =
+      __atomic_add_fetch(&cameraDiagCreateCount, 1ULL, __ATOMIC_RELAXED);
+  fprintf(stderr,
+          "camera-diag: ISPCreate enter id=%llu out=%s deviceID=%s thread=0x%llx time_ms=%llu\n",
+          callId, out ? "yes" : "no", deviceID ? "yes" : "no",
+          camera_diag_thread_id(), camera_diag_now_ms());
+  const char *profilePathC = IDROID_CAMERA_PROFILE_PATH;
+  NSString *profilePath = [NSString stringWithUTF8String:profilePathC];
+  BOOL profileExists = [[NSFileManager defaultManager] fileExistsAtPath:profilePath];
+  fprintf(stderr, "camera-diag: profile path=%s exists=%s\n",
+          profilePathC, profileExists ? "yes" : "no");
+  NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:profilePath];
+  NSArray *devices = [profile isKindOfClass:[NSDictionary class]]
+                         ? profile[@"AVCaptureDevices"]
+                         : nil;
+  if (![devices isKindOfClass:[NSArray class]]) devices = nil;
+  if (profile)
+    fprintf(stderr, "camera-diag: profile parsed=yes devices=%lu\n",
+            (unsigned long)devices.count);
+  else
+    fprintf(stderr, "camera-diag: profile parsed=no devices=0\n");
   (void)deviceID;
-  NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
-      @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
   NSMutableArray *streams = [NSMutableArray array];
-  NSArray *devices = profile[@"AVCaptureDevices"];
+  NSUInteger deviceIndex = 0;
   for (NSDictionary *device in devices) {
+    if (![device isKindOfClass:[NSDictionary class]]) {
+      fprintf(stderr, "camera-diag: device index=%lu skip=not_dict\n",
+              (unsigned long)deviceIndex);
+      deviceIndex++;
+      continue;
+    }
     NSString *name = device[@"uniqueName"];
-    if (![name isKindOfClass:[NSString class]]) continue;
+    if (![name isKindOfClass:[NSString class]]) {
+      fprintf(stderr, "camera-diag: device index=%lu skip=no_name\n",
+              (unsigned long)deviceIndex);
+      deviceIndex++;
+      continue;
+    }
     // fwprep names each prepared device's stream; a profile prepared before it did, by name.
     int kind = [device[@"iDroidStream"] intValue];
     if (!kind && [name isEqualToString:@"Front Camera"]) kind = 7;
@@ -857,18 +958,44 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     const char *path = kind == 5 ? "/dev/idroid-camera-stream"
                      : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
                      : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
-    if (!path) continue;
+    if (!path) {
+      fprintf(stderr, "camera-diag: device index=%lu name=%s kind=%d skip=no_node\n",
+              (unsigned long)deviceIndex, name.UTF8String, kind);
+      deviceIndex++;
+      continue;
+    }
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
     if (![port isKindOfClass:[NSString class]])
       port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide" : @"PortTypeBack";
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
+    if (![formats isKindOfClass:[NSDictionary class]]) formats = nil;
+    NSUInteger formatCount = formats.count;
     // Prepared profiles have one physical stream format per wide-angle lens.
-    NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;
-    if (!format) continue;
+    NSDictionary *format = formatCount == 1 ? [formats allValues].firstObject : nil;
+    if (!format) {
+      fprintf(stderr,
+              "camera-diag: device index=%lu name=%s kind=%d skip=formats count=%lu\n",
+              (unsigned long)deviceIndex, name.UTF8String, kind,
+              (unsigned long)formatCount);
+      deviceIndex++;
+      continue;
+    }
+    fprintf(stderr,
+            "camera-diag: device index=%lu name=%s kind=%d port=%s node=%s formats=%lu\n",
+            (unsigned long)deviceIndex, name.UTF8String, kind, port.UTF8String,
+            path, (unsigned long)formatCount);
     CFTypeRef stream = NULL;
     int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);
-    if (err) return err;
+    if (err) {
+      fprintf(stderr,
+              "camera-diag: CMDerivedObjectCreate stream fail index=%lu err=%d\n",
+              (unsigned long)deviceIndex, err);
+      return camera_diag_create_exit(err);
+    }
+    fprintf(stderr,
+            "camera-diag: CMDerivedObjectCreate stream ok index=%lu err=0\n",
+            (unsigned long)deviceIndex);
     struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
     pthread_mutex_init(&state->lock, NULL);
     pthread_cond_init(&state->done, NULL);
@@ -882,15 +1009,20 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];
     [streams addObject:(id)stream];
     CFRelease(stream);
+    fprintf(stderr, "camera-diag: stream port=%d node=%s unique=%s\n",
+            kind, path, name.UTF8String);
+    deviceIndex++;
   }
-  if (!streams.count) return -12780;
+  fprintf(stderr, "camera-diag: streams count=%lu\n", (unsigned long)streams.count);
+  if (!streams.count) return camera_diag_create_exit(-12780);
   int err = CMDerivedObjectCreate(alloc, &dev_table, FigCaptureDeviceGetClassID(), out);
+  fprintf(stderr, "camera-diag: CMDerivedObjectCreate device %s err=%d\n",
+          err ? "fail" : "ok", err);
   if (!err)
     *(CFArrayRef *)CMBaseObjectGetDerivedStorage(*out) = CFArrayCreateCopy(alloc, (CFArrayRef)streams);
   fprintf(stderr, "camera-provider create %d\n", err);
-  return err;
+  return camera_diag_create_exit(err);
 }
-
 __attribute__((constructor)) static void registerCameraEncoder(void) {
   registerVideoEncoder(kCMVideoCodecType_H264, nil);
 }
