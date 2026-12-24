@@ -35,6 +35,7 @@
 #include "commpage.h"
 #include "fileport.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "torch.h"
 #include "wifi.h"
@@ -289,6 +290,31 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
+// R117.7: Android microphone PCM (MicLink) reaches the guest CoreAudio HAL through two
+// private FIFOs beside the guest root. The audio server is the only guest client: pcm is
+// read-only, demand is read/write so the host always sees a reader and the guest can signal
+// each input IO cycle. FIFOs are never created here; MicLink prepares them on the host side.
+Sys open_microphone(int dflags, bool demand) {
+  const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
+  if (!identity::phone() || strcmp(g_exe_path, "/usr/libexec/audiomxd") ||
+      dflags != (mode | d::O_NONBLOCK_ | d::O_CLOEXEC_))
+    return Sys::fail(d::EACCES_);
+  char fifo[path::kMax];
+  if (const int plen = snprintf(fifo, sizeof fifo, "%s/../%s", path::root(),
+                                demand ? "mic-demand.fifo" : "mic-pcm.fifo");
+      plen < 0 || static_cast<size_t>(plen) >= sizeof fifo)
+    return Sys::fail(d::ENAMETOOLONG_);
+  int fd = open(fifo, (demand ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return host(fd);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() ||
+      (st.st_mode & 07777) != 0600 || st.st_nlink != 1) {
+    close(fd);
+    return Sys::fail(d::EACCES_);
+  }
+  return host(fd);
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
@@ -366,6 +392,8 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
+  if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
+  if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first.

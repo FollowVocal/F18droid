@@ -35,6 +35,9 @@ final class GuestFiles {
      * before; the registry/version refresh and its verification are BootGuard's job.
      */
     static void prepareRoot(Context c, File root) {
+        // R117.7: create/remove the microphone FIFOs beside the guest root (files/ios18)
+        // before fwprep writes the Camera profile, so cameraCommand sees this boot's state.
+        MicLink.prepare(c, root.getParentFile());
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
@@ -122,11 +125,12 @@ final class GuestFiles {
             Log.w(TAG, "cannot refresh camera inventory (see " + logPath + ")", e);
         }
         try {
-            // R0200 has no Android microphone input bridge (no MicLink): keep the firmware's
-            // microphone device out of the profile so video capture does not stall at audio startup.
+            // R117.7: expose the firmware Microphone device only when this boot has live
+            // MicLink FIFOs; without them Camera.app would stall at audio startup, so the
+            // profile keeps the microphone out and video records silently as before.
             ProcessBuilder camera = cameraCommand(fwprepBinary(c), root,
                     new File(staging, "H13ISP.mediacapture"), new File(c.getFilesDir(), "camera-capabilities.json"),
-                    lenses, false);
+                    lenses, MicLink.available(c));
             if (camera == null) return;
             Process p = camera.redirectErrorStream(true).redirectOutput(log).start();
             if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {

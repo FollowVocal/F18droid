@@ -65,6 +65,31 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request != MicLink.REQUEST) return;
+        boolean granted = results.length != 0 &&
+                results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (granted) MicLink.toggle(this, true);
+        render();
+        if (!granted) {
+            // Denial (including "don't ask again") leaves silent video recording intact:
+            // no FIFO is prepared, no Microphone device is put in the Camera profile.
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.settings_microphone)
+                    .setMessage(R.string.settings_microphone_denied)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .setNeutralButton(R.string.settings_microphone_settings, (d, w) -> {
+                        try {
+                            startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    android.net.Uri.parse("package:" + getPackageName())));
+                        } catch (android.content.ActivityNotFoundException ignored) {}
+                    })
+                    .show();
+        }
+    }
+
+    @Override
     protected void onCreate(Bundle saved) {
         Ui.applyTheme(this);
         Ui.applyIcon(this);
@@ -327,6 +352,16 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.settings_camera_gallery_sync_detail),
                     prefs.getBoolean(CameraLink.GALLERY_SYNC, true),
                     (button, checked) -> prefs.edit().putBoolean(CameraLink.GALLERY_SYNC, checked).apply());
+            // R117.7: opt-in microphone capture for Camera.app videos. Permission is requested
+            // here, never silently; enabling applies on the next iOS start when MicLink prepares
+            // its FIFOs and fwprep adds the Microphone device to the Camera profile.
+            ui.switchRow(guest, getString(R.string.settings_microphone),
+                    getString(R.string.settings_microphone_detail),
+                    MicLink.optedIn(this) && MicLink.enabled(this),
+                    (button, checked) -> {
+                        MicLink.toggle(this, checked);
+                        render();
+                    });
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
 

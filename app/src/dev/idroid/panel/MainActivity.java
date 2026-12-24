@@ -26,6 +26,7 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private AudioLink sound;
+    private MicLink mic;               // Android microphone -> guest DigitalMic (R117.7)
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private final BluetoothPower bluetooth = new BluetoothPower(this);
@@ -93,6 +94,7 @@ public final class MainActivity extends Activity {
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
+        mic = new MicLink(this);
         panel.setLink(link);
         homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
         fpsOverlayEnabled = Ui.showIosFps(this);
@@ -571,6 +573,7 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(resumed && !small);
         if (fpsOverlay != null) fpsOverlay.setForeground(resumed && !small, small);
         bluetooth.focus(resumed && hasWindowFocus() && !small);
+        if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();
@@ -616,12 +619,14 @@ public final class MainActivity extends Activity {
         applyImmersiveMode();
         refreshPanelInsets();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
+        if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
     }
 
     @Override
     protected void onPause() {
         resumed = false;
         bluetooth.focus(false);
+        if (mic != null) mic.focus(false);
         if (panel != null) panel.cancelTouches();
         returnKey.cancel();
         View decor = getWindow().peekDecorView();
@@ -682,6 +687,7 @@ public final class MainActivity extends Activity {
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
         bluetooth.focus(resumed && hasFocus && !isInPictureInPictureMode());
+        if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
     }
 
     @Override
@@ -729,7 +735,15 @@ public final class MainActivity extends Activity {
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
             if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
             else BackgroundService.stop();
-            if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
+            if (state == Kernel.State.RUNNING) {
+                // R117.7: boot has prepared (or removed) the MicLink FIFOs; start capture only
+                // if the panel is already foreground and focused.
+                runOnUiThread(() -> {
+                    if (mic != null && resumed && hasWindowFocus() && !isInPictureInPictureMode())
+                        mic.focus(true);
+                });
+                if (Kernel.started()) watchBoot(app);
+            }
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this, startSound::outputLatencyMs);
@@ -853,6 +867,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         bluetooth.stop();
+        if (mic != null) mic.focus(false);
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);

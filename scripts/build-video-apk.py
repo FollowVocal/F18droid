@@ -26,8 +26,8 @@ import sys
 import zipfile
 
 EXPECTED_APP_ID = "org.f18droid.panel.preview"
-EXPECTED_VERSION_CODE = 1231
-EXPECTED_VERSION_NAME = "0.2.0-alpha.8"
+EXPECTED_VERSION_CODE = 1232
+EXPECTED_VERSION_NAME = "0.2.0-alpha.9"
 EXPECTED_PREVIEW_CERT_SHA256 = "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f"
 TRACKED_ABH_REL = os.path.join(
     "experimental", "host", "java", "dev", "idroid", "panel", "ApprovedBuildHashes.java"
@@ -187,7 +187,7 @@ def compile_java(repo, work, sdk, generated_abh, host_only=False):
         if not os.path.isfile(os.path.join(classes, "dev", "idroid", "panel", cls + ".class")):
             fail("compiled class missing: " + cls)
     if not host_only:
-        for cls in ("Kernel", "VideoDecoderLink", "VideoEncoderLink", "CameraLink", "CameraVideoGallery", "AvcProtocol"):
+        for cls in ("Kernel", "MicLink", "VideoDecoderLink", "VideoEncoderLink", "CameraLink", "CameraVideoGallery", "AvcProtocol"):
             if not os.path.isfile(os.path.join(classes, "dev", "idroid", "panel", cls + ".class")):
                 fail("compiled class missing: " + cls)
     return bt, jar, classes
@@ -260,11 +260,11 @@ def prepare(args, repo, work, host_only=False):
 
 def build_apk(args, repo, sdk, work, prep):
     for label, value in (("--isp", args.isp), ("--zoom", args.zoom), ("--fwprep", args.fwprep),
-                         ("--base-apk", args.base_apk), ("--out-apk", args.out_apk)):
+                         ("--audio-driver", args.audio_driver), ("--base-apk", args.base_apk), ("--out-apk", args.out_apk)):
         if not value:
             fail("full build requires " + label)
     for label, value in (("--isp", args.isp), ("--zoom", args.zoom), ("--fwprep", args.fwprep),
-                         ("--base-apk", args.base_apk)):
+                         ("--audio-driver", args.audio_driver), ("--base-apk", args.base_apk)):
         if not os.path.isfile(value):
             fail("%s file missing: %s" % (label, value))
     out_apk = os.path.abspath(args.out_apk)
@@ -349,6 +349,10 @@ def build_apk(args, repo, sdk, work, prep):
     # Non-shared-cache preload copy: byte-identical to the provider asset.
     shutil.copy2(args.isp, os.path.join(payload, "assets", "daemons", "idroid-h13isp.dylib"))
     shutil.copy2(args.zoom, os.path.join(payload, "assets", "daemons", "idroid-camera-zoom.dylib"))
+    # R117.7: replace the R0200 speaker-only iDroidAudio driver with the rebuilt DigitalMic HAL.
+    audio_dir = os.path.join(payload, "assets", "audio", "iDroidAudio.driver")
+    os.makedirs(audio_dir, exist_ok=True)
+    shutil.copy2(args.audio_driver, os.path.join(audio_dir, "iDroidAudio"))
 
     ndk = os.environ.get("ANDROID_NDK") or os.path.expanduser("~/dev/env/android-sdk/ndk/29.0.14206865")
     prebuilt_root = os.path.join(ndk, "toolchains", "llvm", "prebuilt")
@@ -434,6 +438,7 @@ def build_apk(args, repo, sdk, work, prep):
             "preload_sha256": sha256_file(os.path.join(payload, "assets", "daemons", "idroid-h13isp.dylib")),
             "zoom_sha256": sha256_file(args.zoom),
             "fwprep_sha256": sha256_file(args.fwprep),
+            "audio_driver_sha256": sha256_file(args.audio_driver),
             "panel_sha256": sha256_file(os.path.join(libdir, "libidroidpanel.so")),
             "relay_sha256": sha256_file(os.path.join(libdir, "libidroidrelay.so")),
         },
@@ -483,6 +488,7 @@ def main():
     ap.add_argument("--isp")
     ap.add_argument("--zoom")
     ap.add_argument("--fwprep")
+    ap.add_argument("--audio-driver")
     ap.add_argument("--base-apk")
     ap.add_argument("--out-apk")
     ap.add_argument("--info-json")

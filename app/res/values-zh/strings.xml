@@ -175,6 +175,10 @@
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
     <string name="settings_camera_gallery_sync">同步 iOS 拍摄照片到 Android 相册</string>
     <string name="settings_camera_gallery_sync_detail">在 iOS 相机中拍摄的新照片会自动保存到 Android 系统相册（DCIM/Camera/F18droid），仅处理新照片，无需重启。</string>
+    <string name="settings_microphone">iPhone 麦克风</string>
+    <string name="settings_microphone_detail">在 iPhone 相机拍摄的视频中录制本机麦克风声音。需要麦克风权限；下次 iOS 启动时生效。关闭则保持静音录像。</string>
+    <string name="settings_microphone_denied">麦克风权限被拒绝，视频仍会静音录制。可在 Android 应用设置中允许麦克风权限后重新开启此选项。</string>
+    <string name="settings_microphone_settings">应用设置</string>
     <string name="settings_pip">画中画</string>
     <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
