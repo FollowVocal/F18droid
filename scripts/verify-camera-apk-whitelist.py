@@ -5,7 +5,7 @@
 Checks the final ZIP payload, not intermediate files:
 - lib/arm64-v8a/libikernel.so SHA-256 equals the generated whitelist hash;
 - classes.dex contains that exact 64-char hash and does not contain a forbidden stale hash;
-- optional required payload hashes for ISP, CameraZoom, fwprep and native panel lib;
+- optional required payload hashes for ISP (including the byte-identical preload copy), CameraZoom, fwprep and native panel lib;
 - libikernel_exp22g100.so is not packaged.
 """
 
@@ -79,6 +79,7 @@ def main():
 
         for label, member, want in (
             ("isp", "assets/camera/H13ISP.mediacapture", args.isp),
+            ("preload", "assets/daemons/idroid-h13isp.dylib", args.isp),
             ("zoom", "assets/daemons/idroid-camera-zoom.dylib", args.zoom),
             ("fwprep", "lib/arm64-v8a/libfwprep.so", args.fwprep),
             ("panel", "lib/arm64-v8a/libidroidpanel.so", args.panel),

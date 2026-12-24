@@ -7,6 +7,7 @@
 #include <CoreMedia/CMSync.h>
 #include <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -30,6 +31,8 @@ extern bool cameraEncoderStarting(void);
 #define IDROID_CAMERA_PROFILE_PATH \
   "/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
 #endif
+
+static int cameraDiagPreloaded = 0;
 
 /* R117-CAMERA-10.1 diagnostics: read-only instrumentation for the silent failure paths.
    No production decision depends on these values. */
@@ -919,6 +922,8 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
           "camera-diag: ISPCreate enter id=%llu out=%s deviceID=%s thread=0x%llx time_ms=%llu\n",
           callId, out ? "yes" : "no", deviceID ? "yes" : "no",
           camera_diag_thread_id(), camera_diag_now_ms());
+  fprintf(stderr, "camera-diag: provider entry=ISPCaptureDeviceCreate preload=%s\n",
+          cameraDiagPreloaded ? "yes" : "no");
   const char *profilePathC = IDROID_CAMERA_PROFILE_PATH;
   NSString *profilePath = [NSString stringWithUTF8String:profilePathC];
   BOOL profileExists = [[NSFileManager defaultManager] fileExistsAtPath:profilePath];
@@ -1014,13 +1019,20 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     deviceIndex++;
   }
   fprintf(stderr, "camera-diag: streams count=%lu\n", (unsigned long)streams.count);
-  if (!streams.count) return camera_diag_create_exit(-12780);
+  if (!streams.count) {
+    fprintf(stderr, "camera-diag: provider error stage=streams reason=no_streams\n");
+    fprintf(stderr, "camera-diag: provider create result=fail err=-12780\n");
+    return camera_diag_create_exit(-12780);
+  }
   int err = CMDerivedObjectCreate(alloc, &dev_table, FigCaptureDeviceGetClassID(), out);
   fprintf(stderr, "camera-diag: CMDerivedObjectCreate device %s err=%d\n",
           err ? "fail" : "ok", err);
-  if (!err)
+  if (err)
+    fprintf(stderr, "camera-diag: provider error stage=CMDerivedObjectCreate err=%d\n", err);
+  else
     *(CFArrayRef *)CMBaseObjectGetDerivedStorage(*out) = CFArrayCreateCopy(alloc, (CFArrayRef)streams);
   fprintf(stderr, "camera-provider create %d\n", err);
+  fprintf(stderr, "camera-diag: provider create result=%s err=%d\n", err ? "fail" : "ok", err);
   return camera_diag_create_exit(err);
 }
 
@@ -1032,5 +1044,14 @@ int H13ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
   return ISPCaptureDeviceCreate(alloc, deviceID, out);
 }
 __attribute__((constructor)) static void registerCameraEncoder(void) {
+  cameraDiagPreloaded = 1;
+  const char *inject = getenv("DYLD_INSERT_LIBRARIES");
+  Dl_info info;
+  const char *self = "-";
+  if (dladdr((void *)&registerCameraEncoder, &info) && info.dli_fname)
+    self = info.dli_fname;
+  fprintf(stderr, "camera-diag: preload enter pid=%d inject=%s\n",
+          getpid(), inject ? inject : "-");
   registerVideoEncoder(kCMVideoCodecType_H264, nil);
+  fprintf(stderr, "camera-diag: preload result=ok self=%s encoder=h264\n", self);
 }

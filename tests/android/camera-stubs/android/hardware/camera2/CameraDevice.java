@@ -5,6 +5,8 @@ import java.util.List;
 public class CameraDevice {
     public static final int TEMPLATE_PREVIEW = 1;
     public static final int TEMPLATE_STILL_CAPTURE = 2;
+    public static final int ERROR_CAMERA_DEVICE = 4;
+    public static final int ERROR_CAMERA_SERVICE = 5;
     private final String id;
     public int closeCount;
     public CameraDevice(String id) { this.id = id; }
@@ -16,6 +18,8 @@ public class CameraDevice {
         lastSessionCallback = cb;
     }
     public static abstract class StateCallback {
+        public static final int ERROR_CAMERA_DEVICE = 4;
+        public static final int ERROR_CAMERA_SERVICE = 5;
         public abstract void onOpened(CameraDevice d);
         public abstract void onDisconnected(CameraDevice d);
         public abstract void onError(CameraDevice d, int error);

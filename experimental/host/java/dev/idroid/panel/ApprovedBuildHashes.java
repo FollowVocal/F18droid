@@ -30,7 +30,7 @@ final class ApprovedBuildHashes {
     static final String PREVIEW_CERT_SHA256 =
             "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f";
 
-    static final int VERSION_CODE = 1222;
+    static final int VERSION_CODE = 1223;
     static final String VERSION_NAME = "0.2.0-alpha.1";
     static final String PACKAGE_NAME = "org.f18droid.panel.preview";
 

@@ -31,12 +31,17 @@ public final class Camera2ErrorTraceTest {
         CameraLinkTestSupport.clearLog();
         CameraLinkTestSupport.invokeOpen(link, client);
 
-        // CameraDevice.onError raw code is recorded before the existing release/disconnect path.
+        // CameraDevice.onError raw code is recorded; upstream recovery keeps the guest socket
+        // and schedules a retry instead of cutting iOS's stream.
         CameraDevice device = new CameraDevice("0");
         cm.lastCallback.onError(device, 3);
         CameraLinkTestSupport.assertLog("CameraDevice.onError id=0 error=3");
-        CameraLinkTestSupport.assertLog("disconnect");
+        CameraLinkTestSupport.assertNoLog("disconnect");
         if (device.closeCount != 1) throw new AssertionError("error path did not close device");
+        if (!Boolean.TRUE.equals(CameraLinkTestSupport.get(link, "lost")))
+            throw new AssertionError("error path did not schedule recovery");
+        if (((Integer) CameraLinkTestSupport.get(link, "retries")) != 1)
+            throw new AssertionError("error path did not count retry");
 
         // CameraDevice.onDisconnected is separately observable.
         CameraDevice other = new CameraDevice("0");

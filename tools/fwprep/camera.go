@@ -96,11 +96,19 @@ func cameraCmd(args []string) error {
 		return fmt.Errorf("empty camera provider")
 	}
 	target := filepath.Join(root, "System/Library/MediaCapture/H13ISP.mediacapture")
-	if err = os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-		return err
-	}
-	if err = writeCameraFile(target, module); err != nil {
-		return err
+	preload := filepath.Join(root, "usr/libexec/idroid-h13isp.dylib")
+	for _, dest := range []string{target, preload} {
+		if err = os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+			return err
+		}
+		if err = writeCameraFile(dest, module); err != nil {
+			return err
+		}
+		// The provider is loaded by dyld before cameracaptured's main(): keep both
+		// the cache-shadowed compatibility path and the preload copy world-readable.
+		if err = os.Chmod(dest, 0644); err != nil {
+			return err
+		}
 	}
 	if err = writeCameraFile(path, profile); err != nil {
 		return err

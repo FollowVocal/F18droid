@@ -16,4 +16,10 @@ public class CameraManager {
     public void openCamera(String id, CameraDevice.StateCallback cb, Handler h) throws CameraAccessException {
         openCalls++; openedId = id; lastCallback = cb;
     }
+    public static abstract class AvailabilityCallback {
+        public void onCameraAvailable(String id) {}
+        public void onCameraAccessPrioritiesChanged() {}
+    }
+    public void registerAvailabilityCallback(AvailabilityCallback cb, Handler h) {}
+    public void unregisterAvailabilityCallback(AvailabilityCallback cb) {}
 }

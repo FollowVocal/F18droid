@@ -166,9 +166,7 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
   return path::resolve(gpth, follow, host_out, nullptr, b);
 }
 
-Sys open_camera(int flags, uint8_t stream) {
-  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
-    return Sys::fail(d::EACCES_);
+Sys open_camera_bridge(int flags, uint8_t stream) {
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
   if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../camera.sock", path::root()) >=
@@ -198,6 +196,20 @@ Sys open_camera(int flags, uint8_t stream) {
     return Sys::fail(d::err(err));
   }
   return host(fd);
+}
+
+Sys open_camera(int flags, uint8_t stream) {
+  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
+    return Sys::fail(d::EACCES_);
+  return open_camera_bridge(flags, stream);
+}
+
+// Rear zoom channel opened by guest CameraZoom.m in Camera.app (or cameracaptured).
+Sys open_camera_zoom(int flags) {
+  bool allowed = !strcmp(g_exe_path, "/usr/libexec/cameracaptured") ||
+                 std::string_view(g_exe_path).ends_with("/Camera.app/Camera");
+  if (!allowed || (flags & O_ACCMODE) == O_RDONLY) return Sys::fail(d::EACCES_);
+  return open_camera_bridge(flags, 10);
 }
 
 // The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
@@ -301,6 +313,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
   if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
+  if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,

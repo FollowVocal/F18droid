@@ -47,6 +47,63 @@ final class VideoEncoderLink {
         int rate = 30, bits = w * h * 9;
         if (bits <= 0) return;
         String mime = MediaFormat.MIMETYPE_VIDEO_AVC;
+        MediaCodecInfo[] infos;
+        try {
+            infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Hardware " + mime + " unavailable", e);
+            return;
+        }
+        MediaCodec codec = null;
+        // Prefer an encoder that accepts the requested bitrate as-is; then retry
+        // candidates whose advertised bitrate range requires clamping (upstream AVC
+        // negotiation). Mode 9 HEVC stays isolated from this camera path.
+        for (boolean allowClamp : new boolean[] {false, true}) {
+            if (codec != null) break;
+            for (MediaCodecInfo entry : infos) {
+                try {
+                    if (!isHardware(entry, mime)) continue;
+                    MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(mime);
+                    MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+                    int cMin = 0, cMax = 0;
+                    if (video != null) {
+                        android.util.Range<Integer> range = video.getBitrateRange();
+                        if (range != null) {
+                            cMin = range.getLower();
+                            cMax = range.getUpper();
+                        }
+                    }
+                    int candidateBits = clampBitrate(bits, cMin, cMax);
+                    if (!allowClamp && candidateBits != bits) continue;
+                    if (allowClamp && candidateBits == bits) continue;
+                    MediaFormat format = makeFormat(mime, w, h, rate, candidateBits);
+                    if (!caps.isFormatSupported(format)) continue;
+                    codec = MediaCodec.createByCodecName(entry.getName());
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    codec.start();
+                    if (candidateBits != bits)
+                        Log.i(TAG, "AVC bitrate clamped " + bits + " -> " + candidateBits);
+                    break;
+                } catch (IOException | RuntimeException e) {
+                    Log.w(TAG, "Hardware " + entry.getName() + " unavailable", e);
+                    if (codec != null) {
+                        codec.release();
+                        codec = null;
+                    }
+                }
+            }
+        }
+        if (codec == null) return;
+        try {
+            new VideoEncoderLink(codec, w, h, rate).record(socket, in, out);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Hardware AVC failed", e);
+        } finally {
+            codec.release();
+        }
+    }
+
+    private static MediaFormat makeFormat(String mime, int w, int h, int rate, int bits) {
         MediaFormat format = MediaFormat.createVideoFormat(mime, w, h);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, NV12);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, rate);
@@ -58,23 +115,14 @@ final class VideoEncoderLink {
         format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC);
         format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
         format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
-        MediaCodec codec = null;
-        try {
-            for (MediaCodecInfo entry : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-                if (!isHardware(entry, mime)) continue;
-                MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(mime);
-                if (!caps.isFormatSupported(format)) continue;
-                codec = MediaCodec.createByCodecName(entry.getName());
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                codec.start();
-                new VideoEncoderLink(codec, w, h, rate).record(socket, in, out);
-                return;
-            }
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Hardware " + mime + " unavailable", e);
-        } finally {
-            if (codec != null) codec.release();
-        }
+        return format;
+    }
+
+    static int clampBitrate(int requested, int min, int max) {
+        if (max <= 0 || min > max) return requested;
+        if (requested < min) return min;
+        if (requested > max) return max;
+        return requested;
     }
 
     private static boolean isHardware(MediaCodecInfo entry, String mime) {

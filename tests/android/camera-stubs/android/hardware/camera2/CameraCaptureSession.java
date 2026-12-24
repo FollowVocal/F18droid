@@ -11,6 +11,7 @@ public class CameraCaptureSession {
         public abstract void onConfigureFailed(CameraCaptureSession session);
     }
     public static abstract class CaptureCallback {
+        public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest req, TotalCaptureResult result) {}
         public void onCaptureFailed(CameraCaptureSession s, CaptureRequest req, CaptureFailure failure) {}
     }
 }

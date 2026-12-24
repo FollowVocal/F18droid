@@ -26,7 +26,7 @@ import sys
 import zipfile
 
 EXPECTED_APP_ID = "org.f18droid.panel.preview"
-EXPECTED_VERSION_CODE = 1222
+EXPECTED_VERSION_CODE = 1223
 EXPECTED_VERSION_NAME = "0.2.0-alpha.1"
 EXPECTED_PREVIEW_CERT_SHA256 = "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f"
 TRACKED_ABH_REL = os.path.join(
@@ -346,6 +346,8 @@ def build_apk(args, repo, sdk, work, prep):
         if os.path.exists(stale_path):
             os.unlink(stale_path)
     shutil.copy2(args.isp, os.path.join(payload, "assets", "camera", "H13ISP.mediacapture"))
+    # Non-shared-cache preload copy: byte-identical to the provider asset.
+    shutil.copy2(args.isp, os.path.join(payload, "assets", "daemons", "idroid-h13isp.dylib"))
     shutil.copy2(args.zoom, os.path.join(payload, "assets", "daemons", "idroid-camera-zoom.dylib"))
 
     ndk = os.environ.get("ANDROID_NDK") or os.path.expanduser("~/dev/env/android-sdk/ndk/29.0.14206865")
@@ -429,6 +431,7 @@ def build_apk(args, repo, sdk, work, prep):
         "base_apk_sha256": sha256_file(args.base_apk),
         "inputs": {
             "isp_sha256": sha256_file(args.isp),
+            "preload_sha256": sha256_file(os.path.join(payload, "assets", "daemons", "idroid-h13isp.dylib")),
             "zoom_sha256": sha256_file(args.zoom),
             "fwprep_sha256": sha256_file(args.fwprep),
             "panel_sha256": sha256_file(os.path.join(libdir, "libidroidpanel.so")),

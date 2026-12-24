@@ -245,11 +245,19 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --system-env
+// The strings added to a program's environment, into `out` (room for 23): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
+constexpr int kGuestEnvCapacity = 23;
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
+  auto add = [&](const char* value) {
+    if (n >= kGuestEnvCapacity) {
+      logf("ikernel: guest_env capacity exceeded path=%s", gpath);
+      return;
+    }
+    out[n++] = value;
+  };
   const bool traced = only_matches(gpath);
   for (int i = 0; i < g_nguest_env; ++i) {
     if (!g_guest_env_all[i] && !traced) continue;
@@ -260,32 +268,41 @@ int guest_env(const char* gpath, const char** out) {
     bool replaced = false;
     for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
       replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-    if (!replaced) out[n++] = g_guest_env[i];
+    if (!replaced) add(g_guest_env[i]);
   }
   if (wallpaper_jpeg::applies && wallpaper_jpeg::applies(gpath)) {
-    out[n++] = "CI_LOSSLESS_COMPRESSED_INTERMEDIATES=0";
-    out[n++] = "CI_LOSSY_COMPRESSED_INTERMEDIATES=0";
+    add("CI_LOSSLESS_COMPRESSED_INTERMEDIATES=0");
+    add("CI_LOSSY_COMPRESSED_INTERMEDIATES=0");
   }
-  if (g_panel_env) out[n++] = g_panel_env;
-  // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted. Respect an
-  // existing DYLD_INSERT_LIBRARIES (panel/developer override), require the phone identity and
-  // verify the signed Camera app before injecting.
+  if (g_panel_env) add(g_panel_env);
+  // Respect an existing DYLD_INSERT_LIBRARIES (panel/developer override); only the phone
+  // identity gets these injections. The guest launchd may clear DYLD variables for its
+  // children, so the preload is added at exec/spawn time for the exact system daemon path.
   bool dyldSet = false;
   for (int i = 0; i < n; ++i)
     if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) {
       dyldSet = true;
       break;
     }
-  if (!dyldSet && identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
-    char identifier[64], host[path::kMax];
-    if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
-        std::string_view(identifier) == "com.apple.camera" &&
-        path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+  if (!dyldSet && identity::phone()) {
+    if (std::string_view(gpath) == "/usr/libexec/cameracaptured") {
+      char host[path::kMax];
+      if (path::resolve("/usr/libexec/idroid-h13isp.dylib", true, host) == 0 && access(host, R_OK) == 0)
+        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-h13isp.dylib");
+    }
+    if (std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+      // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted;
+      // verify the signed Camera app before injecting.
+      char identifier[64], host[path::kMax];
+      if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
+          std::string_view(identifier) == "com.apple.camera" &&
+          path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
+        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib");
+    }
   }
   // Only the guest bluetoothd gets the VIRT transport, and only when main.cpp kept the
   // verified Bluetooth link enabled (null on the current 22G100 target).
-  if (bluetooth::socket_path && bluetooth::daemon(gpath)) out[n++] = bluetooth::kTransport;
+  if (bluetooth::socket_path && bluetooth::daemon(gpath)) add(bluetooth::kTransport);
   return n;
 }
 
@@ -862,7 +879,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
-  const char* added[19];
+  const char* added[24];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -1180,7 +1197,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
-  const char* added[19];
+  const char* added[24];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).

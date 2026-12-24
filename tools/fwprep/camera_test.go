@@ -101,6 +101,16 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	if string(read(filepath.Join(root, "System/Library/MediaCapture/H13ISP.mediacapture"))) != "updated" {
 		t.Fatal("provider was not upgraded")
 	}
+	preloadPath := filepath.Join(root, "usr/libexec/idroid-h13isp.dylib")
+	if string(read(preloadPath)) != "updated" {
+		t.Fatal("preload copy was not deployed from the same provider bytes")
+	}
+	if info, err := os.Stat(preloadPath); err != nil || info.Mode().Perm() != 0644 {
+		t.Fatalf("preload copy mode = %v, err %v", info, err)
+	}
+	if info, err := os.Stat(filepath.Join(root, "System/Library/MediaCapture/H13ISP.mediacapture")); err != nil || info.Mode().Perm() != 0644 {
+		t.Fatalf("provider mode = %v, err %v", info, err)
+	}
 	var got map[string]any
 	if _, err := plist.Unmarshal(read(profilePath), &got); err != nil {
 		t.Fatal(err)
