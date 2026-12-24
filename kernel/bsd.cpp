@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "bsd_aio.h"
+#include "avc.h"
 #include "bluetooth.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
@@ -198,6 +199,50 @@ Sys open_camera_bridge(int flags, uint8_t stream) {
   return host(fd);
 }
 
+// Android hardware decoder bridge (upstream aece28c43): the guest video decoder
+// daemon opens /dev/idroid-avc; the host VideoDecoderLink answers one admission
+// byte over avc.sock, so a missing host decoder falls back instead of stalling.
+Sys open_avc_bridge(int flags, unsigned codec) {
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../avc.sock", path::root()) >=
+      static_cast<int>(sizeof(address.sun_path))) return Sys::fail(d::ENAMETOOLONG_);
+  int fd = socket(AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
+  if (fd < 0) return host(fd);
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  ucred peer{};
+  socklen_t peer_len = sizeof(peer);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid()) {
+    close(fd);
+    return Sys::fail(d::EACCES_);
+  }
+  timeval timeout{4, 0};
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  int rcvbuf = 4 * 1024 * 1024, sndbuf = 512 * 1024;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+  uint8_t admitted = 0;
+  if (recv(fd, &admitted, 1, 0) != 1 || !avc::admitted(admitted, codec)) {
+    close(fd);
+    return Sys::fail(d::EBUSY_);
+  }
+  if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  return host(fd);
+}
+
 Sys open_camera(int flags, uint8_t stream) {
   if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
     return Sys::fail(d::EACCES_);
@@ -312,6 +357,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
   if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
+  if (unsigned codec = avc::requested ? avc::device_codec(host_path) : 0) {
+    if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
+    if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
+      return Sys::fail(d::EACCES_);
+    return open_avc_bridge(lflags | O_CLOEXEC, codec);
+  }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);

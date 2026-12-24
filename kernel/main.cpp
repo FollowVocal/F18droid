@@ -14,6 +14,7 @@
 #include <string>
 
 #include "battery.h"
+#include "avc.h"
 #include "bluetooth.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -111,6 +112,8 @@ int main(int argc, char** argv) {
       proc::g_guest_env_all[proc::g_nguest_env] = argv[i][2] == 's';
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];
     }
+    else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
+    else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
     else if (!strcmp(argv[i], "--probe-after") && i + 1 < argc) g_probe_after = static_cast<uint32_t>(atoi(argv[++i]));
     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
       char* end;

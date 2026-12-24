@@ -67,8 +67,10 @@ pid_t fork_guest() {
   hostlink::wifi_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
+  probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  probes_after_fork();
   if (child == 0) path::fork_child();
   trap::necp_after_fork();
   fileport::after_fork(child == 0);

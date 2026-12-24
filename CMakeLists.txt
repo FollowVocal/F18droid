@@ -16,6 +16,7 @@ add_executable(ikernel
   kernel/darwin.cpp
   kernel/vm.cpp
   kernel/loader.cpp
+  kernel/avc.cpp
   kernel/commpage.cpp
   kernel/counter.cpp
   kernel/path.cpp

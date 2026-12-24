@@ -32,6 +32,8 @@ final class Kernel {
     private static volatile File managedExperimentalRecord;
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
+    // R117.6: Android hardware decoder bridge for Guest videocodecd (upstream aece28c43).
+    private static VideoDecoderLink video;
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
@@ -60,7 +62,10 @@ final class Kernel {
      */
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
+        if (process != null && process.isAlive()) {
+            attachVideoSupport(c, home(c));
+            return State.RUNNING;
+        }
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         CellularLink.start(c, home(c));
@@ -108,6 +113,7 @@ final class Kernel {
         BootGuard.Result result = BootGuard.run(plan);
         switch (result.outcome) {
             case ALREADY_RUNNING:
+                attachVideoSupport(c, home);
                 return State.RUNNING;
             case STARTED:
                 return State.RUNNING;
@@ -217,6 +223,15 @@ final class Kernel {
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
+        // R117.6: keep VideoToolbox sessions for Guest videocodecd/Photos playback on the
+        // Android hardware decoder. Only tell the kernel when the host socket is live, so
+        // a missing decoder never replaces the guest's built-in factory.
+        closeVideo();
+        if (Device.current(c) == Device.IOS18)
+            video = VideoDecoderLink.forBoot(home, new java.util.ArrayList<>(
+                    java.util.Collections.singletonList("--avc-decoder")), false);
+        boolean avcDecoder = video != null;
+        if (avcDecoder) cmd.add("--avc-decoder");
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         File ended = new File(home, "ikernel.reboot");
@@ -237,10 +252,26 @@ final class Kernel {
             ExitReport.watch(c, process);
             panelPort = port;
             savePort(c, port);
+            CameraVideoGallery.start(c, home);
             Log.i(TAG, "booted: " + ikernel);
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
         } catch (IOException e) {
+            closeVideo();
             throw e;
+        }
+    }
+
+    /** Reattaches decoder bridge and media watcher to a Guest boot started by an earlier process. */
+    private static void attachVideoSupport(Context c, File home) {
+        if (Device.current(c) != Device.IOS18) return;
+        if (video == null) video = VideoDecoderLink.reattach(home, false);
+        CameraVideoGallery.start(c, home);
+    }
+
+    private static void closeVideo() {
+        if (video != null) {
+            video.close();
+            video = null;
         }
     }
 
@@ -922,6 +953,8 @@ final class Kernel {
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
     private static void killAll(File home) {
+        closeVideo();
+        CameraVideoGallery.stop();
         killManagedExperimental(home);
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
