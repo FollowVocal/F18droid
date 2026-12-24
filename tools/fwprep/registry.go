@@ -194,20 +194,27 @@ type regNode struct {
 }
 
 // Values iBoot would fill in from syscfg; anything else left as a placeholder is dropped.
-var fills = map[string][]byte{
-	"serial-number":           []byte("F2LXJ0NN0D27\x00"),
-	"mlb-serial-number":       []byte("C07D27000000000AB\x00"),
-	"region-info":             []byte("CH/A\x00"),
-	"model-number":            []byte("MPUX3\x00"),
-	"regulatory-model-number": []byte("A2649\x00"),
-	"config-number":           make([]byte, 16),
-	"unique-chip-id":          u64(0x001A2B3C4D5E6F70),
-	"chip-id":                 u32(0x8110),
-	"board-id":                u32(0x0E),
-	"mac-address-wifi0":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
-	"mac-address-bluetooth0":  {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02},
-	"mac-address-ethernet0":   {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03},
-	"local-mac-address":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
+// Model/SoC fields come from the D27 DeviceModelProfile so the registry and the identity
+// manager cannot drift. Random per-install fields are overwritten by applyIdentityFills.
+var fills = buildFills()
+
+func buildFills() map[string][]byte {
+	p := d27Profile()
+	return map[string][]byte{
+		"serial-number":           []byte("F2LXJ0NN0D27\x00"),
+		"mlb-serial-number":       []byte("C07D27000000000AB\x00"),
+		"region-info":             append([]byte(p.RegionInfo), 0),
+		"model-number":            append([]byte(p.ModelNumber), 0),
+		"regulatory-model-number": append([]byte(p.RegulatoryModel), 0),
+		"config-number":           make([]byte, 16),
+		"unique-chip-id":          u64(0x001A2B3C4D5E6F70),
+		"chip-id":                 u32(p.ChipID),
+		"board-id":                u32(0x0E),
+		"mac-address-wifi0":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
+		"mac-address-bluetooth0":  {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02},
+		"mac-address-ethernet0":   {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03},
+		"local-mac-address":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
+	}
 }
 
 // Properties XNU adds to device tree nodes at boot.
@@ -250,11 +257,11 @@ type ids struct{ next uint64 }
 
 func (i *ids) take() uint64 { i.next++; return i.next - 1 }
 
-func dtToNodes(n *dtNode, id *ids) *regNode {
+func dtToNodes(n *dtNode, id *ids, deviceFills map[string][]byte) *regNode {
 	var props vDict
 	for _, p := range n.props {
 		if p.placeholder {
-			if f, ok := fills[p.name]; ok {
+			if f, ok := deviceFills[p.name]; ok {
 				props.set(p.name, vData(f))
 			}
 			continue
@@ -275,7 +282,7 @@ func dtToNodes(n *dtNode, id *ids) *regNode {
 		if removed[cstr(v)] {
 			continue
 		}
-		r.children = append(r.children, dtToNodes(c, id))
+		r.children = append(r.children, dtToNodes(c, id, deviceFills))
 	}
 	return r
 }
@@ -337,15 +344,23 @@ func cameraServices(id *ids) []*regNode {
 }
 
 func buildRegistry(dt *dtNode, camera bool) *regNode {
-	return buildRegistryWithVersion(dt, camera, defaultIOKitBuildVersion)
+	return buildRegistryWithVersionAndIdentity(dt, camera, defaultIOKitBuildVersion, nil)
 }
 
 // buildRegistryWithVersion is buildRegistry with the target firmware's IOKitBuildVersion.
-// A root-aware caller (writeRegistry) passes the firmware's verified version; makeRegistry
-// and the tests of the registry shape use the upstream default through buildRegistry.
+// A root-aware caller (writeRegistry) passes the firmware's verified version and the
+// per-installation device identity; tests of the registry shape use the registry defaults.
 func buildRegistryWithVersion(dt *dtNode, camera bool, ioKitBuildVersion string) *regNode {
+	return buildRegistryWithVersionAndIdentity(dt, camera, ioKitBuildVersion, nil)
+}
+
+func buildRegistryWithVersionAndIdentity(dt *dtNode, camera bool, ioKitBuildVersion string, devID *deviceIdentity) *regNode {
 	id := &ids{0x100000100}
-	tree := dtToNodes(dt, id)
+	deviceFills := fills
+	if devID != nil {
+		deviceFills = applyIdentityFills(fills, devID)
+	}
+	tree := dtToNodes(dt, id, deviceFills)
 	// Only services the kernel implements (or that are harmless when present) are published:
 	// a published service sends its clients down the hardware path.
 	services := []*regNode{
@@ -490,10 +505,14 @@ func buildRegistryWithVersion(dt *dtNode, camera bool, ioKitBuildVersion string)
 	if c, ok := dt.prop("compatible"); ok && len(c) > 1 {
 		compatible, board = c, cstr(c)
 	}
+	platformSerial, platformUUID := "F2LXJ0NN0D27", "6B0E3C9A-1D27-4F2A-9C11-D27A00000001"
+	if devID != nil {
+		platformSerial, platformUUID = devID.Serial, devID.UUID
+	}
 	platform := &regNode{name: board, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
-		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
-			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
+		props: vDict{{"IOPlatformSerialNumber", vStr(platformSerial)},
+			{"IOPlatformUUID", vStr(platformUUID)},
 			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
@@ -722,7 +741,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry). 8: the root's IOKitBuildVersion follows the verified
 // firmware version (and a phone root's identity carries its OS version metadata).
-const registryVersion = "8\n"
+const registryVersion = "9\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
@@ -961,7 +980,13 @@ func writeRegistry(root, dir string, dt *dtNode, keepTree []byte, profile string
 	if err := writeIdentity(root, dir, dt, rv); err != nil {
 		return fail(err)
 	}
-	reg := buildRegistryWithVersion(dt, false, iokitBuildVersionForState(rv))
+	// One persisted per-installation identity, created before registry.bin so the IOKit
+	// registry and DeviceTree fills carry the same serial/UUID/ECID/MACs ikernel will load.
+	devID, err := ensureDeviceIdentity(root)
+	if err != nil {
+		return fail(fmt.Errorf("device identity: %w", err))
+	}
+	reg := buildRegistryWithVersionAndIdentity(dt, false, iokitBuildVersionForState(rv), devID)
 	if err := writeVersionFile(filepath.Join(dir, registryFile), serializeRegistry(nodeValue(reg))); err != nil {
 		return fail(err)
 	}

@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "device_identity.h"
 #include "fileport.h"
 #include "iokit.h"
 #include "ipc.h"
@@ -639,10 +640,11 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_gethostuuid: {
-      // (uuid_t, timespec*): the platform UUID (IOPlatformUUID)
-      static const uint8_t kUuid[16] = {0x6B, 0x0E, 0x3C, 0x9A, 0x1D, 0x27, 0x4F, 0x2A,
-                                        0x9C, 0x11, 0xD2, 0x7A, 0x00, 0x00, 0x00, 0x01};
-      memcpy(gp<uint8_t>(a[0]), kUuid, 16);
+      // (uuid_t, timespec*): the platform UUID (IOPlatformUUID), shared with IOKit.
+      if (!copy_out(a[0], device_identity::uuid_bytes(), 16)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
       *out = Sys::ok();
       return true;
     }

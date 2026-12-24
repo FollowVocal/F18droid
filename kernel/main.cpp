@@ -19,6 +19,7 @@
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "device_identity.h"
 #include "torch.h"
 #include "wifi.h"
 #include "commpage.h"
@@ -183,6 +184,8 @@ int main(int argc, char** argv) {
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  device_identity::init();
+  if (!scratch) device_identity::sync_mobilegestalt_cache(root);
   if (bluetooth_socket) {
     // R117.1.1: compile-and-launch wiring only. supported() still gates the virtual H4
     // controller to the verified iPhone14,7 / 24B156 pair, so on the current 22G100

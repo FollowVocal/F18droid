@@ -62,6 +62,9 @@ if [ -x "$CXX" ]; then
     tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp \
     -o build/host/iokittest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/deviceidentitytest.cpp kernel/device_id.cpp kernel/device_profile.cpp kernel/device_identity.cpp kernel/identity.cpp kernel/log.cpp \
+    -o build/host/deviceidentitytest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -ldl -o build/host/framehinttest

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "identity.h"
+#include "device_identity.h"
 #include "iokit.h"
 
 #include <sys/mman.h>
@@ -982,6 +983,8 @@ void add_bluetooth_services() {
   service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");
 }
 
+void configure_platform();
+
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
@@ -1017,6 +1020,7 @@ void load() {
     }
   }
   sync_display_timing();
+  configure_platform();
   size_disk();
   add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
@@ -1094,6 +1098,130 @@ bool conforms(const Node& n, const std::string& cls) {
   for (const auto& c : n.chain)
     if (c == cls) return true;
   return n.cls == cls;
+}
+
+std::string g_default_serial;
+
+// Exposes the device-tree root as IOPlatformExpertDevice in both IODeviceTree and IOService
+// planes (matching XNU's platform expert device node) and populates IOPlatformSerialNumber,
+// IOPlatformUUID, serial-number, mlb-serial-number, unique-chip-id and MAC properties from
+// the single DeviceIdentity Manager. libMobileGestalt queries
+// IOServiceMatching("IOPlatformExpertDevice") for IOPlatformSerialNumber; without this class
+// on a node in the registry, Settings > General > About shows "Not Available".
+void configure_platform() {
+  int platform = -1;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AppleARMPE" || conforms(g_nodes[i], "IOPlatformExpert")) {
+      platform = static_cast<int>(i);
+      break;
+    }
+  }
+  if (platform < 0 && g_dt_root < 0) return;
+
+  if (g_default_serial.empty()) {
+    if (g_dt_root >= 0) {
+      if (const Value* v = g_nodes[g_dt_root].props.get("serial-number"); v && !v->s.empty()) {
+        std::string v2 = v->s;
+        while (!v2.empty() && v2.back() == 0) v2.pop_back();
+        if (!v2.empty()) g_default_serial = std::move(v2);
+      }
+    }
+    if (g_default_serial.empty() && platform >= 0) {
+      if (const Value* v = g_nodes[platform].props.get("IOPlatformSerialNumber"); v && !v->s.empty())
+        g_default_serial = v->s;
+    }
+    if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0D27";
+  }
+
+  const bool apply_identity = device_identity::active() || device_identity::read_failed();
+  const std::string serial = apply_identity ? std::string(device_identity::serial()) : g_default_serial;
+  Value serial_str;
+  serial_str.t = Value::kString;
+  serial_str.s = serial;
+  Value serial_data;
+  serial_data.t = Value::kData;
+  serial_data.s = serial;
+  serial_data.s.push_back('\0');
+
+  Value uuid_str;
+  Value mlb_data;
+  Value ecid_data;
+  Value mac_wifi_data;
+  Value mac_bt_data;
+  Value mac_eth_data;
+  if (apply_identity) {
+    uuid_str.t = Value::kString;
+    uuid_str.s = device_identity::uuid_str();
+
+    mlb_data.t = Value::kData;
+    mlb_data.s = device_identity::mlb();
+    mlb_data.s.push_back('\0');
+
+    uint64_t ecid_le = device_identity::ecid();
+    uint8_t ecid_bytes[8];
+    for (int i = 0; i < 8; ++i) ecid_bytes[i] = static_cast<uint8_t>((ecid_le >> (i * 8)) & 0xFFu);
+    ecid_data.t = Value::kData;
+    ecid_data.s.assign(reinterpret_cast<const char*>(ecid_bytes), sizeof ecid_bytes);
+
+    mac_wifi_data.t = Value::kData;
+    mac_wifi_data.s.assign(reinterpret_cast<const char*>(device_identity::mac_wifi()), 6);
+    mac_bt_data.t = Value::kData;
+    mac_bt_data.s.assign(reinterpret_cast<const char*>(device_identity::mac_bt()), 6);
+    mac_eth_data.t = Value::kData;
+    mac_eth_data.s.assign(reinterpret_cast<const char*>(device_identity::mac_eth()), 6);
+  }
+
+  if (platform >= 0) {
+    if (g_nodes[platform].cls == "AppleARMPE") {
+      g_nodes[platform].chain = {"AppleARMPE", "IODTPlatformExpert", "IOPlatformExpert",
+                                 "IOService", "IORegistryEntry", "OSObject"};
+      if (g_dt_root < 0)
+        g_nodes[platform].chain.insert(g_nodes[platform].chain.begin() + 3, "IOPlatformExpertDevice");
+    } else if (g_dt_root < 0 && !conforms(g_nodes[platform], "IOPlatformExpertDevice")) {
+      g_nodes[platform].chain.push_back("IOPlatformExpertDevice");
+    }
+    set_prop(g_nodes[platform].props, "IOPlatformSerialNumber", serial_str);
+    set_prop(g_nodes[platform].props, "serial-number", serial_data);
+    if (apply_identity) set_prop(g_nodes[platform].props, "IOPlatformUUID", uuid_str);
+  }
+
+  if (g_dt_root >= 0) {
+    Node& dt = g_nodes[g_dt_root];
+    dt.cls = "IOPlatformExpertDevice";
+    dt.chain = {"IOPlatformExpertDevice", "IOService", "IORegistryEntry", "OSObject"};
+    dt.planes |= 1;  // present in both IOService and IODeviceTree planes, as in XNU
+    set_prop(dt.props, "IOPlatformSerialNumber", serial_str);
+    set_prop(dt.props, "serial-number", serial_data);
+    if (apply_identity) {
+      set_prop(dt.props, "IOPlatformUUID", uuid_str);
+      set_prop(dt.props, "mlb-serial-number", mlb_data);
+    }
+    if (platform >= 0) {
+      for (const char* k : {"IOPlatformUUID", "model", "compatible"}) {
+        if (!dt.props.get(k)) {
+          if (const Value* v = g_nodes[platform].props.get(k)) set_prop(dt.props, k, *v);
+        }
+      }
+    }
+  }
+
+  if (apply_identity) {
+    for (Node& n : g_nodes) {
+      if (!(n.planes & 2)) continue;
+      if (n.props.get("serial-number")) set_prop(n.props, "serial-number", serial_data);
+      if (n.props.get("mlb-serial-number")) set_prop(n.props, "mlb-serial-number", mlb_data);
+      if (n.props.get("unique-chip-id") || n.name == "chosen") set_prop(n.props, "unique-chip-id", ecid_data);
+      if (n.props.get("mac-address-wifi0")) set_prop(n.props, "mac-address-wifi0", mac_wifi_data);
+      if (n.props.get("mac-address-bluetooth0")) set_prop(n.props, "mac-address-bluetooth0", mac_bt_data);
+      if (n.props.get("mac-address-ethernet0")) set_prop(n.props, "mac-address-ethernet0", mac_eth_data);
+      if (n.props.get("local-mac-address")) {
+        const Value* mac = &mac_wifi_data;
+        if (n.name.find("bluetooth") != std::string::npos || n.name == "bt") mac = &mac_bt_data;
+        else if (n.name.find("ethernet") != std::string::npos) mac = &mac_eth_data;
+        set_prop(n.props, "local-mac-address", *mac);
+      }
+    }
+  }
 }
 
 int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : 1; }

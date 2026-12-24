@@ -20,6 +20,9 @@ add_executable(ikernel
   kernel/counter.cpp
   kernel/path.cpp
   kernel/identity.cpp
+  kernel/device_id.cpp
+  kernel/device_profile.cpp
+  kernel/device_identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
   kernel/entry.S
