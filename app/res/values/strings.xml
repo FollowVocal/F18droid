@@ -176,6 +176,8 @@
     <string name="settings_nav_bar_off">Hidden; a swipe from the bottom edge can bring it back</string>
     <string name="settings_camera">iPhone camera</string>
     <string name="settings_camera_detail">Turn off to reduce memory and GPU use when you don’t need the camera. Takes effect the next time iOS starts.</string>
+    <string name="settings_camera_gallery_sync">Sync iOS photos to Android gallery</string>
+    <string name="settings_camera_gallery_sync_detail">Automatically save photos taken in iOS Camera to Android’s Photos app (DCIM/Camera/F18droid). Applies to new photos only; no restart needed.</string>
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
     <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>

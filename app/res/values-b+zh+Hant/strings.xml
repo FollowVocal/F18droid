@@ -487,6 +487,8 @@
 
 
     <string name="settings_camera_detail">不使用相機時可關閉此功能，減少記憶體和 GPU 佔用。下次啟動 iOS 時生效。</string>
+    <string name="settings_camera_gallery_sync">同步 iOS 拍攝照片到 Android 相簿</string>
+    <string name="settings_camera_gallery_sync_detail">在 iOS 相機中拍攝的新照片會自動儲存到 Android 系統相簿（DCIM/Camera/F18droid），僅處理新照片，無需重新啟動。</string>
 
 
     <string name="settings_pip">畫中畫</string>

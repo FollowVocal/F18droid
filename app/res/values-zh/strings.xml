@@ -173,6 +173,8 @@
     <string name="settings_nav_bar_off">隐藏；从底部边缘滑动可能会让它重新出现</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
+    <string name="settings_camera_gallery_sync">同步 iOS 拍摄照片到 Android 相册</string>
+    <string name="settings_camera_gallery_sync_detail">在 iOS 相机中拍摄的新照片会自动保存到 Android 系统相册（DCIM/Camera/F18droid），仅处理新照片，无需重启。</string>
     <string name="settings_pip">画中画</string>
     <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>

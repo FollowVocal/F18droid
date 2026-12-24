@@ -81,6 +81,9 @@ final class VideoEncoderLink {
                     codec = MediaCodec.createByCodecName(entry.getName());
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     codec.start();
+                    Log.i(TAG, "camera-avc negotiate codec=" + entry.getName() + " mime=" + mime
+                            + " size=" + w + "x" + h + " rate=" + rate + " bitrate=" + candidateBits
+                            + " clamped=" + (candidateBits != bits));
                     if (candidateBits != bits)
                         Log.i(TAG, "AVC bitrate clamped " + bits + " -> " + candidateBits);
                     break;
@@ -93,13 +96,18 @@ final class VideoEncoderLink {
                 }
             }
         }
-        if (codec == null) return;
+        if (codec == null) {
+            Log.w(TAG, "camera-avc negotiate failed mime=" + mime + " size=" + w + "x" + h);
+            return;
+        }
+        int frames = 0;
         try {
-            new VideoEncoderLink(codec, w, h, rate).record(socket, in, out);
+            frames = new VideoEncoderLink(codec, w, h, rate).record(socket, in, out);
         } catch (RuntimeException e) {
             Log.w(TAG, "Hardware AVC failed", e);
         } finally {
             codec.release();
+            Log.i(TAG, "camera-avc release codec=" + codec.getName() + " frames=" + frames);
         }
     }
 
@@ -146,7 +154,7 @@ final class VideoEncoderLink {
         pixels = new byte[w * h * 3 / 2];
     }
 
-    private void record(LocalSocket socket, DataInputStream in, DataOutputStream out) throws IOException {
+    private int record(LocalSocket socket, DataInputStream in, DataOutputStream out) throws IOException {
         // Admit only a codec that actually returns a frame without looking ahead.
         // The guest can still select its software encoder until it receives SPS/PPS.
         Arrays.fill(pixels, 0, width * height, (byte) 16);
@@ -157,13 +165,16 @@ final class VideoEncoderLink {
         byte[][] sets = encoderParameterSets(output.getByteBuffer("csd-0"), output.getByteBuffer("csd-1"));
         for (byte[] set : sets) out.writeInt(set.length);
         for (byte[] set : sets) out.write(set);
+        Log.i(TAG, "camera-avc parameter-sets count=" + sets.length
+                + (sets.length > 0 ? " sps=" + sets[0].length : "")
+                + (sets.length > 1 ? " pps=" + sets[1].length : ""));
         socket.setSoTimeout(0);
         Log.i(TAG, codec.getName() + " ready " + width + "x" + height);
         // Let the next input reach MediaCodec while the previous frame is encoding.
         Thread writer = new Thread(() -> drain(socket, out), "video-encoder");
         writer.start();
+        int frames = 0;
         try {
-            int frames = 0;
             int request;
             while ((request = in.read()) >= 0) {
                 Bundle change = new Bundle();
@@ -179,6 +190,8 @@ final class VideoEncoderLink {
             try { writer.join(); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
+        Log.i(TAG, "camera-avc input-eos frames=" + frames);
+        return frames;
     }
 
     private void drain(LocalSocket socket, DataOutputStream out) {
@@ -189,8 +202,16 @@ final class VideoEncoderLink {
                 receive(++frames * 1000000L / rate);
                 boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
                 if (frames == 1 && !key) throw new IOException("The stream needs an IDR");
+                if (key && (frames == 1 || frames % 30 == 0)) {
+                    Log.i(TAG, "camera-avc keyframe frame=" + frames + " bytes=" + info.size
+                            + " ptsUs=" + info.presentationTimeUs);
+                }
                 out.writeInt(key ? info.size : -info.size);
                 out.write(encoded, 0, info.size);
+                if (frames % 30 == 0) {
+                    Log.i(TAG, "camera-avc output frame=" + frames + " key=" + key
+                            + " bytes=" + info.size + " ptsUs=" + info.presentationTimeUs);
+                }
             }
         } catch (InterruptedException done) {
             Thread.currentThread().interrupt();
