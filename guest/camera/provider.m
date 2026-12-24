@@ -419,6 +419,35 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   }
   return *out ? 0 : -12784;
 }
+static bool is_output_dictionary_property(CFStringRef k) {
+  return CFEqual(k, CFSTR("VideoOutputsEnabled")) ||
+         CFEqual(k, CFSTR("VideoOutputHandlers")) ||
+         CFEqual(k, CFSTR("VideoOutputConfigurations"));
+}
+
+// 22G100 CMCapture writes VideoOutputsEnabled / VideoOutputHandlers /
+// VideoOutputConfigurations one outputID at a time (for example
+// -[BWMultiStreamCameraSourceNode _registerStreamOutputHandlers] calls
+// setProperty:VideoOutputHandlers: ten times with a { outputID: inner } dict).
+// Apple's H13ISP.mediacapture consumes only the keys present in each incoming
+// dictionary and leaves the other outputs untouched. Replacing the whole
+// dictionary loses every earlier output; merge per outputID instead.
+static NSDictionary *merge_output_dictionary(NSDictionary *existing,
+                                             NSDictionary *incoming) {
+  if (!incoming.count) return existing ? [existing retain] : nil;
+  NSMutableDictionary *merged =
+      existing ? [existing mutableCopy] : [NSMutableDictionary dictionary];
+  for (id key in incoming) {
+    if (![key isKindOfClass:[NSString class]]) continue;
+    id value = incoming[key];
+    if (value == [NSNull null])
+      [merged removeObjectForKey:key];
+    else
+      merged[key] = value;
+  }
+  return (NSDictionary *)[merged copy];
+}
+
 static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("FormatIndex")))
     return [(NSNumber *)v intValue] == 0 ? 0 : -12784;
@@ -439,19 +468,29 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     pthread_mutex_unlock(&state->lock);
     return err;
   }
+  NSString *name = (NSString *)k;
   id old = nil;
   pthread_mutex_lock(&state->lock);
   if (!state->properties)
     state->properties = [[NSMutableDictionary alloc] init];
-  if (CFEqual(k, CFSTR("VideoOutputsEnabled")) ||
-      CFEqual(k, CFSTR("VideoOutputHandlers")) ||
-      CFEqual(k, CFSTR("VideoOutputConfigurations")))
+  const bool outputProperty = is_output_dictionary_property(k);
+  if (outputProperty)
     state->outputsChanged = true;
-  old = [state->properties[(NSString *)k] retain];
-  if (v)
-    state->properties[(NSString *)k] = (id)v;
-  else
-    [state->properties removeObjectForKey:(NSString *)k];
+  old = state->properties[name];
+  if (v && outputProperty && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+    NSDictionary *incoming = (NSDictionary *)v;
+    state->properties[name] =
+        merge_output_dictionary([old isKindOfClass:[NSDictionary class]] ? old : nil,
+                                incoming);
+    fprintf(stderr,
+            "camera-diag: output-set prop=%s keys=%lu total=%lu\n",
+            name.UTF8String, (unsigned long)incoming.count,
+            (unsigned long)[state->properties[name] count]);
+  } else if (v) {
+    state->properties[name] = [(id)v retain];
+  } else {
+    [state->properties removeObjectForKey:name];
+  }
   pthread_mutex_unlock(&state->lock);
   [old release];
   return 0;
@@ -585,7 +624,16 @@ static bool fill_bgra(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size
 // can have a different pool from the preview. Only StillImage takes tag 1.
 // Called with the stream lock held. The pump owns the snapshot during callbacks.
 static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool starting) {
-  NSDictionary *enabled = props[@"VideoOutputsEnabled"];
+  NSDictionary *enabled = [props[@"VideoOutputsEnabled"] isKindOfClass:[NSDictionary class]]
+                              ? props[@"VideoOutputsEnabled"]
+                              : nil;
+  NSDictionary *handlers = [props[@"VideoOutputHandlers"] isKindOfClass:[NSDictionary class]]
+                               ? props[@"VideoOutputHandlers"]
+                               : nil;
+  NSDictionary *configs =
+      [props[@"VideoOutputConfigurations"] isKindOfClass:[NSDictionary class]]
+          ? props[@"VideoOutputConfigurations"]
+          : nil;
   NSMutableArray *outputs = [NSMutableArray array];
   *hasStill = false;
   for (NSString *name in enabled) {
@@ -594,14 +642,30 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
       continue;
     BOOL still = [name isEqualToString:@"StillImage"];
     BOOL preview = [name isEqualToString:@"PrimaryScaler"];
-    id handler = props[@"VideoOutputHandlers"][name];
-    id config = props[@"VideoOutputConfigurations"][name];
+    id handler = handlers[name];
+    id config = configs[name];
     id block = [handler isKindOfClass:[NSDictionary class]] ? handler[@"PixelBufferHandler"] : nil;
     id pool = [config isKindOfClass:[NSDictionary class]] ? config[@"BufferPool"] : nil;
-    if (!block || block == [NSNull null] || !pool || pool == [NSNull null]) {
-      // Preserve the startup contract for the two advertised outputs. Fig may
-      // set the three dictionaries separately while preview is running.
-      if (starting && (preview || still)) return nil;
+    BOOL handlerReady = block && block != [NSNull null];
+    BOOL poolReady = pool && pool != [NSNull null];
+    if (starting) {
+      fprintf(stderr,
+              "camera-diag: out name=%s enabled=yes handler=%s pool=%s role=%s%s\n",
+              name.UTF8String, handlerReady ? "yes" : "no", poolReady ? "yes" : "no",
+              preview ? "preview" : still ? "still" : "other",
+              (!handlerReady || !poolReady) ? " action=incomplete" : " action=use");
+    }
+    if (!handlerReady || !poolReady) {
+      // Preview is the primary output. If it was requested but never received a
+      // real PixelBufferHandler/BufferPool, fail loudly instead of starting a
+      // stream that can only be black. StillImage is independent: a missing
+      // still handler must not block a valid preview start.
+      if (starting && preview) {
+        fprintf(stderr,
+                "camera-diag: start abort reason=incomplete_preview_output handler=%s pool=%s\n",
+                handlerReady ? "yes" : "no", poolReady ? "yes" : "no");
+        return nil;
+      }
       continue;
     }
     *hasStill |= still;
@@ -612,6 +676,8 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
     else
       [outputs addObject:output];
   }
+  if (starting)
+    fprintf(stderr, "camera-diag: start ready_outputs=%lu\n", (unsigned long)outputs.count);
   return outputs;
 }
 

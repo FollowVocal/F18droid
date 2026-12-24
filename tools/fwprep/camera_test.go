@@ -519,3 +519,125 @@ func TestCameraBackARKitFormats(t *testing.T) {
 		}
 	}
 }
+
+// R117-CAMERA-10.9: D27 profile output-capability invariants. The 22G100 D27
+// profile carries graph formats in MultiStream; CMCapture derives
+// VideoOutputsEnabled/Handlers/Configurations from these formats at runtime.
+// This test locks D27 hardware identity and output geometry without importing
+// any D93/H16 (iPhone 16 Pro) values.
+func TestD27CameraProfileOutputCapabilities(t *testing.T) {
+	source := map[string]any{
+		"AVCaptureDevices": []any{
+			map[string]any{
+				"uniqueName": "Back Camera",
+				"MultiStream": map[string]any{
+					"AVCaptureSessionPresets": map[string]any{
+						"Common": map[string]any{},
+						"Photo":  map[string]any{},
+						"High":   map[string]any{},
+						"Video":  map[string]any{},
+					},
+				},
+			},
+			map[string]any{
+				"uniqueName": "Front Camera",
+				"MultiStream": map[string]any{
+					"AVCaptureSessionPresets": map[string]any{
+						"Common": map[string]any{},
+						"Photo":  map[string]any{},
+						"High":   map[string]any{},
+					},
+				},
+			},
+		},
+	}
+	src, err := plist.Marshal(source, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := configureCameraProfile(src, map[string]cameraLens{
+		"Back Camera":  {Width: 4096, Height: 3072},
+		"Front Camera": {Width: 3264, Height: 2448},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		AVCaptureDevices []map[string]any
+	}
+	if _, err := plist.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AVCaptureDevices) != 2 {
+		t.Fatalf("devices=%d, want 2", len(got.AVCaptureDevices))
+	}
+	for _, d := range got.AVCaptureDevices {
+		name := d["uniqueName"].(string)
+		// D27 identity must remain iPhone14,7 profiles only; never D93/H16.
+		for _, forbidden := range []string{"D93", "iPhone16", "H16"} {
+			if name == forbidden {
+				t.Fatalf("unexpected non-D27 device %s", name)
+			}
+		}
+		kind := d["iDroidStream"].(uint64)
+		port := d["iDroidPortType"].(string)
+		if name == "Back Camera" && (kind != 5 || port != "PortTypeBack") {
+			t.Fatalf("back D27 stream=%d port=%s", kind, port)
+		}
+		if name == "Front Camera" && (kind != 7 || port != "PortTypeFront") {
+			t.Fatalf("front D27 stream=%d port=%s", kind, port)
+		}
+		multi := d["MultiStream"].(map[string]any)
+		formats := multi["AVCaptureDeviceFormats"].(map[string]any)
+		streams := multi["FigCaptureStreamFormats"].(map[string]any)
+		for key, raw := range streams {
+			sf, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("%s FigCaptureStreamFormats[%s] not a dict", name, key)
+			}
+			w, h := sf["SensorWidth"].(uint64), sf["SensorHeight"].(uint64)
+			if w == 0 || h == 0 || w%2 != 0 || h%2 != 0 {
+				t.Fatalf("%s sensor=%dx%d invalid", name, w, h)
+			}
+			// Every device format must use a stream declared in FigCaptureStreamFormats.
+			for fkey, fraw := range formats {
+				if fkey == "Common" {
+					continue
+				}
+				f := fraw.(map[string]any)
+				if f["CaptureStreamFormat"] != key {
+					t.Fatalf("%s format %s points at stream %v, want %v", name, fkey,
+						f["CaptureStreamFormat"], key)
+				}
+				fw, fh := f["Width"].(uint64), f["Height"].(uint64)
+				if fw == 0 || fh == 0 || fw%2 != 0 || fh%2 != 0 || fw > w || fh > h {
+					t.Fatalf("%s format %s=%dx%d exceeds sensor %dx%d or is not even",
+						name, fkey, fw, fh, w, h)
+				}
+			}
+		}
+		presets := multi["AVCaptureSessionPresets"].(map[string]any)
+		for pname, praw := range presets {
+			if pname == "Common" {
+				continue
+			}
+			p := praw.(map[string]any)
+			deviceFormat := p["DeviceFormat"].(string)
+			if _, ok := formats[deviceFormat]; !ok {
+				t.Fatalf("%s preset %s references missing DeviceFormat %s", name, pname, deviceFormat)
+			}
+			minF, maxF := p["MinFrameRate"].(uint64), p["MaxFrameRate"].(uint64)
+			if minF == 0 || maxF < minF || maxF > 30 {
+				t.Fatalf("%s preset %s frame rates %d..%d invalid", name, pname, minF, maxF)
+			}
+		}
+		// CMCapture reads supported output pixel formats through provider
+		// SupportedFormatsArray (NV12=0x34323076); the profile must not pin a
+		// conflicting pixel format or output dictionary.
+		for _, forbidden := range []string{"VideoOutputsEnabled", "VideoOutputHandlers", "VideoOutputConfigurations"} {
+			if _, ok := d[forbidden]; ok {
+				t.Fatalf("%s profile unexpectedly contains runtime property %s", name, forbidden)
+			}
+		}
+	}
+}
