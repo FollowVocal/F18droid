@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.media.ExifInterface;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -24,9 +25,14 @@ import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Mirrors a Camera2 JPEG still (requested by iOS Camera.app) into Android's MediaStore.
@@ -89,6 +95,24 @@ final class CameraGallery {
         }
     }
 
+    /** Per-capture inputs used to derive Gallery EXIF time and display orientation. */
+    static final class CaptureMetadata {
+        final long captureTimeMillis;
+        final int sensorOrientation;
+        final int lensFacing;
+        final int deviceRotationDegrees;
+        final int pixelRotationDegrees;
+
+        CaptureMetadata(long captureTimeMillis, int sensorOrientation, int lensFacing,
+                        int deviceRotationDegrees, int pixelRotationDegrees) {
+            this.captureTimeMillis = captureTimeMillis;
+            this.sensorOrientation = sensorOrientation;
+            this.lensFacing = lensFacing;
+            this.deviceRotationDegrees = deviceRotationDegrees;
+            this.pixelRotationDegrees = pixelRotationDegrees;
+        }
+    }
+
     private CameraGallery() {}
 
     static boolean isSyncEnabled(Context context) {
@@ -113,6 +137,10 @@ final class CameraGallery {
     static String displayName(long millis) {
         SimpleDateFormat f = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US);
         return "IMG_" + f.format(new Date(millis)) + "_F18droid.jpg";
+    }
+
+    static long captureTimeMillis(long timestampNs, long nowElapsedNanos, long nowWallMillis) {
+        return CameraExifMetadata.captureTimeMillis(timestampNs, nowElapsedNanos, nowWallMillis);
     }
 
     static int exifOrientation(byte[] jpeg) {
@@ -179,6 +207,14 @@ final class CameraGallery {
     static byte[] applyGuestDeviceMetadata(Context context, byte[] jpeg, String guestModel,
                                            String guestIosVersion, long captureTimeMillis,
                                            int orientation, int jpegWidth, int jpegHeight) {
+        return applyGuestDeviceMetadata(context, jpeg, guestModel, guestIosVersion,
+                captureTimeMillis, orientation, jpegWidth, jpegHeight, TimeZone.getDefault());
+    }
+
+    static byte[] applyGuestDeviceMetadata(Context context, byte[] jpeg, String guestModel,
+                                           String guestIosVersion, long captureTimeMillis,
+                                           int orientation, int jpegWidth, int jpegHeight,
+                                           TimeZone timeZone) {
         if (jpeg == null || jpeg.length == 0) return jpeg;
         File dir = null;
         File tmp = null;
@@ -194,15 +230,21 @@ final class CameraGallery {
             String normalized = (orientation >= ExifInterface.ORIENTATION_NORMAL
                     && orientation <= ExifInterface.ORIENTATION_ROTATE_270)
                     ? String.valueOf(orientation) : String.valueOf(ExifInterface.ORIENTATION_NORMAL);
-            String stamp = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
-                    .format(new Date(captureTimeMillis > 0 ? captureTimeMillis : System.currentTimeMillis()));
+            TimeZone zone = timeZone == null ? TimeZone.getDefault() : timeZone;
+            long captureMillis = captureTimeMillis > 0 ? captureTimeMillis : System.currentTimeMillis();
+            String stamp = CameraExifMetadata.localTimestamp(captureMillis, zone);
+            String offset = CameraExifMetadata.offsetString(captureMillis, zone);
             ExifInterface exif = new ExifInterface(tmp.getAbsolutePath());
             exif.setAttribute(ExifInterface.TAG_MAKE, GUEST_MAKE);
             exif.setAttribute(ExifInterface.TAG_MODEL, model);
             exif.setAttribute(ExifInterface.TAG_SOFTWARE, GUEST_SOFTWARE_PREFIX + version);
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, normalized);
+            exif.setAttribute(ExifInterface.TAG_DATETIME, stamp);
             exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp);
             exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp);
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, offset);
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offset);
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offset);
             if (jpegWidth > 0) exif.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, String.valueOf(jpegWidth));
             if (jpegHeight > 0) exif.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, String.valueOf(jpegHeight));
             exif.saveAttributes();
@@ -222,6 +264,40 @@ final class CameraGallery {
             return jpeg;
         } finally {
             if (tmp != null) tmp.delete();
+        }
+    }
+
+    /** Re-read the Gallery copy before inserting it; fail closed if EXIF is not what we wrote. */
+    static void verifyGalleryExif(byte[] jpeg, int expectedOrientation, long captureTimeMillis,
+                                  String expectedModel, String expectedVersion, TimeZone timeZone)
+            throws IOException {
+        TimeZone zone = timeZone == null ? TimeZone.getDefault() : timeZone;
+        String expectedModelValue = expectedModel == null || expectedModel.isEmpty()
+                ? "iPhone 14" : expectedModel;
+        String expectedVersionValue = expectedVersion == null || expectedVersion.isEmpty()
+                ? "18.6.2" : expectedVersion;
+        String expectedStamp = CameraExifMetadata.localTimestamp(captureTimeMillis, zone);
+        String expectedOffset = CameraExifMetadata.offsetString(captureTimeMillis, zone);
+        ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpeg));
+        int orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_UNDEFINED);
+        requireEqual("Orientation", String.valueOf(expectedOrientation), String.valueOf(orientation));
+        requireEqual("Make", GUEST_MAKE, exif.getAttribute(ExifInterface.TAG_MAKE));
+        requireEqual("Model", expectedModelValue, exif.getAttribute(ExifInterface.TAG_MODEL));
+        requireEqual("Software", GUEST_SOFTWARE_PREFIX + expectedVersionValue,
+                exif.getAttribute(ExifInterface.TAG_SOFTWARE));
+        requireEqual("DateTime", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME));
+        requireEqual("DateTimeOriginal", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL));
+        requireEqual("DateTimeDigitized", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED));
+        requireEqual("OffsetTime", expectedOffset, exif.getAttribute(ExifInterface.TAG_OFFSET_TIME));
+        requireEqual("OffsetTimeOriginal", expectedOffset, exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL));
+        requireEqual("OffsetTimeDigitized", expectedOffset, exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED));
+    }
+
+    private static void requireEqual(String name, String expected, String actual) throws IOException {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new IOException("EXIF verification failed " + name + " expected=" + expected
+                    + " actual=" + actual);
         }
     }
 
@@ -256,6 +332,7 @@ final class CameraGallery {
         }
     }
 
+    /** Legacy entry point: rotationDegrees is an explicit display rotation (no camera metadata). */
     static Result mirrorJpeg(Context context, byte[] jpeg, long timestampNs, int rotationDegrees) {
         if (context == null) {
             return new Result(false, false, "no_context", null, null, null,
@@ -263,14 +340,55 @@ final class CameraGallery {
         }
         boolean enabled = isSyncEnabled(context);
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        return mirrorJpeg(jpeg, timestampNs, rotationDegrees, enabled,
-                new MediaStoreSink(app), new PrefsDedup(app), System.currentTimeMillis(), app);
+        long now = System.currentTimeMillis();
+        CaptureMetadata meta = new CaptureMetadata(now, 0, CameraExifMetadata.LENS_FACING_UNKNOWN, 0, 0);
+        return mirrorJpegInternal(jpeg, timestampNs, rotationDegrees, true, enabled,
+                new MediaStoreSink(app), new PrefsDedup(app), now, app, meta);
+    }
+
+    /** CameraLink entry point with real capture time and Camera2 orientation inputs. */
+    static Result mirrorJpeg(Context context, byte[] jpeg, long timestampNs, CaptureMetadata meta) {
+        if (context == null) {
+            return new Result(false, false, "no_context", null, null, null,
+                    jpeg == null ? 0 : jpeg.length, null, null, 0, 0);
+        }
+        boolean enabled = isSyncEnabled(context);
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        long now = System.currentTimeMillis();
+        CaptureMetadata use = meta != null ? meta
+                : new CaptureMetadata(now, 0, CameraExifMetadata.LENS_FACING_UNKNOWN, 0, 0);
+        return mirrorJpegInternal(jpeg, timestampNs, 0, false, enabled,
+                new MediaStoreSink(app), new PrefsDedup(app), now, app, use);
     }
 
     static Result mirrorJpeg(byte[] jpeg, long timestampNs, int rotationDegrees, boolean enabled,
                              Sink sink, Dedup dedup, long nowMillis, Context exifContext) {
+        CaptureMetadata legacy = new CaptureMetadata(nowMillis, 0,
+                CameraExifMetadata.LENS_FACING_UNKNOWN, 0, 0);
+        return mirrorJpegInternal(jpeg, timestampNs, rotationDegrees, true, enabled, sink, dedup,
+                nowMillis, exifContext, legacy);
+    }
+
+    static Result mirrorJpeg(byte[] jpeg, long timestampNs, boolean enabled,
+                             Sink sink, Dedup dedup, long nowMillis, Context exifContext,
+                             CaptureMetadata meta) {
+        CaptureMetadata use = meta != null ? meta
+                : new CaptureMetadata(nowMillis, 0, CameraExifMetadata.LENS_FACING_UNKNOWN, 0, 0);
+        return mirrorJpegInternal(jpeg, timestampNs, 0, false, enabled, sink, dedup,
+                nowMillis, exifContext, use);
+    }
+
+    private static Result mirrorJpegInternal(byte[] jpeg, long timestampNs, int legacyRotationDegrees,
+                                             boolean legacyOrientation, boolean enabled,
+                                             Sink sink, Dedup dedup, long nowMillis,
+                                             Context exifContext, CaptureMetadata meta) {
         int originalOrientation = exifOrientation(jpeg);
-        int galleryOrientation = galleryOrientation(originalOrientation, rotationDegrees);
+        int galleryOrientation = legacyOrientation
+                ? galleryOrientation(originalOrientation, legacyRotationDegrees)
+                : CameraExifMetadata.orientationForCapture(originalOrientation,
+                        meta.sensorOrientation, meta.lensFacing, meta.deviceRotationDegrees,
+                        meta.pixelRotationDegrees);
+        long captureMillis = meta.captureTimeMillis > 0 ? meta.captureTimeMillis : nowMillis;
         if (!isValidJpeg(jpeg)) {
             return new Result(false, false, "invalid_jpeg", null, null, null,
                     jpeg == null ? 0 : jpeg.length, jpeg == null ? null : sha256(jpeg), null,
@@ -296,9 +414,15 @@ final class CameraGallery {
             Device guest = Device.current(exifContext);
             int[] dims = jpegDimensions(jpeg);
             byte[] galleryBytes = applyGuestDeviceMetadata(exifContext, jpeg, guest.name,
-                    guest.version, nowMillis, galleryOrientation, dims[0], dims[1]);
-            String name = displayName(nowMillis);
-            uri = sink.insertPending(name, RELATIVE_PATH, MIME_TYPE, nowMillis);
+                    guest.version, captureMillis, galleryOrientation, dims[0], dims[1]);
+            verifyGalleryExif(galleryBytes, galleryOrientation, captureMillis, guest.name,
+                    guest.version, TimeZone.getDefault());
+            int[] galleryDims = jpegDimensions(galleryBytes);
+            if (galleryDims[0] != dims[0] || galleryDims[1] != dims[1])
+                throw new IOException("gallery JPEG dimensions changed: " + dims[0] + "x" + dims[1]
+                        + " -> " + galleryDims[0] + "x" + galleryDims[1]);
+            String name = displayName(captureMillis);
+            uri = sink.insertPending(name, RELATIVE_PATH, MIME_TYPE, captureMillis);
             if (uri == null || uri.isEmpty()) throw new IOException("MediaStore insert returned null");
             sink.write(uri, galleryBytes);
             sink.verify(uri, galleryBytes.length);
@@ -348,10 +472,45 @@ final class CameraGallery {
         }
     }
 
+    interface MediaScanner {
+        boolean scan(String path);
+    }
+
     static final class MediaStoreSink implements Sink {
+        private static final long SCAN_TIMEOUT_MS = 3000L;
         private final Context context;
-        private final java.util.Map<String, Long> pendingDates = new java.util.HashMap<>();
-        MediaStoreSink(Context context) { this.context = context; }
+        private final MediaScanner scanner;
+        private final Map<String, PendingRow> pendingRows = new HashMap<>();
+
+        static final class PendingRow {
+            final long dateTakenMillis;
+            final String displayName;
+            final String relativePath;
+            PendingRow(long dateTakenMillis, String displayName, String relativePath) {
+                this.dateTakenMillis = dateTakenMillis;
+                this.displayName = displayName;
+                this.relativePath = relativePath;
+            }
+        }
+
+        static final class MediaRow {
+            long id;
+            String displayName;
+            String relativePath;
+            long size;
+            int pending;
+            long dateTaken;
+            long dateAdded;
+            long dateModified;
+            int orientation = -1;
+        }
+
+        MediaStoreSink(Context context) { this(context, null); }
+
+        MediaStoreSink(Context context, MediaScanner scanner) {
+            this.context = context;
+            this.scanner = scanner;
+        }
 
         @Override public String insertPending(String displayName, String relativePath,
                                               String mimeType, long dateTakenMillis) {
@@ -375,7 +534,9 @@ final class CameraGallery {
             }
             Uri uri = context.getContentResolver()
                     .insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-            if (uri != null) pendingDates.put(uri.toString(), dateTakenMillis);
+            if (uri != null) {
+                pendingRows.put(uri.toString(), new PendingRow(dateTakenMillis, displayName, relativePath));
+            }
             return uri == null ? null : uri.toString();
         }
 
@@ -418,61 +579,150 @@ final class CameraGallery {
         }
 
         @Override public void commit(String uri) throws Exception {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
-            Long taken = pendingDates.get(uri);
-            long takenMillis = taken == null ? System.currentTimeMillis() : taken;
-            long seconds = takenMillis / 1000L;
+            PendingRow pending = pendingRows.remove(uri);
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                logCommit(uri, pending, readRow(uri, false), false);
+                return;
+            }
             ContentResolver resolver = context.getContentResolver();
+            // Only clear IS_PENDING here. OPPO MediaProvider ignores app mutations of
+            // datetaken/date_modified, so repeating them is pointless and hides the cause.
             ContentValues done = new ContentValues();
             done.put(MediaStore.Images.Media.IS_PENDING, 0);
-            done.put(MediaStore.Images.Media.DATE_TAKEN, takenMillis);
-            done.put(MediaStore.Images.Media.DATE_ADDED, seconds);
-            done.put(MediaStore.Images.Media.DATE_MODIFIED, seconds);
             int updated = resolver.update(Uri.parse(uri), done, null, null);
             if (updated <= 0) throw new IOException("IS_PENDING commit failed");
-            long readTaken = readDate(uri, takenMillis, seconds, true);
-            if (readTaken <= 0) {
-                // Some vendor providers drop DATE_TAKEN during the IS_PENDING commit.
-                // Retry the date columns once; never fail an already saved photo for this.
-                ContentValues dates = new ContentValues();
-                dates.put(MediaStore.Images.Media.DATE_TAKEN, takenMillis);
-                dates.put(MediaStore.Images.Media.DATE_MODIFIED, seconds);
-                resolver.update(Uri.parse(uri), dates, null, null);
-                readTaken = readDate(uri, takenMillis, seconds, false);
-                Log.w(TAG, "camera-gallery datetaken retry uri=" + uri + " read=" + readTaken);
+            MediaRow row = readRow(uri, true);
+            boolean scannerUsed = false;
+            if (row.dateTaken <= 0) {
+                String relative = row.relativePath;
+                if ((relative == null || relative.isEmpty()) && pending != null)
+                    relative = pending.relativePath;
+                String displayName = row.displayName;
+                if ((displayName == null || displayName.isEmpty()) && pending != null)
+                    displayName = pending.displayName;
+                if (relative != null && displayName != null) {
+                    String fullPath = new File(Environment.getExternalStorageDirectory(),
+                            joinRelative(relative, displayName)).getAbsolutePath();
+                    int before = countRows(displayName);
+                    scannerUsed = scanNewFile(fullPath);
+                    int after = countRows(displayName);
+                    if (after > Math.max(1, before)) {
+                        Log.e(TAG, "camera-gallery scanner duplicate rows=" + after
+                                + " path=" + fullPath + " uri=" + uri);
+                    }
+                    row = readRow(uri, true);
+                } else {
+                    Log.w(TAG, "camera-gallery scanner skipped missing path uri=" + uri);
+                }
             }
-            Log.i(TAG, "camera-gallery commit uri=" + uri + " datetaken=" + readTaken
-                    + " expected=" + takenMillis);
+            logCommit(uri, pending, row, scannerUsed);
         }
 
-        private long readDate(String uri, long expectedTaken, long expectedSeconds, boolean checkPending)
-                throws IOException {
+        private void logCommit(String uri, PendingRow pending, MediaRow row, boolean scannerUsed) {
+            long expected = pending == null ? 0 : pending.dateTakenMillis;
+            Log.i(TAG, "camera-gallery commit uri=" + uri + " datetaken=" + row.dateTaken
+                    + " expected=" + expected + " added=" + row.dateAdded
+                    + " modified=" + row.dateModified + " orientation=" + row.orientation
+                    + " size=" + row.size + " scanner_fallback=" + scannerUsed);
+            if (expected > 0 && row.dateTaken != expected) {
+                Log.w(TAG, "camera-gallery datetaken unavailable uri=" + uri
+                        + " datetaken=" + row.dateTaken + " expected=" + expected
+                        + " (EXIF date remains authoritative for Gallery)");
+            }
+        }
+
+        private boolean scanNewFile(String path) {
+            if (scanner != null) {
+                try {
+                    return scanner.scan(path);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "camera-gallery scanner injection failed path=" + path, e);
+                    return false;
+                }
+            }
+            final CountDownLatch latch = new CountDownLatch(1);
+            final boolean[] completed = {false};
+            try {
+                MediaScannerConnection.scanFile(context, new String[]{path}, new String[]{MIME_TYPE},
+                        (scannedPath, scannedUri) -> {
+                            completed[0] = true;
+                            latch.countDown();
+                        });
+                boolean done = latch.await(SCAN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                Log.i(TAG, "camera-gallery scanner callback path=" + path
+                        + " done=" + done + " completed=" + completed[0]);
+                return done && completed[0];
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "camera-gallery scanner failed path=" + path, e);
+                return false;
+            }
+        }
+
+        private static String joinRelative(String relativePath, String displayName) {
+            if (relativePath.endsWith("/")) return relativePath + displayName;
+            return relativePath + "/" + displayName;
+        }
+
+        private int countRows(String displayName) {
+            Cursor c = null;
+            try {
+                c = context.getContentResolver().query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        new String[]{MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME},
+                        MediaStore.Images.Media.DISPLAY_NAME + "=?", new String[]{displayName}, null);
+                if (c == null) return 0;
+                int count = 0;
+                if (c.moveToFirst()) {
+                    do { count++; } while (c.moveToNext());
+                }
+                return count;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "camera-gallery duplicate count failed", e);
+                return 0;
+            } finally {
+                if (c != null) c.close();
+            }
+        }
+
+        private MediaRow readRow(String uri, boolean requireCommitted) throws IOException {
             Cursor c = context.getContentResolver().query(Uri.parse(uri),
                     new String[]{MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME,
                             MediaStore.Images.Media.RELATIVE_PATH, MediaStore.Images.Media.SIZE,
                             MediaStore.Images.Media.IS_PENDING, MediaStore.Images.Media.DATE_TAKEN,
-                            MediaStore.Images.Media.DATE_ADDED, MediaStore.Images.Media.DATE_MODIFIED},
+                            MediaStore.Images.Media.DATE_ADDED, MediaStore.Images.Media.DATE_MODIFIED,
+                            MediaStore.Images.Media.ORIENTATION},
                     null, null, null);
-            if (c == null) return 0;
+            if (c == null) throw new IOException("committed row missing");
             try {
                 if (!c.moveToFirst()) throw new IOException("committed row missing");
-                if (checkPending) {
-                    int pending = c.getColumnIndex(MediaStore.Images.Media.IS_PENDING);
-                    if (pending >= 0 && c.getInt(pending) != 0)
-                        throw new IOException("IS_PENDING still set after commit");
-                }
-                int dt = c.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN);
-                int da = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED);
-                int dm = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED);
-                long taken = dt >= 0 ? c.getLong(dt) : 0;
-                long added = da >= 0 ? c.getLong(da) : 0;
-                long modified = dm >= 0 ? c.getLong(dm) : 0;
-                if (checkPending && (added != expectedSeconds || modified != expectedSeconds)) {
-                    Log.w(TAG, "camera-gallery date columns uri=" + uri + " added=" + added
-                            + " modified=" + modified + " expectedSeconds=" + expectedSeconds);
-                }
-                return taken;
-            } finally { c.close(); }
+                MediaRow row = new MediaRow();
+                row.id = getLong(c, MediaStore.Images.Media._ID, 0);
+                row.displayName = getString(c, MediaStore.Images.Media.DISPLAY_NAME);
+                row.relativePath = getString(c, MediaStore.Images.Media.RELATIVE_PATH);
+                row.size = getLong(c, MediaStore.Images.Media.SIZE, 0);
+                row.pending = (int) getLong(c, MediaStore.Images.Media.IS_PENDING, 0);
+                row.dateTaken = getLong(c, MediaStore.Images.Media.DATE_TAKEN, 0);
+                row.dateAdded = getLong(c, MediaStore.Images.Media.DATE_ADDED, 0);
+                row.dateModified = getLong(c, MediaStore.Images.Media.DATE_MODIFIED, 0);
+                row.orientation = (int) getLong(c, MediaStore.Images.Media.ORIENTATION, -1);
+                if (requireCommitted && row.pending != 0)
+                    throw new IOException("IS_PENDING still set after commit");
+                return row;
+            } finally {
+                c.close();
+            }
+        }
+
+        private static long getLong(Cursor c, String column, long fallback) {
+            int i = c.getColumnIndex(column);
+            return i >= 0 ? c.getLong(i) : fallback;
+        }
+
+        private static String getString(Cursor c, String column) {
+            int i = c.getColumnIndex(column);
+            return i >= 0 ? c.getString(i) : null;
         }
 
         @Override public void delete(String uri) {

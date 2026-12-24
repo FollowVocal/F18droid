@@ -23,6 +23,7 @@ import android.net.LocalSocketAddress;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import java.io.Closeable;
@@ -140,6 +141,9 @@ final class CameraLink implements Closeable {
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
     private int copyRotation;
+    private int stillSensorOrientation;
+    private int stillLensFacing = -1;
+    private int jpegScalerRotationDegrees;
     /** Camera handler only. Sequence for shutter requests, logged through the still lifecycle. */
     private long stillRequestSequence;
     /** Camera handler only. Last CONTROL_ZOOM_RATIO reported by Camera2 capture results. */
@@ -489,6 +493,11 @@ final class CameraLink implements Closeable {
                         zoomRatio = resolveZoom(info, baseZoomRatio, guestZoom);
                         if (guestZoom != null && zoomRatio != null) client.userGuestZoom = guestZoom;
                         copyRotation = softwareRotation;
+                        stillSensorOrientation = mount == null ? 0 : mount;
+                        stillLensFacing = facing;
+                        jpegScalerRotationDegrees = (rotation != null
+                                && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
+                                ? degrees : 0;
                         startPreview(client, source);
                     }
                     @Override public void onDisconnected(CameraDevice device) {
@@ -598,6 +607,22 @@ final class CameraLink implements Closeable {
         // Camera2 PREVIEW is bounded by the display and 1080p when paired with maximum YUV.
         return selectSize(sizes, Math.min(1920, Math.max(w, h)),
                           Math.min(1080, Math.min(w, h)));
+    }
+
+    private static int displayRotationDegrees(Context context) {
+        try {
+            DisplayManager dm = context.getSystemService(DisplayManager.class);
+            Display display = dm == null ? null : dm.getDisplay(Display.DEFAULT_DISPLAY);
+            if (display == null) return 0;
+            switch (display.getRotation()) {
+                case Surface.ROTATION_90: return 90;
+                case Surface.ROTATION_180: return 180;
+                case Surface.ROTATION_270: return 270;
+                default: return 0;
+            }
+        } catch (RuntimeException e) {
+            return 0;
+        }
     }
 
     private static boolean constrainedMemory(Context context) {
@@ -1122,6 +1147,9 @@ final class CameraLink implements Closeable {
 
     private ImageReader makeJpegStillReader(Client client, OutputStream out, Size size) {
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
+        final int sensorOrientation = stillSensorOrientation;
+        final int lensFacing = stillLensFacing;
+        final int pixelRotationDegrees = jpegScalerRotationDegrees;
         boolean swap = rotation == 90 || rotation == 270;
         int wireW = swap ? height : width;
         int wireH = swap ? width : height;
@@ -1147,6 +1175,11 @@ final class CameraLink implements Closeable {
                 busy = true;
                 client.inFlightJpegStills++;
                 final String captureId = CameraGallery.captureId(jpeg, ts);
+                final long captureTimeMillis = CameraGallery.captureTimeMillis(ts,
+                        SystemClock.elapsedRealtimeNanos(), System.currentTimeMillis());
+                final CameraGallery.CaptureMetadata captureMetadata = new CameraGallery.CaptureMetadata(
+                        captureTimeMillis, sensorOrientation, lensFacing,
+                        displayRotationDegrees(activity), pixelRotationDegrees);
                 final boolean validJpeg = CameraGallery.isValidJpeg(jpeg);
                 final int exifOrientation = CameraGallery.exifOrientation(jpeg);
                 diag("camera-jpeg lifecycle state=CAMERA2_JPEG_RECEIVED captureId=" + captureId
@@ -1224,7 +1257,7 @@ final class CameraLink implements Closeable {
                             // Mirror the original Camera2 JPEG only after the Guest still frame
                             // was handed to the socket. The writer runs off preview/decoder threads.
                             galleryWriter.post(() -> mirrorToGallery(jpeg, ts, rotation, captureId,
-                                    wireW, wireH));
+                                    wireW, wireH, captureMetadata));
                         }
                         handler.post(() -> {
                             busy = false;
@@ -1286,15 +1319,20 @@ final class CameraLink implements Closeable {
     }
 
     private void mirrorToGallery(byte[] jpeg, long timestampNs, int rotation, String captureId,
-                                 int wireW, int wireH) {
-        CameraGallery.Result result = CameraGallery.mirrorJpeg(activity, jpeg, timestampNs, rotation);
+                                 int wireW, int wireH, CameraGallery.CaptureMetadata metadata) {
+        CameraGallery.Result result = CameraGallery.mirrorJpeg(activity, jpeg, timestampNs, metadata);
         if (result.ok) {
             diag("camera-jpeg lifecycle state=ANDROID_MEDIASTORE_COMMITTED captureId=" + captureId
                     + " uri=" + result.uri + " display_name=" + result.displayName
                     + " bytes=" + result.bytes + " jpeg_sha256=" + result.jpegSha256
                     + " gallery_sha256=" + result.gallerySha256
                     + " orientation=" + result.originalOrientation + "->" + result.galleryOrientation
-                    + " guest_pixels=" + wireW + "x" + wireH);
+                    + " guest_pixels=" + wireW + "x" + wireH
+                    + " capture_time=" + metadata.captureTimeMillis
+                    + " sensor_orientation=" + metadata.sensorOrientation
+                    + " lens_facing=" + metadata.lensFacing
+                    + " device_rotation=" + metadata.deviceRotationDegrees
+                    + " pixel_rotation=" + metadata.pixelRotationDegrees);
             diag("camera-jpeg lifecycle state=CAPTURE_COMPLETED captureId=" + captureId + " result=PASS");
         } else if (result.skipped) {
             diag("camera-jpeg lifecycle state=CAPTURE_COMPLETED captureId=" + captureId
