@@ -23,6 +23,7 @@ struct Video;
 constexpr int kBadData = -12909, kUnsupported = -12910, kFailed = -12911;
 constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64, k420v = 0x34323076;
 constexpr unsigned kDoNotOutput = 2, kAsynchronous = 1, kDropped = 2;
+constexpr int kCVAttachmentMode_ShouldPropagate = 1;
 
 using Factory = int (*)(unsigned, Ref, Ref*);
 constexpr unsigned kX420 = 0x78343230;  // 10-bit video-range bi-planar YCbCr
@@ -402,20 +403,25 @@ struct Video {
   // Photos viewer black. CoreVideo gets matrix 5 (BT.470BG) from the MOV's
   // format description, whose luma coefficients equal BT.601. Rewrite only
   // that spelling so the bundle's existing BT.601 conversion is used.
-  void fixColorMatrix(Ref buffer) {
+  bool fixColorMatrix(Ref buffer) {
     if (pixelFormat != k420v || !api.CVBufferCopyAttachment || !api.CVBufferSetAttachment ||
         !api.CFEqual || !api.CFStringCreateWithCString || !api.kCVImageBufferYCbCrMatrixKey ||
         !api.kCVImageBufferYCbCrMatrix_ITU_R_601_4)
-      return;
+      return false;
     Ref current = api.CVBufferCopyAttachment(buffer, *api.kCVImageBufferYCbCrMatrixKey, nullptr);
-    if (!current) return;
+    if (!current) return false;
     Ref legacy = api.CFStringCreateWithCString(nullptr, "YCbCrMatrix#5", 0x08000100u);
     bool fix = legacy && api.CFEqual(current, legacy);
     if (legacy) api.CFRelease(legacy);
     api.CFRelease(current);
-    if (fix)
-      api.CVBufferSetAttachment(buffer, *api.kCVImageBufferYCbCrMatrixKey,
-                                *api.kCVImageBufferYCbCrMatrix_ITU_R_601_4, 1);
+    if (!fix) return false;
+    api.CVBufferSetAttachment(buffer, *api.kCVImageBufferYCbCrMatrixKey,
+                              *api.kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                              kCVAttachmentMode_ShouldPropagate);
+    Ref applied = api.CVBufferCopyAttachment(buffer, *api.kCVImageBufferYCbCrMatrixKey, nullptr);
+    bool ok = applied && api.CFEqual(applied, *api.kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+    if (applied) api.CFRelease(applied);
+    return ok;
   }
 
   int emit(Pending p) {
@@ -434,10 +440,13 @@ struct Video {
       else
         rc = readImage(buffer);
     }
+    // The display consumer may create its Metal texture synchronously inside
+    // VTDecoderSessionEmitDecodedFrame, and a texture latches the surface's
+    // matrix when created. Normalise the attachment before publishing the frame.
+    if (buffer && !rc) fixColorMatrix(buffer);
     int sent = api.VTDecoderSessionEmitDecodedFrame(session, p.frame, rc, buffer && !rc ? 0u : kDropped,
                                                     rc ? nullptr : buffer);
     if (buffer) {
-      if (!rc) fixColorMatrix(buffer);
       api.CFRelease(buffer);
     }
     return rc ? rc : sent;

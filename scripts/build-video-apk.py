@@ -26,8 +26,8 @@ import sys
 import zipfile
 
 EXPECTED_APP_ID = "org.f18droid.panel.preview"
-EXPECTED_VERSION_CODE = 1230
-EXPECTED_VERSION_NAME = "0.2.0-alpha.7"
+EXPECTED_VERSION_CODE = 1231
+EXPECTED_VERSION_NAME = "0.2.0-alpha.8"
 EXPECTED_PREVIEW_CERT_SHA256 = "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f"
 TRACKED_ABH_REL = os.path.join(
     "experimental", "host", "java", "dev", "idroid", "panel", "ApprovedBuildHashes.java"
