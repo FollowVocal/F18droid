@@ -7,6 +7,8 @@ public final class MediaStore {
             public static final String DISPLAY_NAME = "_display_name";
             public static final String MIME_TYPE = "mime_type";
             public static final String DATE_TAKEN = "datetaken";
+            public static final String DATE_ADDED = "date_added";
+            public static final String DATE_MODIFIED = "date_modified";
             public static final String RELATIVE_PATH = "relative_path";
             public static final String IS_PENDING = "is_pending";
             public static final String SIZE = "_size";

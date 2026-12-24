@@ -80,6 +80,8 @@ final class CameraLink implements Closeable {
         Boolean sentStillJpeg;
         Float userGuestZoom;
         volatile float maxGuestZoom = -1f;
+        // Host side Guest StillImage ACK state for this Peer only (R117-CAMERA-10.11).
+        final StillAck.Tracker stillAcks = new StillAck.Tracker();
         Client(LocalSocket socket, boolean front, boolean wide) {
             this.socket = socket;
             this.front = front;
@@ -205,7 +207,14 @@ final class CameraLink implements Closeable {
                     try { peer.close(); } catch (IOException ignored) {}
                     break;
                 }
-                new Thread(() -> handleClient(peer), "camera-peer").start();
+                new Thread(() -> {
+                    try {
+                        handleClient(peer);
+                    } catch (RuntimeException e) {
+                        // Last-resort Peer isolation: one camera-peer must never terminate Host.
+                        Log.e(TAG, "camera-peer uncaught exception isolated", e);
+                    }
+                }, "camera-peer").start();
             } catch (IOException e) {
                 if (!closed) Log.w(TAG, "Capture listener closed", e);
             }
@@ -214,6 +223,7 @@ final class CameraLink implements Closeable {
 
     private void handleClient(LocalSocket peer) {
         Client client = null;
+        int peerMode = -1;
         try (LocalSocket socket = peer) {
             int peerUid = socket.getPeerCredentials().getUid();
             int selfUid = android.os.Process.myUid();
@@ -224,6 +234,7 @@ final class CameraLink implements Closeable {
             socket.setSoTimeout(5000);
             InputStream in = new LocalSocketInput(socket.getInputStream());
             int mode = in.read();
+            peerMode = mode;
             final String modeName;
             switch (mode) {
                 case 5: modeName = "preview"; break;
@@ -240,8 +251,12 @@ final class CameraLink implements Closeable {
                     if (closed) return;
                     encoders.add(socket);
                 }
-                try { VideoEncoderLink.serve(socket); }
-                finally {
+                try {
+                    VideoEncoderLink.serve(socket);
+                } catch (IOException | RuntimeException e) {
+                    // AVC Peer failure is contained here: Preview and JPEG Peers keep running.
+                    Log.e(TAG, "camera-avc peer failed; Host stays alive", e);
+                } finally {
                     synchronized (this) { encoders.remove(socket); }
                 }
                 return;
@@ -321,10 +336,39 @@ final class CameraLink implements Closeable {
             }
             Client active = client;
             activity.runOnUiThread(() -> startWhenAllowed(active));
-            while (in.read() == 1)
-                handler.post(() -> captureStill(active));
+            while (true) {
+                int tag = in.read();
+                if (tag < 0) break;
+                if (tag == 1) {
+                    handler.post(() -> captureStill(active));
+                } else if (tag == StillAck.TAG) {
+                    byte[] lenBytes = new byte[4];
+                    if (!readFully(in, lenBytes)) break;
+                    int len = ByteBuffer.wrap(lenBytes).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                    if (len < 0 || len > 256) {
+                        diag("camera-still ack invalid_len=" + len);
+                        break;
+                    }
+                    byte[] body = new byte[4 + len + 8 + 4 + 4 + 8 + 4];
+                    System.arraycopy(lenBytes, 0, body, 0, 4);
+                    if (!readFully(in, body, 4, body.length - 4)) break;
+                    StillAck ack = StillAck.parseBody(body);
+                    if (ack == null) {
+                        diag("camera-still ack parse_failed bytes=" + body.length);
+                    } else {
+                        handleStillAck(active, ack);
+                    }
+                } else {
+                    diag("camera-preview unknown control byte=" + tag + " result=close");
+                    break;
+                }
+            }
         } catch (IOException e) {
             if (!closed) Log.w(TAG, "Capture connection closed", e);
+        } catch (Exception e) {
+            // Per-Peer isolation: runtime failures in any camera Peer are logged with stack
+            // and stay out of the Host process. Errors (VM fatal) are intentionally not caught.
+            if (!closed) Log.e(TAG, "camera-peer mode=" + peerMode + " failed; isolated", e);
         } finally {
             if (client != null) {
                 Client finishing = client;
@@ -347,9 +391,13 @@ final class CameraLink implements Closeable {
     }
 
     private static boolean readFully(InputStream in, byte[] dst) throws IOException {
-        int off = 0;
-        while (off < dst.length) {
-            int n = in.read(dst, off, dst.length - off);
+        return readFully(in, dst, 0, dst.length);
+    }
+
+    private static boolean readFully(InputStream in, byte[] dst, int offset, int length) throws IOException {
+        int off = offset, end = offset + length;
+        while (off < end) {
+            int n = in.read(dst, off, end - off);
             if (n < 0) return false;
             off += n;
         }
@@ -1119,6 +1167,15 @@ final class CameraLink implements Closeable {
                     byte[] frame = validJpeg
                             ? CameraJpeg.decodeToNv12Frame(jpeg, wireW, wireH, rotation, ts)
                             : null;
+                    final byte[] stillFrame = frame == null ? null
+                            : CameraJpeg.toStillJpegFrame(frame, captureId);
+                    if (frame != null && stillFrame == null) {
+                        handler.post(() -> {
+                            busy = false;
+                            finishInFlightJpeg(client);
+                        });
+                        return;
+                    }
                     if (current != client || closed) {
                         diag("camera-jpeg lifecycle state=CAPTURE_FAILED captureId=" + captureId
                                 + " reason=client_gone_after_decode");
@@ -1144,11 +1201,14 @@ final class CameraLink implements Closeable {
                         boolean delivered = false;
                         if (current == client && !closed) {
                             try {
-                                out.write(frame);
+                                client.stillAcks.expect(captureId, ts, System.currentTimeMillis());
+                                out.write(stillFrame);
                                 delivered = true;
                                 diag("camera-jpeg delivered " + wireW + "x" + wireH + " bytes=" + jpeg.length);
                                 diag("camera-jpeg lifecycle state=GUEST_STILL_DELIVERED captureId=" + captureId
-                                        + " boundary=socket-write-ok no-guest-ack=true");
+                                        + " boundary=socket-write-ok guest_ack=pending tag=3");
+                                if (sender != null) sender.postDelayed(
+                                        () -> checkStillAckTimeout(client, captureId, ts), 5000L);
                                 Log.i(TAG, "delivered Camera2 JPEG still " + wireW + "x" + wireH
                                         + " (" + (jpeg.length / 1024) + " KB)");
                             } catch (IOException e) {
@@ -1177,6 +1237,52 @@ final class CameraLink implements Closeable {
             }
         }, handler);
         return images;
+    }
+
+    private void handleStillAck(Client client, StillAck ack) {
+        StillAck.Tracker.AckResult r = client.stillAcks.onAck(ack, System.currentTimeMillis());
+        String base = "camera-jpeg lifecycle captureId=" + ack.captureId
+                + " guest_status=" + ack.status + " guest_bytes=" + ack.byteCount
+                + " guest_ts=" + ack.guestTimestampMs + " guest_error=" + ack.errorCode;
+        switch (r.kind) {
+            case MATCHED:
+                diag("camera-jpeg lifecycle state=GUEST_STILL_ACK " + base
+                        + " boundary=guest-ack-ok photos_final_save=NOT_OBSERVABLE");
+                Log.i(TAG, "Guest StillImage ACK ok " + ack.captureId);
+                break;
+            case DUPLICATE:
+                // Repeated ACK is diagnostic only: never submit or save the photo twice.
+                diag("camera-jpeg lifecycle state=GUEST_STILL_ACK_DUPLICATE " + base
+                        + " duplicate=true ignored=true");
+                break;
+            case GUEST_FAILURE:
+                // Guest rejected the still: keep any Gallery mirror already committed intact.
+                diag("camera-jpeg lifecycle state=GUEST_STILL_FAILED " + base
+                        + " gallery_kept=true");
+                Log.w(TAG, "Guest StillImage failure " + ack.captureId + " error=" + ack.errorCode);
+                break;
+            case CAPTURE_ID_MISMATCH:
+                diag("camera-jpeg lifecycle state=GUEST_STILL_ACK_REJECTED reason=capture_id_mismatch "
+                        + base + " expected_captureId=" + (r.entry != null ? r.entry.captureId : "?"));
+                break;
+            case UNKNOWN_CAPTURE:
+                diag("camera-jpeg lifecycle state=GUEST_STILL_ACK_UNKNOWN " + base);
+                break;
+            default:
+                diag("camera-jpeg lifecycle state=GUEST_STILL_ACK_INVALID " + base);
+                break;
+        }
+    }
+
+    private void checkStillAckTimeout(Client client, String captureId, long timestampNs) {
+        long now = System.currentTimeMillis();
+        for (StillAck.Tracker.Entry e : client.stillAcks.expire(now, 5000L)) {
+            if (e.timestampNs == timestampNs) {
+                // ACK timeout is diagnostic only; an already committed Gallery photo is kept.
+                diag("camera-jpeg lifecycle state=GUEST_STILL_ACK_TIMEOUT captureId=" + captureId
+                        + " boundary=socket-write-ok guest_ack=timeout gallery_kept=true");
+            }
+        }
     }
 
     private void mirrorToGallery(byte[] jpeg, long timestampNs, int rotation, String captureId,
@@ -1278,8 +1384,15 @@ final class CameraLink implements Closeable {
                 }
                 sending = true;
                 sender.post(() -> {
-                    try { out.write(frame); }
-                    catch (IOException e) { disconnect(client.socket); }
+                    try {
+                        if (tag == 1) {
+                            long stillTs = ByteBuffer.wrap(frame, 1, 8)
+                                    .order(ByteOrder.LITTLE_ENDIAN).getLong();
+                            client.stillAcks.expect("", stillTs, System.currentTimeMillis());
+                            sender.postDelayed(() -> checkStillAckTimeout(client, "yuv-" + stillTs, stillTs), 5000L);
+                        }
+                        out.write(frame);
+                    } catch (IOException e) { disconnect(client.socket); }
                     handler.post(() -> {
                         sending = false;
                         if (tag == 1) onImageAvailable(source);

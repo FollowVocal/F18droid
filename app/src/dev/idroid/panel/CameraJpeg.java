@@ -60,6 +60,28 @@ final class CameraJpeg {
         }
     }
 
+    /**
+     * Wrap a decoded [tag=1, timestamp, NV12] still in the tag=3 JPEG-still frame that
+     * carries the captureId to the Guest for StillAck. Layout (little-endian):
+     * [tag=3][int64 timestampNs][uint16 captureIdLen][captureId UTF-8][NV12].
+     */
+    static byte[] toStillJpegFrame(byte[] baseFrame, String captureId) {
+        if (baseFrame == null || baseFrame.length <= HEADER_BYTES || baseFrame[0] != 1) return null;
+        byte[] id = captureId == null ? new byte[0] : captureId.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (id.length > 255) return null;
+        int payload = baseFrame.length - HEADER_BYTES;
+        byte[] out = new byte[1 + Long.BYTES + 2 + id.length + payload];
+        out[0] = 3;
+        System.arraycopy(baseFrame, 1, out, 1, Long.BYTES);
+        int pos = 1 + Long.BYTES;
+        out[pos++] = (byte) (id.length & 0xFF);
+        out[pos++] = (byte) ((id.length >> 8) & 0xFF);
+        System.arraycopy(id, 0, out, pos, id.length);
+        pos += id.length;
+        System.arraycopy(baseFrame, HEADER_BYTES, out, pos, payload);
+        return out;
+    }
+
     private static Bitmap transform(Bitmap src, int wireW, int wireH,
                                     int exifDeg, boolean flipH, int extraDeg) {
         int srcW = src.getWidth(), srcH = src.getHeight();

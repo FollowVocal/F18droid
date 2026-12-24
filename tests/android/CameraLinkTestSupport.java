@@ -23,6 +23,8 @@ final class CameraLinkTestSupport {
         CameraLink link = (CameraLink) unsafe.allocateInstance(CameraLink.class);
         set(link, "activity", activity);
         set(link, "handler", new Handler());
+        // Unsafe.allocateInstance skips field initializers, so initialize the Peer list.
+        set(link, "encoders", new java.util.ArrayList<LocalSocket>());
         return link;
     }
 

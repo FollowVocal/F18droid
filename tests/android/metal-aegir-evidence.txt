@@ -1,0 +1,7 @@
+[10.10-final:AVC-crash] AegirPoster pids 128,137,138,139,140,141,142
+Assertion failed: (pipelineState != nil), function -[NUNICalliopeResourceManager _generatePipelineVshName:fshName:config:blend0:blend1:pixelFormat0:pixelFormat1:], file NUNICalliopeResourceManager.m, line 913.
+guest breakpoint (brk) (.../AegirPoster.appex/AegirPoster pid 128): signal 5 code 1 pc 0x18abde15c lr 0x18abde15c sp 0x16fffc220 fault 0x18abde15c
+[10.9.1-normal-boot] AegirPoster pids 153,158,159: same pipelineState != nil assertion, line 913, signal 5
+[correlation] 10.10 Host crash 17:20:37.74; AegirPoster pid 128 assertion guest t=11843.924 during guest restart at 11842-11844.
+[prior-audit] docs/history/KNOWN-ISSUES-pre-r114.md: AegirPoster calliope_star_fsh pipeline refused; M06 ExtendedRangeRead Format NotImplemented; BGR10_XR_sRGB texture view unverified.
+[host-restart-note] pid 28946 crashed: IllegalStateException codec is released already at VideoEncoderLink.serve line 110, not in AegirPoster.

@@ -681,6 +681,46 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
   return outputs;
 }
 
+/* R117-CAMERA-10.11: minimal StillImage ACK. Wire (little-endian):
+   [tag=2][int32 captureIdLen][captureId UTF-8][int64 timestampNs][int32 status]
+   [int32 byteCount][int64 guestTimestampMs][int32 errorCode]. */
+static bool send_still_ack(int fd, const char *captureId, size_t captureIdLen,
+                           int64_t timestampNs, int32_t status, uint32_t byteCount,
+                           int32_t errorCode) {
+  if (captureIdLen > 255) captureIdLen = 0;
+  uint8_t packet[1 + 4 + 255 + 8 + 4 + 4 + 8 + 4];
+  size_t n = 0;
+  packet[n++] = 2;
+  packet[n++] = (uint8_t)(captureIdLen & 0xFF);
+  packet[n++] = (uint8_t)((captureIdLen >> 8) & 0xFF);
+  packet[n++] = 0;
+  packet[n++] = 0;
+  if (captureIdLen) {
+    memcpy(packet + n, captureId, captureIdLen);
+    n += captureIdLen;
+  }
+  uint64_t ts = (uint64_t)timestampNs;
+  for (int i = 0; i < 8; i++) packet[n++] = (uint8_t)(ts >> (8 * i));
+  for (int i = 0; i < 4; i++) packet[n++] = (uint8_t)((uint32_t)status >> (8 * i));
+  for (int i = 0; i < 4; i++) packet[n++] = (uint8_t)(byteCount >> (8 * i));
+  uint64_t guestTs = (uint64_t)camera_diag_now_ms();
+  for (int i = 0; i < 8; i++) packet[n++] = (uint8_t)(guestTs >> (8 * i));
+  for (int i = 0; i < 4; i++) packet[n++] = (uint8_t)((uint32_t)errorCode >> (8 * i));
+  ssize_t sent;
+  do {
+    sent = send(fd, packet, n, MSG_NOSIGNAL);
+  } while (sent < 0 && errno == EINTR);
+  if (sent != (ssize_t)n) {
+    fprintf(stderr, "camera-diag: still-ack failed errno=%d sent=%zd len=%zu\n",
+            errno, sent, n);
+    return false;
+  }
+  fprintf(stderr, "camera-diag: still-ack captureId=%.*s status=%d bytes=%u guest_ts=%llu\n",
+          (int)captureIdLen, captureIdLen ? captureId : "", status, byteCount,
+          (unsigned long long)guestTs);
+  return true;
+}
+
 static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   NSArray *outputs = nil;
   struct NV12Scratch scratch = {0};
@@ -714,9 +754,30 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     int drainFrames = 0;
     while (buf && active) {
       uint8_t tag = 0;
-      if (!read_all(fd, &tag, 1) || tag > 1) break;
-      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;
-      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
+      if (!read_all(fd, &tag, 1)) break;
+      if (tag != 0 && tag != 1 && tag != 3) break;
+      bool isStill = tag == 1 || tag == 3;
+      int sizeIndex = isStill ? 1 : 0;
+      int frameWidth = sizes[sizeIndex].width, frameHeight = sizes[sizeIndex].height;
+      size_t payloadBytes = (size_t)frameWidth * frameHeight * 3 / 2;
+      char captureId[256];
+      size_t captureIdLen = 0;
+      size_t receivedBytes = 8 + payloadBytes;
+      if (!read_all(fd, buf, 8)) break;
+      if (tag == 3) {
+        uint8_t lenBytes[2];
+        if (!read_all(fd, lenBytes, 2)) break;
+        captureIdLen = (size_t)lenBytes[0] | ((size_t)lenBytes[1] << 8);
+        if (captureIdLen > 255) break;
+        if (captureIdLen && !read_all(fd, captureId, captureIdLen)) break;
+        captureId[captureIdLen] = 0;
+        receivedBytes = 8 + 2 + captureIdLen + payloadBytes;
+      }
+      if (!read_all(fd, buf + 8, payloadBytes)) break;
+      bool stillEmitted = false;
+      int32_t stillError = 0;
+      int64_t ts = 0;
+      memcpy(&ts, buf, sizeof(ts));
       @autoreleasepool {
         NSArray *previous = nil;
         pthread_mutex_lock(&state->lock);
@@ -729,15 +790,13 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         pthread_mutex_unlock(&state->lock);
         [previous release];
         if (!active) break;
-        int64_t ts;
-        memcpy(&ts, buf, sizeof(ts));
         if (!first) {
           first = ts;
           base = CMClockGetTime(CMClockGetHostTimeClock());
         }
         CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
         NSDictionary *limits = captureLimits;
-        if (tag == 0) {
+        if (!isStill) {
           if (cameraEncoderStarting()) {
             drainFrames = 3;
             limits = startupLimits;
@@ -748,7 +807,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         }
         for (NSDictionary *output in outputs) {
           BOOL still = [output[@"StillImage"] boolValue];
-          if (still != (tag == 1))
+          if (still != isStill)
             continue;
           CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
           FrameHandler emit = output[@"PixelBufferHandler"];
@@ -774,6 +833,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
                                 (CFTypeRef) @{@"PortType" : (NSString *)port},
                                 kCVAttachmentMode_ShouldPropagate);
           emit(pixel, pts);
+          if (still) stillEmitted = true;
           if (output == outputs.firstObject)
             count++;
           CVPixelBufferRelease(pixel);
@@ -785,6 +845,11 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             if (!active) break;
           }
         }
+      }
+      if (isStill) {
+        if (!stillEmitted) stillError = 0x5354494c; /* 'STIL': no StillImage output accepted */
+        send_still_ack(fd, captureId, captureIdLen, ts, stillEmitted ? 0 : 1,
+                       (uint32_t)receivedBytes, stillError);
       }
     }
   } else {

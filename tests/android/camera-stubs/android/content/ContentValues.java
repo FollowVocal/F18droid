@@ -6,4 +6,5 @@ public class ContentValues {
     public void put(String key, String value) { values.put(key, value); }
     public void put(String key, Integer value) { values.put(key, value); }
     public void put(String key, Long value) { values.put(key, value); }
+    public Object get(String key) { return values.get(key); }
 }
