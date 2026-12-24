@@ -301,7 +301,7 @@ final class CameraGallery {
         @Override public void verify(String uri, int expectedBytes) throws Exception {
             ContentResolver resolver = context.getContentResolver();
             int total = 0;
-            int first = -1, second = -1, prev = -1, last = -1;
+            int first = -1, second = -1, prevNonZero = -1, lastNonZero = -1;
             try (InputStream in = resolver.openInputStream(Uri.parse(uri))) {
                 if (in == null) throw new IOException("openInputStream returned null");
                 byte[] buf = new byte[64 * 1024];
@@ -311,15 +311,18 @@ final class CameraGallery {
                         int v = buf[i] & 0xFF;
                         if (total == 0) first = v;
                         if (total == 1) second = v;
-                        prev = last;
-                        last = v;
+                        // Camera2 ISP JPEGs may be padded with trailing zero bytes after EOI.
+                        if (v != 0) {
+                            prevNonZero = lastNonZero;
+                            lastNonZero = v;
+                        }
                         total++;
                     }
                 }
             }
             if (total != expectedBytes)
                 throw new IOException("size mismatch wrote=" + total + " expected=" + expectedBytes);
-            if (first != 0xFF || second != 0xD8 || prev != 0xFF || last != 0xD9)
+            if (first != 0xFF || second != 0xD8 || prevNonZero != 0xFF || lastNonZero != 0xD9)
                 throw new IOException("invalid JPEG markers after write");
         }
 
