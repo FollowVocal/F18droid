@@ -50,6 +50,12 @@ struct Api {
   Ref kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks;
   Ref *kCVPixelBufferWidthKey, *kCVPixelBufferHeightKey, *kCVPixelBufferPixelFormatTypeKey;
   Ref* kCVPixelBufferIOSurfacePropertiesKey;
+  // Optional: normalise the matrix name CoreVideo puts on decoded 420v surfaces.
+  Ref *kCVImageBufferYCbCrMatrixKey, *kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+  Ref (*CFStringCreateWithCString)(Ref, const char*, unsigned);
+  bool (*CFEqual)(Ref, Ref);
+  Ref (*CVBufferCopyAttachment)(Ref, Ref, int*);
+  void (*CVBufferSetAttachment)(Ref, Ref, Ref, int);
   int (*CMDerivedObjectCreate)(Ref, const Table*, Ref, Ref*);
   Video* (*CMBaseObjectGetDerivedStorage)(Ref);
   Dimensions (*CMVideoFormatDescriptionGetDimensions)(Ref);
@@ -119,6 +125,12 @@ struct Api {
     RESOLVE(CVPixelBufferGetBytesPerRowOfPlane);
     RESOLVE(CVPixelBufferGetHeightOfPlane);
     RESOLVE(CVPixelBufferUnlockBaseAddress);
+    kCVImageBufferYCbCrMatrixKey = symbol<Ref*>("kCVImageBufferYCbCrMatrixKey");
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4 = symbol<Ref*>("kCVImageBufferYCbCrMatrix_ITU_R_601_4");
+    CFStringCreateWithCString = symbol<Ref (*)(Ref, const char*, unsigned)>("CFStringCreateWithCString");
+    CFEqual = symbol<bool (*)(Ref, Ref)>("CFEqual");
+    CVBufferCopyAttachment = symbol<Ref (*)(Ref, Ref, int*)>("CVBufferCopyAttachment");
+    CVBufferSetAttachment = symbol<void (*)(Ref, Ref, Ref, int)>("CVBufferSetAttachment");
     if (active.mac) {
       CVPixelBufferGetIOSurface = symbol<decltype(CVPixelBufferGetIOSurface)>("CVPixelBufferGetIOSurface");
       IOSurfaceGetID = symbol<decltype(IOSurfaceGetID)>("IOSurfaceGetID");
@@ -385,6 +397,27 @@ struct Video {
     return rc;
   }
 
+  // The frozen R116.10.8 GPU bundle predates upstream b76da2b2f: it sends
+  // YCbCrMatrix#5 as Other and refuses the YCBCR8_420_2P texture, leaving the
+  // Photos viewer black. CoreVideo gets matrix 5 (BT.470BG) from the MOV's
+  // format description, whose luma coefficients equal BT.601. Rewrite only
+  // that spelling so the bundle's existing BT.601 conversion is used.
+  void fixColorMatrix(Ref buffer) {
+    if (pixelFormat != k420v || !api.CVBufferCopyAttachment || !api.CVBufferSetAttachment ||
+        !api.CFEqual || !api.CFStringCreateWithCString || !api.kCVImageBufferYCbCrMatrixKey ||
+        !api.kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+      return;
+    Ref current = api.CVBufferCopyAttachment(buffer, *api.kCVImageBufferYCbCrMatrixKey, nullptr);
+    if (!current) return;
+    Ref legacy = api.CFStringCreateWithCString(nullptr, "YCbCrMatrix#5", 0x08000100u);
+    bool fix = legacy && api.CFEqual(current, legacy);
+    if (legacy) api.CFRelease(legacy);
+    api.CFRelease(current);
+    if (fix)
+      api.CVBufferSetAttachment(buffer, *api.kCVImageBufferYCbCrMatrixKey,
+                                *api.kCVImageBufferYCbCrMatrix_ITU_R_601_4, 1);
+  }
+
   int emit(Pending p) {
     Ref buffer = nullptr;
     int rc = 0;
@@ -403,7 +436,10 @@ struct Video {
     }
     int sent = api.VTDecoderSessionEmitDecodedFrame(session, p.frame, rc, buffer && !rc ? 0u : kDropped,
                                                     rc ? nullptr : buffer);
-    if (buffer) api.CFRelease(buffer);
+    if (buffer) {
+      if (!rc) fixColorMatrix(buffer);
+      api.CFRelease(buffer);
+    }
     return rc ? rc : sent;
   }
 
