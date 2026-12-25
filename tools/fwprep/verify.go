@@ -18,11 +18,27 @@ import (
 // error. A retained DeviceTree is optional (a v7 root without one can migrate in place),
 // but when present it must parse.
 //
-// With -device MODEL the selected profile is pinned to iPhone14,7-ios18 and the verified
-// 18.6.2/22G100 target. Without -device the root itself must still be the verified target.
+// With -device MODEL the selected profile is pinned to iPhone14,7-ios18 or
+// iPhone17,1-ios18 and the verified 18.6.2/22G100 target. Without -device the root itself
+// must still resolve to a verified D27/D93 target.
 func verifyRoot(root, profile string) error {
 	dir := filepath.Join(root, registryDir)
-	rv := resolveRootVersion(root, dir, profile)
+	// The retained tree is not required for an already-built registry (a v7 root without a
+	// tree migrates its metadata in place), but if one is kept it must be structurally valid.
+	modelHint := ""
+	treePath := filepath.Join(dir, registryTree)
+	if _, err := os.Stat(treePath); err == nil {
+		dt, _, err := readDeviceTree(treePath)
+		if err != nil {
+			return fmt.Errorf("retained device tree invalid: %w", err)
+		}
+		if m, ok := dt.prop("model"); ok {
+			modelHint = cstr(m)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("retained device tree unreadable: %w", err)
+	}
+	rv := resolveRootVersionForModel(root, dir, profile, modelHint)
 	if rv.err != nil {
 		return rv.err
 	}
@@ -34,16 +50,6 @@ func verifyRoot(root, profile string) error {
 		if exp.state == versionTarget && rv.state != versionTarget {
 			return fmt.Errorf("device profile %q: firmware state is not the verified target %s/%s", profile, exp.version, exp.build)
 		}
-	}
-	// The retained tree is not required for an already-built registry (a v7 root without a
-	// tree migrates its metadata in place), but if one is kept it must be structurally valid.
-	treePath := filepath.Join(dir, registryTree)
-	if _, err := os.Stat(treePath); err == nil {
-		if _, _, err := readDeviceTree(treePath); err != nil {
-			return fmt.Errorf("retained device tree invalid: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("retained device tree unreadable: %w", err)
 	}
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
 	if err != nil {
@@ -94,13 +100,55 @@ func verifyVersionMetadata(dir string, rv rootVersion) error {
 	if err != nil {
 		return fmt.Errorf("identity missing for target %s/%s: want %s", rv.fw.ProductVersion, rv.fw.Build, rv.fw.KernVersion)
 	}
-	for _, line := range versionIdentityLines(rv.fw) {
+	p, knownProfile := deviceProfileForModel(rv.fw.Model)
+	if !knownProfile {
+		return fmt.Errorf("no enabled device profile for verified model %q", rv.fw.Model)
+	}
+	wantLines := versionIdentityLines(rv.fw)
+	if p.ID != d27DeviceProfile.ID {
+		// D93 and future profiles must carry explicit device and panel identity; ikernel's
+		// built-in defaults are D27 and must never be inherited.
+		wantLines = phoneIdentityLines(p, rv.fw)
+	}
+	for _, line := range wantLines {
 		k, want, _ := cutIdentityLine(line)
 		if id[k] != want {
 			return fmt.Errorf("identity %s is %q, want %q", k, id[k], want)
 		}
 	}
+	// Reject an identity that explicitly names another device even when D27 only stores
+	// version fields. Empty/present device fields are tolerated for legacy D27 roots.
+	for _, field := range []struct{ key, want string }{
+		{"machine", p.ProductType},
+		{"board", p.BoardConfig},
+		{"target_type", p.TargetType},
+	} {
+		if got := id[field.key]; got != "" && got != field.want {
+			return fmt.Errorf("identity %s is %q, want %q", field.key, got, field.want)
+		}
+	}
+	if p.ID != d27DeviceProfile.ID {
+		if registryHasClass(v, "AppleH13CamIn") || registryHasClass(v, "AppleH16CamIn") {
+			return fmt.Errorf("D93 registry must not contain D27/H13 or fabricated H16 camera services")
+		}
+	}
 	return nil
+}
+
+func registryHasClass(v value, class string) bool {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return false
+	}
+	if c, _ := node.get("class"); c == vStr(class) {
+		return true
+	}
+	for _, child := range children {
+		if registryHasClass(child, class) {
+			return true
+		}
+	}
+	return false
 }
 
 func verifyCmd(args []string) error {

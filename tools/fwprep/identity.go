@@ -59,30 +59,123 @@ func readIdentityLines(dir string) (map[string]string, error) {
 func writeIdentity(root, dir string, dt *dtNode, rv rootVersion) error {
 	m, _ := dt.prop("model")
 	model := cstr(m)
-	if model != "" && model != phoneModel {
-		return writeNonPhoneIdentity(root, dir, dt)
-	}
-	switch rv.state {
-	case versionTarget:
-		return writeVersionIdentity(dir, rv)
-	default:
-		if rv.err != nil {
-			return rv.err
+	if model != "" {
+		p, known := deviceProfileForModel(model)
+		if !known {
+			return writeNonPhoneIdentity(root, dir, dt)
 		}
-		return fmt.Errorf("refusing to rewrite identity: firmware version state %d unresolved", rv.state)
+		if !p.Enabled {
+			return fmt.Errorf("device profile %s is disabled", p.ID)
+		}
+		switch rv.state {
+		case versionTarget:
+			if rv.fw.Model != "" && rv.fw.Model != p.ProductType {
+				return fmt.Errorf("identity model %s does not match target firmware model %s", p.ProductType, rv.fw.Model)
+			}
+			return writePhoneIdentity(dir, p, rv)
+		default:
+			if rv.err != nil {
+				return rv.err
+			}
+			return fmt.Errorf("refusing to rewrite identity: firmware version state %d unresolved", rv.state)
+		}
 	}
+	// A legacy tree with no model property keeps the D27 phone default path.
+	if rv.state == versionTarget {
+		return writeVersionIdentity(dir, rv)
+	}
+	if rv.err != nil {
+		return rv.err
+	}
+	return fmt.Errorf("refusing to rewrite identity: firmware version state %d unresolved", rv.state)
 }
 
-// writeVersionIdentity writes the verified target's OS version fields, preserving any
-// existing non-version lines (device identity and panel fields). With no existing file the
-// result is version-only and ikernel's iPhone defaults remain for machine, board and target
-// type (this port's only device is iPhone14,7).
+// writeVersionIdentity writes a verified target's identity. D27 keeps its upstream
+// version-only merge (device/panel lines already present are preserved); D93 writes the
+// explicit D93 device and panel identity fields because ikernel's defaults are D27.
 func writeVersionIdentity(dir string, rv rootVersion) error {
 	if rv.state != versionTarget {
 		return fmt.Errorf("writeVersionIdentity: firmware version state %d is not a verified target", rv.state)
 	}
+	model := rv.fw.Model
+	if model == "" {
+		model = phoneModel
+	}
+	p, ok := deviceProfileForModel(model)
+	if !ok {
+		return fmt.Errorf("writeVersionIdentity: unknown target model %q", model)
+	}
+	if !p.Enabled {
+		return fmt.Errorf("writeVersionIdentity: device profile %s is disabled", p.ID)
+	}
+	return writePhoneIdentity(dir, p, rv)
+}
+
+func phoneIdentityLines(p DeviceModelProfile, fw firmwareVersion) []string {
+	lines := []string{
+		"machine=" + p.ProductType,
+		"board=" + p.BoardConfig,
+		"target_type=" + p.TargetType,
+	}
+	if p.ID != d27DeviceProfile.ID {
+		lines = append(lines,
+			fmt.Sprintf("panel_width=%d", p.PanelWidth),
+			fmt.Sprintf("panel_height=%d", p.PanelHeight),
+			fmt.Sprintf("panel_ppi=%d", p.PanelPPI),
+		)
+	}
+	return append(lines, versionIdentityLines(fw)...)
+}
+
+// checkIdentityOwnership refuses to overwrite an existing valid identity that belongs to
+// another device. Missing files are fine; unreadable files are not overwritten.
+func checkIdentityOwnership(dir string, p DeviceModelProfile) error {
+	cur, err := readIdentityLines(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for k, want := range map[string]string{
+		"machine":     p.ProductType,
+		"board":       p.BoardConfig,
+		"target_type": p.TargetType,
+	} {
+		if got := cur[k]; got != "" && got != want {
+			return fmt.Errorf("refusing to overwrite identity for %s=%s with %s (%s)", k, got, p.ID, want)
+		}
+	}
+	if p.ID == d93DeviceProfile.ID {
+		for k, want := range map[string]string{
+			"panel_width":  fmt.Sprintf("%d", p.PanelWidth),
+			"panel_height": fmt.Sprintf("%d", p.PanelHeight),
+			"panel_ppi":    fmt.Sprintf("%d", p.PanelPPI),
+		} {
+			if got := cur[k]; got != "" && got != want {
+				return fmt.Errorf("refusing to overwrite %s identity panel field %s=%s with %s", p.ID, k, got, want)
+			}
+		}
+	}
+	return nil
+}
+
+func writePhoneIdentity(dir string, p DeviceModelProfile, rv rootVersion) error {
+	if rv.state != versionTarget {
+		return fmt.Errorf("writePhoneIdentity: firmware version state %d is not a verified target", rv.state)
+	}
+	if rv.fw.Model != "" && rv.fw.Model != p.ProductType {
+		return fmt.Errorf("writePhoneIdentity: target firmware model %s does not match profile %s", rv.fw.Model, p.ProductType)
+	}
+	if err := checkIdentityOwnership(dir, p); err != nil {
+		return err
+	}
+	version := versionIdentityLines(rv.fw)
+	if p.ID != d27DeviceProfile.ID {
+		version = phoneIdentityLines(p, rv.fw)
+	}
 	path := identityPath(dir)
-	lines, err := mergeIdentityLines(path, versionIdentityLines(rv.fw))
+	lines, err := mergeIdentityLines(path, version)
 	if err != nil {
 		return err
 	}
@@ -90,9 +183,7 @@ func writeVersionIdentity(dir string, rv rootVersion) error {
 }
 
 // applyIdentityForMigration applies the resolved state when there is no retained DeviceTree
-// to re-read the model from. The port supports iPhone14,7 only, so the phone defaults apply:
-// target writes version-only fields; default/legacy removes the identity; unknown/invalid
-// returns its error without deleting anything.
+// to re-read the model from. The resolved firmware model selects D27 or D93 identity fields.
 func applyIdentityForMigration(dir string, rv rootVersion) error {
 	switch rv.state {
 	case versionTarget:

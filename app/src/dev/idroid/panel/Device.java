@@ -10,9 +10,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * The single supported target of this iOS 18 research branch: iPhone 14 (iPhone14,7),
- * profile iPhone14,7-ios18, iOS 18.6.2 (22G100), Darwin 24.6.0. The iOS 27 profile was
- * removed in R61; only this verified target is listed and selected.
+ * Supported iOS 18.6.2 (22G100) targets: iPhone 14 (iPhone14,7 / D27, the default) and
+ * iPhone 16 Pro (iPhone17,1 / D93). Both use Darwin 24.6.0 but keep separate firmware,
+ * identity and cache namespaces.
  */
 enum Device {
     IOS18("iPhone14,7-ios18", "iPhone 14", "iPhone", "iOS", "18.6.2", "22G100", "ios18",
@@ -23,7 +23,16 @@ enum Device {
             // The tree's packed size (50882), then the two stored images: cryptex, system.
             new long[] {50882L, 1677721600L, 6979321856L},
             new long[] {12_000_000_000L, 4_500_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
-            50_000_000_000L, 1170f / 2532f, 1170, "24.6.0");
+            50_000_000_000L, 1170f / 2532f, 1170, "24.6.0"),
+    IPHONE16PRO("iPhone17,1-ios18", "iPhone 16 Pro", "iPhone", "iOS", "18.6.2", "22G100", "ios18-iphone16pro",
+            "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-21361/F0033AA8-4016-4030-BA3A-5C6E3E1FE7D4/"
+                    + "iPhone17,1_18.6.2_22G100_Restore.ipsw",
+            9850511772L,
+            new String[] {"Firmware/all_flash/DeviceTree.d93ap.im4p", "043-19349-102.dmg.aea", "043-19259-102.dmg.aea"},
+            // The D93 tree's packed size (64653), then cryptex, system.
+            new long[] {64653L, 1677721600L, 7180648448L},
+            new long[] {14_000_000_000L, 4_500_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
+            55_000_000_000L, 1206f / 2622f, 1206, "24.6.0");
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
     final String model, name, kind, system, version, build, darwin;
@@ -177,9 +186,27 @@ enum Device {
         return d;
     }
 
-    /** The single supported target. */
+    /** The product type (iPhone14,7 / iPhone17,1) from the profile name. */
+    String productType() {
+        int dash = model.indexOf('-');
+        return dash < 0 ? model : model.substring(0, dash);
+    }
+
+    /** The name the device picker shows: model name followed by its product type. */
+    String displayName() {
+        return name + " (" + productType() + ")";
+    }
+
+    /** The supported targets; the original iPhone 14 remains first and the default. */
     static Device[] listed() {
-        return new Device[] {IOS18};
+        return new Device[] {IOS18, IPHONE16PRO};
+    }
+
+    /** Resolves a saved profile model name; null when it is not a supported target. */
+    static Device forModel(String model) {
+        if (model == null) return null;
+        for (Device d : listed()) if (d.model.equals(model)) return d;
+        return null;
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware; makes no directory). */
@@ -194,21 +221,42 @@ enum Device {
 
     private static volatile Device current;
 
-    /** The device the app is now: always the single supported iOS 18 target. */
+    /**
+     * The device the app is now. No saved selection (or no Context, as in host EXIF tests)
+     * keeps the historical iPhone 14 default. A saved selection that is not a listed target
+     * is rejected explicitly instead of silently falling back to iPhone 14.
+     */
     static Device current(Context c) {
         Device d = current;
         if (d != null) return d;
-        current = IOS18;
-        return IOS18;
+        if (c == null) return IOS18;
+        File f = new File(c.getFilesDir(), "device");
+        if (!f.exists()) {
+            current = IOS18;
+            return IOS18;
+        }
+        final String saved;
+        try {
+            saved = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+        } catch (IOException e) {
+            throw new IllegalStateException("cannot read device selection", e);
+        }
+        Device picked = forModel(saved);
+        if (picked == null) throw new IllegalArgumentException("unknown device selection: " + saved);
+        current = picked;
+        return picked;
     }
 
-    /** Keeps the profile name for scripts and fwprep; no other device can be selected. */
+    /** Keeps the chosen profile name for scripts and fwprep; only listed targets are accepted. */
     static void select(Context c, Device d) {
+        if (c == null) throw new IllegalArgumentException("missing context for device selection");
+        Device picked = forModel(d == null ? null : d.model);
+        if (picked == null) throw new IllegalArgumentException("unknown device: " + d);
         try {
-            Files.write(new File(c.getFilesDir(), "device").toPath(), IOS18.model.getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(c.getFilesDir(), "device").toPath(), picked.model.getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             android.util.Log.w("iDroid", "cannot keep the choice of device", e);
         }
-        current = IOS18;
+        current = picked;
     }
 }

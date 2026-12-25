@@ -102,11 +102,15 @@ func TestR1175IdentityMatrix(t *testing.T) {
 			t.Fatalf("D27 profile mismatch: %+v", p)
 		}
 		d93 := d93Profile()
-		if d93.ProductType != "iPhone17,1" || d93.BoardConfig != "D93AP" || d93.SoC != "A18 Pro / T8140" {
-			t.Fatalf("D93 reservation mismatch: %+v", d93)
+		if d93.ProductType != "iPhone17,1" || d93.BoardConfig != "D93AP" || d93.SoC != "A18 Pro / T8140" ||
+			d93.ProductName != "iPhone 16 Pro" || d93.TargetType != "D93" {
+			t.Fatalf("D93 profile mismatch: %+v", d93)
 		}
-		if d93.Enabled || d93.ChipID != 0 || d93.ModelNumber != "" {
-			t.Fatalf("D93 must stay disabled with unverified fields UNKNOWN: %+v", d93)
+		if !d93.Enabled || d93.ChipID != 0x8140 || d93.BoardID != 0x0C {
+			t.Fatalf("D93 must be enabled with verified chip/board ids: %+v", d93)
+		}
+		if d93.ModelNumber != "" || d93.RegulatoryModel != "" || d93.RegionInfo != "" {
+			t.Fatalf("D93 unverified model/regulatory/region must stay empty: %+v", d93)
 		}
 		if p.identityRelPath() == d93.identityRelPath() {
 			t.Fatal("D27 and D93 identity paths must not be shared")
@@ -121,7 +125,7 @@ func TestR1175IdentityMatrix(t *testing.T) {
 		}
 	})
 	t.Run("D27BoardConfigTest", func(t *testing.T) {
-		if d27Profile().BoardConfig != "D27AP" || string(fills["board-id"]) != string(u32(0x0E)) {
+		if d27Profile().BoardConfig != "D27AP" || string(buildFills(d27Profile())["board-id"]) != string(u32(0x0E)) {
 			t.Fatal("D27 board config mismatch")
 		}
 	})

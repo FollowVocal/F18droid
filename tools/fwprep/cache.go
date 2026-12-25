@@ -677,28 +677,104 @@ var ios18CodePatches = []codePatch{
 	{addr: 0x1C42A7314, expect: []uint32{0xD503237F}, words: []uint32{cbz64(0x1C42A7314, 1, 0x1C42FB4D0)}},
 }
 
-// The patches of the caches that have their own, by the UUID in the main file's header;
-// every other cache gets codePatches, which fail on a cache they were not made for.
+// The patches of caches that were explicitly registered, by the UUID in the main file's
+// header. Fail-closed: a cache whose header carries any other UUID is refused, never given
+// the D27/22G100 patch list by default.
 var patchesByCache = map[string][]codePatch{
 	"e8c275c2b8ac307592b611fa15d0b5c3": ios18CodePatches,
 }
 
-// selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
-func selectCodePatches(dir string) {
-	activePatches = codePatches
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+// cachePatchesForDir selects patches by the main cache's UUID. A dir without a main cache,
+// or whose main file is not a dyld cache, is a no-op. A dyld cache with an unregistered UUID
+// is an explicit error so no Apple code patch is applied to an unknown device (D93 22G100
+// is UNKNOWN/BLOCKED this round).
+func cachePatchesForDir(dir string) ([]codePatch, error) {
+	path := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
 	if err != nil {
-		return
+		return nil, err
+	}
+	header := make([]byte, 0x68)
+	if _, err := f.ReadAt(header, 0); err != nil {
+		f.Close()
+		return nil, nil // too short to be a cache header: leave non-cache files alone
+	}
+	f.Close()
+	if !bytes.HasPrefix(header[:7], []byte("dyld_v1")) {
+		return nil, nil
+	}
+	id := hex.EncodeToString(header[0x58:0x68])
+	p, ok := patchesByCache[id]
+	if !ok {
+		return nil, fmt.Errorf("dyld shared cache UUID %s is not registered: refusing Apple cache code patches (fail-closed)", id)
+	}
+	if err := validatePatchMappingsFile(path, p); err != nil {
+		return nil, fmt.Errorf("dyld shared cache UUID %s: %w", id, err)
+	}
+	return p, nil
+}
+
+// validatePatchMappingsFile rejects a selected patch whose target address is not inside
+// any mapping of the main cache file. Small header-only fixtures are left to skip.
+func validatePatchMappingsFile(path string, patches []codePatch) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
 	}
 	defer f.Close()
-	uuid := make([]byte, 16)
-	if _, err := f.ReadAt(uuid, 0x58); err != nil {
-		return
+	info, err := f.Stat()
+	if err != nil {
+		return err
 	}
-	id := fmt.Sprintf("%x", uuid)
-	if p, ok := patchesByCache[id]; ok {
-		activePatches = p
+	if info.Size() < 0x200 {
+		return nil
 	}
+	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+	if err != nil {
+		return err
+	}
+	defer syscall.Munmap(b)
+	maps, err := plainMappings(b)
+	if err != nil {
+		return err
+	}
+	for _, p := range patches {
+		if p.cpuSubcache != "" {
+			continue
+		}
+		if !patchInMappings(p, maps, len(b)) {
+			return fmt.Errorf("patch at %#x does not map into the cache (wrong mapping)", p.addr)
+		}
+	}
+	return nil
+}
+
+func patchInMappings(p codePatch, maps []mapping, fileLen int) bool {
+	size := uint64(max(len(p.words), len(p.expect))) * 4
+	for _, m := range maps {
+		if p.addr >= m.addr && size <= m.size && p.addr-m.addr <= m.size-size {
+			off := m.foff + p.addr - m.addr
+			if off <= uint64(fileLen) && size <= uint64(fileLen)-off {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
+// On refusal it leaves no active patches so no caller can accidentally apply a stale list.
+func selectCodePatches(dir string) error {
+	p, err := cachePatchesForDir(dir)
+	if err != nil {
+		activePatches = nil
+		return err
+	}
+	activePatches = p
+	return nil
 }
 
 // saveRestoreFiles writes the files beside the cache in dir that ikernel reads at load,
@@ -795,6 +871,18 @@ var activePatches = codePatches
 // for) leaves the cache as it was, and the words of the ones before it as the firmware's -
 // made half way, they would look made already on the next run.
 func applyCodePatches(b []byte) (int, error) {
+	return applyCodePatchesMode(b, false)
+}
+
+// applyCodePatchesMain is applyCodePatches for the main cache file: a selected patch whose
+// address is not in any mapping is rejected (wrong mapping) instead of silently skipped.
+// Subcaches legitimately lack the main cache's addresses, so they keep skipping patches
+// that do not belong to them.
+func applyCodePatchesMain(b []byte) (int, error) {
+	return applyCodePatchesMode(b, true)
+}
+
+func applyCodePatchesMode(b []byte, strictMappings bool) (int, error) {
 	maps, err := plainMappings(b)
 	if err != nil {
 		return 0, err
@@ -810,6 +898,7 @@ func applyCodePatches(b []byte) (int, error) {
 		if p.cpuSubcache != "" {
 			continue
 		}
+		locatedPatch := false
 		for _, m := range maps {
 			if p.addr < m.addr || p.addr >= m.addr+m.size {
 				continue
@@ -818,6 +907,7 @@ func applyCodePatches(b []byte) (int, error) {
 			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
 				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
+			locatedPatch = true
 			same := true
 			for i, w := range p.words {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
@@ -835,6 +925,9 @@ func applyCodePatches(b []byte) (int, error) {
 			}
 			done++
 			break
+		}
+		if !locatedPatch && strictMappings {
+			return 0, fmt.Errorf("patch at %#x does not map into the cache (wrong mapping)", p.addr)
 		}
 	}
 	for _, l := range todo {
@@ -910,7 +1003,9 @@ func discardCacheFile(name string) bool {
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
-	selectCodePatches(dir)
+	if err := selectCodePatches(dir); err != nil {
+		return err
+	}
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -992,7 +1087,11 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 			}
 		}
 		if patch {
-			_, err = applyCodePatches(b)
+			if filepath.Base(path) == "dyld_shared_cache_arm64e" {
+				_, err = applyCodePatchesMain(b)
+			} else {
+				_, err = applyCodePatches(b)
+			}
 		}
 		return err
 	})
@@ -1035,7 +1134,9 @@ func mapFile(path string, fn func(b []byte) error) error {
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
 func patchCache(dir string) error {
-	selectCodePatches(dir)
+	if err := selectCodePatches(dir); err != nil {
+		return err
+	}
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -1047,6 +1148,10 @@ func patchCache(dir string) error {
 		if err := mapFile(p, func(b []byte) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
+			}
+			if filepath.Base(p) == "dyld_shared_cache_arm64e" {
+				_, err := applyCodePatchesMain(b)
+				return err
 			}
 			_, err := applyCodePatches(b)
 			return err

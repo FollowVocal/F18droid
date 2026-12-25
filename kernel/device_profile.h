@@ -2,10 +2,10 @@
 
 // Hardware model profiles for the Guest device identity system.
 //
-// R117.5 enables only the D27 / iPhone 14 profile. D93 / iPhone 16 Pro is present as a
-// data-and-interface reservation for R118: no kernel, GPU, camera or install path selects
-// it in this branch. Identity generation is hardware-profile driven and must never be
-// shared between profiles; see device_identity_scope_relpath().
+// R118 enables the verified D27 / iPhone 14 and D93 / iPhone 16 Pro hardware profiles.
+// Identity generation is hardware-profile driven and must never be shared between
+// profiles; see device_identity_scope_relpath(). Model-number/regulatory fields stay
+// UNKNOWN until separate evidence research confirms them.
 #pragma once
 
 #include <cstdint>
@@ -18,7 +18,8 @@ struct Profile {
   const char* product_type;       // DeviceTree model / hw.product, e.g. "iPhone14,7"
   const char* board_config;       // DeviceTree board / hw.model, e.g. "D27AP"
   const char* soc;                // "A15 / T8110"
-  uint32_t chip_id;               // SoC chip-id, e.g. 0x8110; NOT the random ECID
+  uint32_t chip_id;               // SoC chip-id, e.g. 0x8110 (D27) / 0x8140 (D93); NOT the random ECID
+  uint32_t board_id;              // SoC board-id, e.g. 0x0E (D27) / 0x0C (D93)
   const char* model_number;       // regional part number, nullptr when unverified
   const char* model_number_source; // provenance, nullptr when unverified
   const char* regulatory_model;   // regulatory model, nullptr when unverified

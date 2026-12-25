@@ -51,9 +51,11 @@ bool consistent(char* why, size_t cap) {
     if (why && cap) snprintf(why, cap, "%s", msg);
     return false;
   };
-  const auto& p = profile();
-  if (!p.enabled) return fail("profile is not enabled in R117.5");
-  if(!active()) return fail("persisted identity is inactive");
+  const auto* known = device_profile::for_model(identity::get().machine);
+  if (!known) return fail("unknown device identity profile");
+  const auto& p = *known;
+  if (!p.enabled) return fail("profile is not enabled in this release");
+  if (!active()) return fail("persisted identity is inactive");
   if (!valid_alpha(device_id::serial(), 12)) return fail("serial is not 12 uppercase alphanumeric chars");
   if (!valid_alpha(device_id::mlb(), 17)) return fail("mlb is not 17 uppercase alphanumeric chars");
   const char* u = device_id::uuid_str();

@@ -237,6 +237,13 @@ public final class SettingsActivity extends Activity {
                 : getString(R.string.settings_device_runtime_no_firmware);
         row(g, getString(R.string.settings_device_runtime), runtime, null);
 
+        LinearLayout pick = group(getString(R.string.settings_device_guest));
+        for (Device option : Device.listed()) {
+            boolean active = option == current;
+            row(pick, option.displayName(), active ? current.system + " " + current.version : "",
+                    active ? null : v -> switchDevice(option));
+        }
+
         boolean installed = current.installed(this);
         g = group(getString(R.string.settings_device_management));
         if (installed)
@@ -466,6 +473,13 @@ public final class SettingsActivity extends Activity {
 
     /** Whether a system is being deleted (deleteSystem), on the main thread. */
     private static boolean deleting;
+
+    /** Switches the active guest target after stopping the old one, then refreshes this page. */
+    private void switchDevice(Device d) {
+        if (deleting || d == Device.current(this)) return;
+        Kernel.switchTo(this, d);
+        render();
+    }
 
     /**
      * A device's system deleted, to free its storage (tiann/iDroid#1291): one of those

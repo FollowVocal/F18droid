@@ -14,6 +14,7 @@ const Profile kD27 = {
     "D27AP",
     "A15 / T8110",
     0x8110,
+    0x0E,
     "MPUX3",       // upstream D27 stock default; region CH/A -> displayed as MPUX3CH/A
     "tiann/iDroid edd386c3405703e831058254b095f45d197e5b71 tools/fwprep/registry.go stock D27 fill; regional/color/storage part numbers vary",
     "A2649",       // upstream D27 stock default
@@ -21,20 +22,22 @@ const Profile kD27 = {
     true,
 };
 
-// R118 reservation only. Model number / regulatory model and chip-id are intentionally
-// nullptr / 0: no verified D93 firmware values are claimed in R117.5.
+// R118-B: D93 / iPhone 16 Pro enabled from the D93AP 22G100 DeviceTree and build
+// manifest (chip-id 0x8140, board-id 0x0C). Model number / regulatory model remain
+// UNKNOWN until confirmed; RegionInfo is not invented.
 const Profile kD93 = {
     "D93",
     "iPhone 16 Pro",
     "iPhone17,1",
     "D93AP",
     "A18 Pro / T8140",
-    0,
+    0x8140,
+    0x0C,
     nullptr,
     nullptr,
     nullptr,
     nullptr,
-    false,
+    true,
 };
 
 }  // namespace

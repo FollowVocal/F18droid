@@ -66,6 +66,12 @@ const Identity& get() {
   return g_id;
 }
 
+void reset_for_test() {
+  g_id = Identity{};
+  g_loaded = false;
+  g_scale = 3;
+}
+
 unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {

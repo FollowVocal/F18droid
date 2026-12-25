@@ -17,6 +17,7 @@ import (
 // kernelcache. Only builds whose kernel version was read from actual firmware material are
 // listed, and an unlisted build is never mapped to another release's Darwin version.
 type firmwareVersion struct {
+	Model          string // verified DeviceTree model (iPhone14,7 / iPhone17,1)
 	ProductVersion string // SystemVersion.plist ProductVersion
 	Build          string // SystemVersion.plist ProductBuildVersion
 	Darwin         string // kern.osrelease
@@ -24,27 +25,43 @@ type firmwareVersion struct {
 	KernVersion    string // exact Darwin Kernel Version string from the firmware kernelcache
 }
 
-// firmwareVersions is keyed by ProductBuildVersion. Provenance for 22G100:
+// firmwareKey distinguishes same-build firmware across models: D27 and D93 both use
+// 22G100 but their verified kernel strings differ (T8110 vs T8140).
+type firmwareKey struct {
+	model string
+	build string
+}
+
+// firmwareVersions is keyed by (model, ProductBuildVersion). Provenance for 22G100:
 //   - iPhone14,7_18.6.2_22G100_Restore.ipsw: BuildManifest ProductVersion 18.6.2,
-//     ProductBuildVersion 22G100; SystemVersion.plist the same.
-//   - kernelcache.release.iphone14b (IM4P "krnl", LZFSE/bvx2 payload), decompressed
-//     "@(#)VERSION: Darwin Kernel Version 24.6.0: Tue Jul 15 21:54:59 PDT 2025;
-//     root:xnu-11417.140.69~16/RELEASE_ARM64_T8110".
+//     ProductBuildVersion 22G100; kernelcache.release.iphone14b kernel string ends
+//     RELEASE_ARM64_T8110 (D27).
+//   - iPhone17,1_18.6.2_22G100_Restore.ipsw: BuildManifest 18.6.2 / 22G100;
+//     kernelcache kernel string ends RELEASE_ARM64_T8140 (D93).
 //
-// Do not add an entry for a whole iOS release: every build must have its own verified
-// kernel version, because Darwin and XNU differ between releases and builds.
-var firmwareVersions = map[string]firmwareVersion{
-	"22G100": {
+// Do not add an entry for a whole iOS release: every model/build must have its own
+// verified kernel version, because Darwin and XNU differ between releases and builds.
+var firmwareVersions = map[firmwareKey]firmwareVersion{
+	{"iPhone14,7", "22G100"}: {
+		Model:          "iPhone14,7",
 		ProductVersion: "18.6.2",
 		Build:          "22G100",
 		Darwin:         "24.6.0",
 		XNU:            "xnu-11417.140.69~16",
 		KernVersion:    "Darwin Kernel Version 24.6.0: Tue Jul 15 21:54:59 PDT 2025; root:xnu-11417.140.69~16/RELEASE_ARM64_T8110",
 	},
+	{"iPhone17,1", "22G100"}: {
+		Model:          "iPhone17,1",
+		ProductVersion: "18.6.2",
+		Build:          "22G100",
+		Darwin:         "24.6.0",
+		XNU:            "xnu-11417.140.69~16",
+		KernVersion:    "Darwin Kernel Version 24.6.0: Tue Jul 15 21:54:57 PDT 2025; root:xnu-11417.140.69~16/RELEASE_ARM64_T8140",
+	},
 }
 
-// The only supported product target is iPhone14,7-ios18 (18.6.2 / 22G100 / Darwin 24.6.0).
-// The iOS 27 default firmware was removed in R61; no root is silently mapped to iOS 27.
+// Supported product targets are iPhone14,7-ios18 and iPhone17,1-ios18 (both 18.6.2 /
+// 22G100 / Darwin 24.6.0). No root is silently mapped to another model or iOS release.
 const defaultIOKitBuildVersion = "Darwin Kernel Version 24.6.0"
 
 // versionWriteFile is the atomic writer for the version-bearing files (identity, registry,
@@ -84,6 +101,7 @@ type profileExpectation struct {
 
 var profileExpectations = map[string]profileExpectation{
 	"iPhone14,7-ios18": {model: "iPhone14,7", version: "18.6.2", build: "22G100", state: versionTarget},
+	"iPhone17,1-ios18": {model: "iPhone17,1", version: "18.6.2", build: "22G100", state: versionTarget},
 }
 
 // expectedForProfile returns the pinned expectation for a selected device profile.
@@ -115,14 +133,19 @@ func readSystemVersion(root string) (firmwareVersion, error) {
 }
 
 // firmwareForRoot returns the verified target metadata only when the root's SystemVersion
-// names exactly one listed product version and build. It is the narrow lookup used by
-// tests; resolveRootVersion also distinguishes the known default and unknown states.
-func firmwareForRoot(root string) (firmwareVersion, bool) {
+// names exactly one listed product version and build for the given model (default D27 for
+// legacy callers). It is the narrow lookup used by tests; resolveRootVersion also
+// distinguishes the known default and unknown states.
+func firmwareForRoot(root string, models ...string) (firmwareVersion, bool) {
 	sv, err := readSystemVersion(root)
 	if err != nil {
 		return firmwareVersion{}, false
 	}
-	v, ok := firmwareVersions[sv.Build]
+	model := d27Profile().ProductType
+	if len(models) > 0 && models[0] != "" {
+		model = models[0]
+	}
+	v, ok := firmwareVersions[firmwareKey{model, sv.Build}]
 	if !ok || v.ProductVersion != sv.ProductVersion {
 		return firmwareVersion{}, false
 	}
@@ -133,8 +156,8 @@ func (v firmwareVersion) iokitBuildVersion() string { return "Darwin Kernel Vers
 
 // iokitBuildVersionForRegistry is the root-level IOKitBuildVersion property for the
 // verified iOS 18 target; unsupported roots have no fallback to another release.
-func iokitBuildVersionForRegistry(root string) string {
-	if v, ok := firmwareForRoot(root); ok {
+func iokitBuildVersionForRegistry(root string, models ...string) string {
+	if v, ok := firmwareForRoot(root, models...); ok {
 		return v.iokitBuildVersion()
 	}
 	return defaultIOKitBuildVersion
@@ -180,14 +203,40 @@ func existingVersionConfig(dir string) bool {
 	return false
 }
 
+// rootModelHint reads the retained DeviceTree model, or the identity's explicit machine,
+// so a profile-less verify/registry call still distinguishes iPhone14,7 from iPhone17,1.
+func rootModelHint(dir string) string {
+	if dt, _, err := readDeviceTree(filepath.Join(dir, registryTree)); err == nil {
+		if m, _ := dt.prop("model"); m != nil {
+			if s := cstr(m); s != "" {
+				return s
+			}
+		}
+	}
+	if id, err := readIdentityLines(dir); err == nil {
+		if m := id["machine"]; m != "" {
+			return m
+		}
+	}
+	return ""
+}
+
 // resolveRootVersion determines the firmware-version state of root without changing any
-// files. profile is the selected device profile ("iPhone14,7-ios18") or "" when omitted.
-// Only the verified 18.6.2/22G100 target is accepted; anything else is an explicit error.
+// files. profile is the selected device profile ("iPhone14,7-ios18" / "iPhone17,1-ios18")
+// or "" when omitted. Only verified 18.6.2/22G100 targets for D27 or D93 are accepted.
 func resolveRootVersion(root, dir, profile string) rootVersion {
+	return resolveRootVersionForModel(root, dir, profile, "")
+}
+
+func resolveRootVersionForModel(root, dir, profile, modelHint string) rootVersion {
 	if profile != "" {
 		exp, ok := expectedForProfile(profile)
 		if !ok {
 			return rootVersion{state: versionInvalid, err: fmt.Errorf("unknown device profile %q", profile)}
+		}
+		if modelHint != "" && modelHint != exp.model {
+			return rootVersion{state: versionUnknown,
+				err: fmt.Errorf("device profile %q expects model %s, root device tree has %s", profile, exp.model, modelHint)}
 		}
 		sv, err := readSystemVersion(root)
 		if err != nil {
@@ -197,7 +246,7 @@ func resolveRootVersion(root, dir, profile string) rootVersion {
 			return rootVersion{state: versionUnknown, read: sv,
 				err: fmt.Errorf("device profile %q expects %s/%s, root SystemVersion is %s/%s", profile, exp.version, exp.build, sv.ProductVersion, sv.Build)}
 		}
-		v, ok := firmwareVersions[exp.build]
+		v, ok := firmwareVersions[firmwareKey{exp.model, exp.build}]
 		if !ok || v.ProductVersion != exp.version {
 			return rootVersion{state: versionInvalid, err: fmt.Errorf("device profile %q: no verified version configuration for %s/%s", profile, exp.version, exp.build)}
 		}
@@ -208,9 +257,17 @@ func resolveRootVersion(root, dir, profile string) rootVersion {
 	if err != nil {
 		return rootVersion{state: versionInvalid, err: fmt.Errorf("firmware version materials invalid: %w", err)}
 	}
-	if v, ok := firmwareVersions[sv.Build]; ok && v.ProductVersion == sv.ProductVersion {
+	model := modelHint
+	if model == "" {
+		model = rootModelHint(dir)
+	}
+	if model == "" {
+		// Legacy roots have no tree/identity model; keep the historical D27 default.
+		model = d27Profile().ProductType
+	}
+	if v, ok := firmwareVersions[firmwareKey{model, sv.Build}]; ok && v.ProductVersion == sv.ProductVersion {
 		return rootVersion{state: versionTarget, fw: v, read: sv}
 	}
 	return rootVersion{state: versionUnknown, read: sv,
-		err: fmt.Errorf("unrecognised firmware %s/%s: only iOS 18.6.2/22G100 is supported", sv.ProductVersion, sv.Build)}
+		err: fmt.Errorf("unrecognised firmware %s %s/%s: only verified D27/D93 iOS 18.6.2/22G100 is supported", model, sv.ProductVersion, sv.Build)}
 }

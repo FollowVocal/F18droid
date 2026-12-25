@@ -18,7 +18,7 @@ import (
 )
 
 // The IPSW and the members of it the app downloads, with their sizes unpacked: as in
-// Device.java on the single iOS 18.6.2 / 22G100 target.
+// Device.java for the supported iPhone 14 (D27) and iPhone 16 Pro (D93) targets.
 const (
 	deviceTreeDir = "Firmware/all_flash/" // in the IPSW; the download keeps the base name
 )
@@ -36,10 +36,12 @@ type firmwareSet struct {
 
 const phoneDevice = "iPhone14,7"
 
-// The single supported firmware: iPhone 14 with iOS 18.6.2 (22G100). The iOS 27
-// default firmware entry was removed in R61; Device.java lists the same IPSW members.
+// Supported firmwares: iPhone 14 (D27) and iPhone 16 Pro (D93), both iOS 18.6.2
+// (22G100). Members and unpacked sizes come from each device's own BuildManifest;
+// Device.java lists the same IPSW members with their archive sizes.
 var firmwares = map[string]firmwareSet{
 	"iPhone14,7-ios18": {9178153651, "043-19442-102.dmg.aea", 6979321856, "043-19195-102.dmg.aea", 1677721600, "DeviceTree.d27ap.im4p", 50862},
+	"iPhone17,1-ios18": {9850511772, "043-19259-102.dmg.aea", 7180648448, "043-19349-102.dmg.aea", 1677721600, "DeviceTree.d93ap.im4p", 64712},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the
@@ -106,10 +108,14 @@ func install(args []string) error {
 	local := fl.Bool("local-ipsw", false, "read a seekable IPSW on stdin or a passed descriptor")
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
-	device := fl.String("device", "iPhone14,7-ios18", "the device the firmware is for (iPhone14,7-ios18 only)")
+	device := fl.String("device", "iPhone14,7-ios18", "the device the firmware is for (iPhone14,7-ios18 or iPhone17,1-ios18)")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
+	}
+	profile, knownProfile := deviceProfileForSelection(*device)
+	if !knownProfile || !profile.Enabled {
+		return fmt.Errorf("unknown or disabled device profile %q", *device)
 	}
 	fw, ok := firmwares[*device]
 	if !ok {
