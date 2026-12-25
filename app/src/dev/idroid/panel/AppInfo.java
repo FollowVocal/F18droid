@@ -30,6 +30,15 @@ final class AppInfo {
         }
     }
 
+    /** User-facing version label: package versionName "x.y.z-preview" is shown as "x.y.z Preview". */
+    static String displayVersion(Context c) {
+        String v = currentVersion(c);
+        if (v.endsWith("-preview")) {
+            return v.substring(0, v.length() - "-preview".length()) + " Preview";
+        }
+        return v;
+    }
+
     static void open(Context c, String url) {
         try {
             c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

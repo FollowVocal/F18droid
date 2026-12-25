@@ -2,6 +2,17 @@
 
 > 状态标签：**已实现** = 源码存在；**已离线验证** = 主机测试/静态检查通过；**已实机验证** = 有 DEV-A 或所有者真机记录；**尚未验证 / NOT TESTED / PENDING** = 没有完成对应验证。离线测试不构成真机兼容性通过，未列出的设备/功能不视为支持。
 
+## F18droid 0.3.0 Preview — Version Naming Cleanup (`0.3.0-preview`, 1237, Pre-release)
+
+**状态：实验性 Preview 构建，不是正式稳定版。** 本版本仅简化用户可见版本命名，不包含功能代码变更；既有的 1234/1235/1236 APK、旧 Tag `v0.3.0-preview-r117.8-s1.1` 与旧 GitHub Pre-release 均保留。内部研发编号 `R117.8-S1.1` 继续保留在 CHANGELOG、Git 提交历史和内部报告中。
+
+- 用户可见版本显示：`0.3.0 Preview`；`versionName`：`0.3.0-preview`；`versionCode`：`1237`；包名仍为 `org.f18droid.panel.preview`。
+- 基于 R117.8-S1.1（旧 `0.3.0-preview-r117.8-s1.1` / 1236）集成源码；除版本元数据、版本显示适配与 CHANGELOG 外未修改 Camera、Audio、StorageManager、StorageActivity、GPU、Wi-Fi、DeviceIdentity、Kernel 或 Guest 文件。
+- 沿用原 Preview keystore 与 Preview 证书（SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`，DN 含 `NOT FOR RELEASE`）；仅以 Preview / Pre-release 形式发布，不标记为 Latest Stable。
+- 新 Tag：`v0.3.0-preview`；Release 标题：`F18droid 0.3.0 Preview`；上传新 APK 与 `SHA256SUMS.txt`。
+- 本轮不连接 DEV-A/DEV-B、不安装新 APK、不清除数据、不执行存储清理；是否升级设备由项目所有者决定。
+- 功能与已知限制沿用下方 1236 版本记录：未完成全部 GPU、蓝牙、蜂窝适配；自动日志轮转尚未实现；三档可回收空间为只读分析估算。
+
 ## F18droid 0.3.0 Preview — `0.3.0-preview-r117.8-s1.1` (1236, Pre-release)
 
 **状态：实验性 Preview 构建，不是正式稳定版。** 基于 `r117-8-integration`；Preview 签名证书 DN 含 `NOT FOR RELEASE`，仅以 Preview / Pre-release 形式发布。DEV-A（OPPO PMX110 / Android 17）已安装并完成 Storage 缓存专项实机验证；未进行全项目回归、Camera/Audio/GPU/Wi-Fi 全套重测。

@@ -769,7 +769,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private String version() {
-        return AppInfo.currentVersion(this);
+        return AppInfo.displayVersion(this);
     }
 
     // ---- the pieces ----
