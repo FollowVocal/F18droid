@@ -101,8 +101,8 @@ public final class StorageActivity extends Activity {
 
     private void startScan() {
         final int gen = ++scanGeneration;
-        final String fp = StorageManager.fingerprint(this);
-        fingerprint = fp;
+        final String startFp = StorageManager.fingerprint(this);
+        fingerprint = startFp;
         busy = true;
         report = null;
         render();
@@ -134,7 +134,11 @@ public final class StorageActivity extends Activity {
                         if (gen != scanGeneration || isFinishing() || isDestroyed()) return;
                         report = r;
                         busy = false;
-                        if (r != null && !r.cancelled) StorageManager.CACHE.put(fp, r);
+                        // Recompute at completion: stable changes during the scan must not be
+                        // cached; ignored Guest runtime noise does not change this fingerprint.
+                        String endFp = StorageManager.fingerprint(app);
+                        fingerprint = endFp;
+                        StorageManager.cacheCompletedScan(startFp, endFp, r);
                         render();
                     }
                 });

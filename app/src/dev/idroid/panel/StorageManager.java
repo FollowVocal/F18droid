@@ -14,7 +14,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -908,15 +910,14 @@ final class StorageManager {
         private long storedAt;
 
         synchronized Report get(String fp, long now) {
-            if (report == null || fp == null || !fp.equals(fingerprint)) return null;
-            if (report.cancelled) return null;
+            if (!cacheable(report) || fp == null || !fp.equals(fingerprint)) return null;
             long age = now - storedAt;
             if (age < 0 || age > CACHE_TTL_MS) return null;
             return report;
         }
 
         synchronized void put(String fp, Report r) {
-            if (r == null || fp == null) return;
+            if (fp == null || !cacheable(r)) return;
             report = r;
             fingerprint = fp;
             storedAt = System.currentTimeMillis();
@@ -933,33 +934,168 @@ final class StorageManager {
 
     static final ScanCache CACHE = new ScanCache();
 
+    /** Cancelled, incomplete, or UNKNOWN scans must never be served as a complete cached result. */
+    static boolean cacheable(Report r) {
+        return r != null && !r.cancelled && r.complete && r.unknownCount == 0;
+    }
+
+    /**
+     * Stores a finished scan only when its start and end fingerprints match and the report is
+     * complete. Runtime noise ignored by the fingerprint does not prevent reuse; a stable data
+     * change during the scan does.
+     */
+    static boolean cacheCompletedScan(String startFp, String endFp, Report r) {
+        if (startFp == null || endFp == null || !startFp.equals(endFp) || !cacheable(r)) return false;
+        CACHE.put(endFp, r);
+        return true;
+    }
+
     static String fingerprint(Context c) {
         if (c == null) return "null";
         return fingerprintFiles(c.getDataDir(), c.getFilesDir(), Kernel.home(c));
     }
 
+    /**
+     * Stable metadata fingerprint for the scan cache. It deliberately does not include the direct
+     * mtime of {@code files/ios18}: an active Guest updates that directory every few seconds via
+     * runtime files such as {@code cellular-state} and {@code .ikernel-shm}. Those runtime names
+     * are ignored at the home level, while stable home entries (root, disks, firmware, configs)
+     * and the other scan anchors remain covered. Symlinks are inspected without following them.
+     */
     static String fingerprintFiles(File dataRoot, File filesRoot, File home) {
         StringBuilder sb = new StringBuilder();
-        File[] anchors = new File[] {
-                dataRoot, filesRoot, home,
-                home == null ? null : new File(home, "root"),
-                home == null ? null : new File(home, "disks"),
-                filesRoot == null ? null : new File(filesRoot, "logs"),
-                filesRoot == null ? null : new File(filesRoot, "camera-provider"),
-                dataRoot == null ? null : new File(dataRoot, "cache")
-        };
-        for (File a : anchors) {
-            if (a == null) continue;
-            sb.append(a.getAbsolutePath()).append('|').append(a.exists() ? 1 : 0)
-                    .append('|').append(a.lastModified()).append('|').append(a.length()).append('\n');
-            File[] kids = a.listFiles();
-            if (kids != null && kids.length <= 64) {
-                List<String> names = new ArrayList<String>();
-                for (File k : kids) names.add(k.getName() + ":" + k.lastModified() + ":" + k.length());
-                Collections.sort(names);
-                for (String n : names) sb.append("  ").append(n).append('\n');
-            }
+        appendFingerprintPath(sb, "data", dataRoot, true, 64, null, false);
+        // files/ios18 mtime is runtime noise; exclude only the directory entry itself here.
+        appendFingerprintPath(sb, "files", filesRoot, true, 64, "ios18", false);
+        appendHomeFingerprint(sb, home);
+        appendFingerprintPath(sb, "root", child(home, "root"), true, 64, null, false);
+        appendFingerprintPath(sb, "disks", child(home, "disks"), true, 64, null, false);
+        appendFingerprintPath(sb, "firmware", child(home, "firmware"), false, 64, null, false);
+        appendFingerprintPath(sb, "test-home", child(home, "experimental-test-home"), true, 64, null, false);
+        appendFingerprintPath(sb, "logs", child(filesRoot, "logs"), true, 64, null, false);
+        appendFingerprintPath(sb, "camera-provider", child(filesRoot, "camera-provider"), true, 64, null, false);
+        appendFingerprintPath(sb, "cache", child(dataRoot, "cache"), true, 64, null, false);
+        File dcim = child(child(child(child(child(child(home, "root"), "private"), "var"), "mobile"), "Media"), "DCIM");
+        appendFingerprintPath(sb, "dcim", dcim, false, 64, null, false);
+        appendFingerprintPath(sb, "dcim-100apple", child(dcim, "100APPLE"), true, 64, null, false);
+        return sha256Hex(sb.toString()) + ":" + sb.length();
+    }
+
+    private static File child(File parent, String name) {
+        return parent == null ? null : new File(parent, name);
+    }
+
+    /** Runtime files written continuously by a live Guest; they are not stable data anchors. */
+    private static boolean ignoredHomeRuntimeName(String name) {
+        if (name == null) return false;
+        return ".ikernel-shm".equals(name)
+                || "cellular-state".equals(name)
+                || "gpu".equals(name)
+                || "panel.port".equals(name)
+                || name.endsWith(".sock")
+                || name.endsWith(".log")
+                || name.endsWith(".pid")
+                || name.endsWith(".tmp")
+                || name.endsWith(".shm");
+    }
+
+    private static void appendHomeFingerprint(StringBuilder sb, File home) {
+        if (home == null) {
+            sb.append("home|absent\n");
+            return;
         }
-        return Integer.toHexString(sb.toString().hashCode()) + ":" + sb.length();
+        BasicFileAttributes a = attributesNoFollow(home);
+        if (a == null) {
+            sb.append("home|unreadable\n");
+            return;
+        }
+        // Do not include home.lastModified() or home.size(): the Guest updates the directory on
+        // every runtime write. Only existence/type and stable direct entries are part of the key.
+        sb.append("home|").append(typeOf(a)).append("\n");
+        if (a.isDirectory() && !a.isSymbolicLink()) {
+            appendChildrenFingerprint(sb, "home", home, 256, null, true);
+        }
+    }
+
+    private static void appendFingerprintPath(StringBuilder sb, String label, File f,
+                                              boolean includeChildren, int childLimit,
+                                              String skipChild, boolean filterHomeNoise) {
+        if (f == null) {
+            sb.append(label).append("|absent\n");
+            return;
+        }
+        BasicFileAttributes a = attributesNoFollow(f);
+        if (a == null) {
+            sb.append(label).append("|unreadable\n");
+            return;
+        }
+        sb.append(label).append('|').append(typeOf(a)).append('|')
+                .append(a.size()).append('|').append(a.lastModifiedTime().toMillis()).append('\n');
+        if (includeChildren && a.isDirectory() && !a.isSymbolicLink()) {
+            appendChildrenFingerprint(sb, label, f, childLimit, skipChild, filterHomeNoise);
+        }
+    }
+
+    private static void appendChildrenFingerprint(StringBuilder sb, String label, File dir,
+                                                  int limit, String skipChild,
+                                                  boolean filterHomeNoise) {
+        File[] raw = dir.listFiles();
+        if (raw == null) {
+            sb.append("  ").append(label).append("|children-unreadable\n");
+            return;
+        }
+        List<File> kids = new ArrayList<File>();
+        for (File k : raw) {
+            if (k == null) continue;
+            String name = k.getName();
+            if (skipChild != null && skipChild.equals(name)) continue;
+            if (filterHomeNoise && ignoredHomeRuntimeName(name)) continue;
+            kids.add(k);
+        }
+        Collections.sort(kids, new Comparator<File>() {
+            @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+        });
+        if (kids.size() > limit) {
+            sb.append("  ").append(label).append("|too-many|").append(kids.size()).append('\n');
+            return;
+        }
+        for (File k : kids) {
+            BasicFileAttributes a = attributesNoFollow(k);
+            sb.append("  ").append(k.getName()).append('|');
+            if (a == null) {
+                sb.append("unreadable\n");
+                continue;
+            }
+            // NOFOLLOW metadata only: a symlink never contributes its target's state.
+            sb.append(typeOf(a)).append('|').append(a.size()).append('|')
+                    .append(a.lastModifiedTime().toMillis()).append('\n');
+        }
+    }
+
+    private static BasicFileAttributes attributesNoFollow(File f) {
+        try {
+            return Files.readAttributes(f.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static char typeOf(BasicFileAttributes a) {
+        if (a.isSymbolicLink()) return 'L';
+        if (a.isDirectory()) return 'D';
+        if (a.isRegularFile()) return 'F';
+        return 'O';
+    }
+
+    private static String sha256Hex(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder(64);
+            for (byte b : digest) out.append(String.format(Locale.ROOT, "%02x", b));
+            return out.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode());
+        }
     }
 }
