@@ -2,6 +2,17 @@
 
 > 状态标签：**已实现** = 源码存在；**已离线验证** = 主机测试/静态检查通过；**已实机验证** = 有 DEV-A 或所有者真机记录；**尚未验证 / NOT TESTED / PENDING** = 没有完成对应验证。离线测试不构成真机兼容性通过，未列出的设备/功能不视为支持。
 
+## R117.8 / 0.3.0 — Camera Control & Storage Management (1234)
+
+**状态：源码已实现；Host 单元/静态测试通过；候选构建与 DEV-A 实机验证 NOT TESTED；未发布。**
+
+- 版本：`versionName=0.3.0`、`versionCode=1234`；历史版本 1231/1232/1233 APK 均保留，Preview 证书保持 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`。
+- Camera Control：原设置开关仅写 SharedPreferences，且只在下次启动决定 `prepareCamera`/GPU camera 分配；R117.8 增加 `CameraControl` 与 `CameraLink` 运行期门控：关闭时拒绝新预览/拍照/录像/变焦连接与抓拍请求、释放 Android 相机并断开编码器；重新开启后重开当前预览连接。若 Guest 在相机禁用状态下启动，provider 未注册，需重启 Guest 一次完成启用。
+- Log Management：新增只读日志分类清单、按类别/保留期清理预览、确认对话框、实际释放空间、清理审计历史、保留/轮转上限与路径/受保护证据安全校验；只清理 F18 白名单日志目录中的单个文件，不递归、不碰 Guest root/媒体/唯一证据。
+- Storage：新增设置内存储页（后台只读统计、一级目录、最大文件、重复抽样），DEV-A 只读审计确认 40GB 主因是 `files/ios18/root`（23.34GB）与 `files/ios18/experimental-test-root`（23.30GB）两份独立 Guest root；未执行大规模清理。
+- Settings UI：简化相机/麦克风/帧率/图标/主题/日志等文案，增加存储和日志管理入口，统一对话框使用 `Dialogs.builder`，保留全部有效功能与现有视觉风格。
+- 测试：Host 单元 `CameraControlHostTest` 13 项、`LogCenterHostTest` 26 项通过；静态 `test_camera_control.py` 8 项、`test_r1178_settings_ui.py` 7 项通过；`test_settings_ui.py` 15/17 通过，剩余 2 项为基线已有的 `Gpu.java` 冻结哈希失配。DEV-A 真机、Guest 静态/运行、安装升级均 NOT TESTED（按门禁未安装候选 APK）。
+
 ## 0.2.0-alpha.1 — Wi-Fi Consolidation Public Test Release (1222)
 
 **状态：已实现；离线测试通过；DEV-A 实机安装与 Wi-Fi/GPU/Home Ready 回归通过；公开测试 Pre-release（不含 Bluetooth H4）。**
