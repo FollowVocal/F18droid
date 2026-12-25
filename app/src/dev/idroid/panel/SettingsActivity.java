@@ -75,7 +75,7 @@ public final class SettingsActivity extends Activity {
         if (!granted) {
             // Denial (including "don't ask again") leaves silent video recording intact:
             // no FIFO is prepared, no Microphone device is put in the Camera profile.
-            new AlertDialog.Builder(this)
+            Dialogs.builder(this)
                     .setTitle(R.string.settings_microphone)
                     .setMessage(R.string.settings_microphone_denied)
                     .setPositiveButton(android.R.string.ok, null)
@@ -213,6 +213,8 @@ public final class SettingsActivity extends Activity {
                 v -> go(Page.CONTROLS));
         ui.row(g, getString(R.string.settings_connectivity), getString(R.string.settings_connectivity_summary),
                 v -> startActivity(new Intent(this, ConnectivityActivity.class)));
+        ui.row(g, getString(R.string.settings_storage), getString(R.string.settings_storage_summary),
+                v -> startActivity(new Intent(this, StorageActivity.class)));
         ui.row(g, getString(R.string.settings_cat_desktop), getString(R.string.settings_desktop_summary),
                 v -> go(Page.DESKTOP));
         ui.row(g, getString(R.string.settings_cat_advanced), getString(R.string.settings_advanced_summary),
@@ -426,6 +428,8 @@ public final class SettingsActivity extends Activity {
         row(graphics, getString(R.string.settings_advanced_gpu_link),
                 getString(R.string.settings_advanced_gpu_link_detail), v -> go(Page.DISPLAY));
         LinearLayout g = group(getString(R.string.settings_developer_diagnostics));
+        row(g, getString(R.string.settings_log_management), getString(R.string.settings_log_management_detail),
+                v -> startActivity(new Intent(this, LogCenterActivity.class)));
         logsDetail = ui.row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail),
                 R.string.settings_logs_help, v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
