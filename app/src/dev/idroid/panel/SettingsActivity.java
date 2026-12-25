@@ -345,9 +345,13 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
-            ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
-                    prefs.getBoolean(CameraLink.ENABLED, true),
-                    (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
+            boolean cameraOn = prefs.getBoolean(CameraLink.ENABLED, true);
+            ui.switchRow(guest, getString(R.string.settings_camera),
+                    getString(R.string.settings_camera_detail) + "\n" + getString(CameraControl.state(this)),
+                    cameraOn, (button, checked) -> {
+                        if (CameraControl.setEnabled(this, checked)) render();
+                        else android.widget.Toast.makeText(this, R.string.settings_camera_save_failed, android.widget.Toast.LENGTH_SHORT).show();
+                    });
             ui.switchRow(guest, getString(R.string.settings_camera_gallery_sync),
                     getString(R.string.settings_camera_gallery_sync_detail),
                     prefs.getBoolean(CameraLink.GALLERY_SYNC, true),
