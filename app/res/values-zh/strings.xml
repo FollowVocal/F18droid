@@ -349,4 +349,8 @@
     <string name="service_manager_row_plist_missing">plist缺失</string>
     <string name="service_manager_row_verified">已实机验证</string>
     <string name="service_manager_row_unverified">未验证</string>
+    <string name="settings_camera_state_on">相机可用。</string>
+    <string name="settings_camera_state_off">相机已禁用。</string>
+    <string name="settings_camera_state_restart">请重启 iOS 以完成相机启用。</string>
+    <string name="settings_camera_save_failed">无法保存相机设置。</string>
 </resources>

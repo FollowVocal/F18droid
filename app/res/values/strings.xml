@@ -353,4 +353,8 @@
     <string name="service_manager_row_plist_missing">plist missing</string>
     <string name="service_manager_row_verified">device verified</string>
     <string name="service_manager_row_unverified">unverified</string>
+    <string name="settings_camera_state_on">Camera is available.</string>
+    <string name="settings_camera_state_off">Camera is disabled.</string>
+    <string name="settings_camera_state_restart">Restart iOS to finish enabling the camera.</string>
+    <string name="settings_camera_save_failed">Could not save the camera setting.</string>
 </resources>

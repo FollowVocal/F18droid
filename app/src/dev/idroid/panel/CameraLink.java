@@ -11,6 +11,7 @@ import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.view.Display;
 import android.util.DisplayMetrics;
 import android.util.Size;
@@ -91,6 +92,14 @@ final class CameraLink implements Closeable {
     }
 
     private final File path;
+    private final SharedPreferences prefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefListener =
+            (sharedPreferences, key) -> {
+                if (CameraLink.ENABLED.equals(key))
+                    applyEnabled(sharedPreferences.getBoolean(CameraLink.ENABLED, true));
+            };
+    /** R117.8: runtime camera kill switch; false means capture requests are refused. */
+    private volatile boolean disabled;
     private LocalSocket bound;
     private LocalServerSocket listener;
     private volatile Client current;
@@ -183,6 +192,9 @@ final class CameraLink implements Closeable {
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
+        prefs = CameraControl.prefs(activity);
+        disabled = !prefs.getBoolean(ENABLED, true);
+        prefs.registerOnSharedPreferenceChangeListener(prefListener);
         path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
         path.delete();
         bound = new LocalSocket(LocalSocket.SOCKET_STREAM);
@@ -198,7 +210,7 @@ final class CameraLink implements Closeable {
         jpegDecoder = new Handler(jpegThread.getLooper());
         galleryThread.start();
         galleryWriter = new Handler(galleryThread.getLooper());
-        diag("camera-preview listen path=" + path + " state=started");
+        diag("camera-preview listen path=" + path + " state=started enabled=" + !disabled);
         new Thread(this::serve, "camera-link").start();
     }
 
@@ -235,6 +247,10 @@ final class CameraLink implements Closeable {
                 diag("camera-preview client uid peer=" + peerUid + " self=" + selfUid + " result=reject");
                 return;
             }
+            if (disabled) {
+                diag("camera-preview client reject reason=camera-disabled");
+                return;
+            }
             socket.setSoTimeout(5000);
             InputStream in = new LocalSocketInput(socket.getInputStream());
             int mode = in.read();
@@ -250,6 +266,10 @@ final class CameraLink implements Closeable {
             }
             diag("camera-preview client uid peer=" + peerUid + " self=" + selfUid + " result=pass");
             diag("camera-preview client mode=" + mode + " kind=" + modeName);
+            if (disabled) {
+                diag("camera-preview client mode=" + mode + " reject reason=camera-disabled");
+                return;
+            }
             if (mode == 8) {
                 synchronized (this) {
                     if (closed) return;
@@ -344,7 +364,8 @@ final class CameraLink implements Closeable {
                 int tag = in.read();
                 if (tag < 0) break;
                 if (tag == 1) {
-                    handler.post(() -> captureStill(active));
+                    if (disabled) diag("camera-still reject reason=camera-disabled");
+                    else handler.post(() -> captureStill(active));
                 } else if (tag == StillAck.TAG) {
                     byte[] lenBytes = new byte[4];
                     if (!readFully(in, lenBytes)) break;
@@ -409,7 +430,7 @@ final class CameraLink implements Closeable {
     }
 
     private void startWhenAllowed(Client client) {
-        if (closed || paused || current != client || requestingPermission) return;
+        if (closed || paused || disabled || current != client || requestingPermission) return;
         if (granted()) handler.post(() -> open(client));
         else if (!client.asked) {
             client.asked = requestingPermission = true;
@@ -426,14 +447,14 @@ final class CameraLink implements Closeable {
         Client client = current;
         if (closed || client == null) return;
         client.asked = true;
-        if (allowed) handler.post(() -> open(client));
+        if (allowed && !disabled) handler.post(() -> open(client));
         // A denial must not cut the guest socket. The user can grant access in Android
         // settings and return to the same preview without relaunching Camera.
         else if (!paused) Log.w(TAG, "camera permission denied; keeping guest socket");
     }
 
     private void open(Client client) {
-        if (closed || paused || current != client) return;
+        if (closed || paused || disabled || current != client) return;
         if (!granted()) { diag("camera-preview open skip reason=no-permission"); return; }
         diag("camera-preview open enter front=" + client.front + " wide=" + client.wide + " mode=" + (client.front ? 7 : client.wide ? 6 : 5));
         releaseCamera();
@@ -1448,6 +1469,7 @@ final class CameraLink implements Closeable {
     }
 
     private void captureStill(Client client) {
+        if (disabled || closed || paused) { diag("camera-still skip reason=" + (disabled ? "camera-disabled" : "inactive")); return; }
         if (current != client || closed) return;
         diag("camera-jpeg shutter request pendingPreview=" + client.pendingPreviewShots
                 + " pendingStill=" + client.pendingStillShots + " jpeg=" + stillReaderIsJpeg);
@@ -1522,6 +1544,7 @@ final class CameraLink implements Closeable {
 
     private void setTorch(boolean on) {
         handler.post(() -> {
+            if (disabled) { TorchLink.cameraTorchSet(torch, false); return; }
             if (session == null) return;
             if (torchOn != on) {
                 torchOn = on;
@@ -1547,7 +1570,7 @@ final class CameraLink implements Closeable {
 
     private void recover() {
         Client client = current;
-        if (lost && !paused && !closed && client != null && errors < LIMIT) open(client);
+        if (lost && !paused && !disabled && !closed && client != null && errors < LIMIT) open(client);
     }
 
     private void releaseCameraIf(Client owner) {
@@ -1585,6 +1608,32 @@ final class CameraLink implements Closeable {
         try { peer.shutdownInput(); } catch (IOException ignored) {}
         try { peer.shutdownOutput(); } catch (IOException ignored) {}
     }
+
+    /**
+     * Apply a change of the camera switch at runtime. Disabling releases Android's camera and
+     * closes active video encoder peers immediately; preview peers stay connected but every new
+     * capture/stream request is rejected. Enabling re-opens the current preview peer, if any.
+     * If the guest booted without its camera provider, host re-enabling alone cannot restore
+     * capture; CameraControl.restartNeededForEnable reports that lifecycle requirement.
+     */
+    private void applyEnabled(boolean enabled) {
+        disabled = !enabled;
+        diag("camera-control enabled=" + enabled);
+        if (!enabled) {
+            handler.removeCallbacks(retry);
+            releaseNow();
+            List<LocalSocket> staleEncoders;
+            synchronized (this) { staleEncoders = new ArrayList<>(encoders); }
+            for (LocalSocket s : staleEncoders) disconnect(s);
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            Client client = current;
+            if (client != null) startWhenAllowed(client);
+        });
+    }
+
+    boolean isDisabled() { return disabled; }
 
     /** The activity is out of sight: let Android's camera go, but keep the guest's connection.
      *  iOS does not reconnect a stream that is cut, and its preview stayed frozen. */
@@ -1632,6 +1681,7 @@ final class CameraLink implements Closeable {
         try { listener.close(); } catch (IOException ignored) {}
         try { bound.close(); } catch (IOException ignored) {}
         path.delete();
+        try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (RuntimeException ignored) {}
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager != null) manager.unregisterAvailabilityCallback(availability);
         releaseNow();

@@ -109,7 +109,10 @@ final class Kernel {
             @Override public void warn(String message) { Log.w(TAG, message); }
             @Override public void info(String message) { Log.i(TAG, message); }
         };
-        plan.launch = () -> launchKernel(c, home, bootRef[0], camera);
+        plan.launch = () -> {
+            CameraControl.recordBoot(c, camera);
+            launchKernel(c, home, bootRef[0], camera);
+        };
         BootGuard.Result result = BootGuard.run(plan);
         switch (result.outcome) {
             case ALREADY_RUNNING:
@@ -390,6 +393,7 @@ final class Kernel {
             return State.FAILED;
         }
         try {
+            CameraControl.recordBoot(c, camera);
             launchExperimentalKernel(c, home, testHome, testRoot, b, sel, camera);
             return State.RUNNING;
         } catch (IOException e) {

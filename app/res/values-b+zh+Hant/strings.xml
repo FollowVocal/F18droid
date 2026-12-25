@@ -978,4 +978,8 @@
     <string name="service_manager_row_unverified">未驗證</string>
 
 
+    <string name="settings_camera_state_on">相機可用。</string>
+    <string name="settings_camera_state_off">相機已停用。</string>
+    <string name="settings_camera_state_restart">請重新啟動 iOS 以完成相機啟用。</string>
+    <string name="settings_camera_save_failed">無法儲存相機設定。</string>
 </resources>
