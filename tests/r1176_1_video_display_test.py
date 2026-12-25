@@ -6,7 +6,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EVID = os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(ROOT)), "evidence"))
 FF = "/tmp/ffm/node_modules/ffmpeg-static/ffmpeg"
 FP = "/tmp/ffm/node_modules/@ffprobe-installer/darwin-arm64/ffprobe"
-MOV = "/Users/suiyuan/Documents/deepseek-harness/default-workspace/ios18-audit/r117-6-camera-video/evidence/stage-b/video5/IMG_0026-guest.MOV"
+MOV = os.environ.get("R1176_GUEST_MOV", os.path.join(EVID, "IMG_0026-guest.MOV"))
 results = []
 
 def record(name, ok, label, detail=""):

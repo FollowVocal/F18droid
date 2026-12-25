@@ -3,6 +3,7 @@
 All tests are offline: pure Java state machines, source contracts, and independent
 javac checks. No APK is built, no Android radio is touched, and 22G100 H4 stays closed.
 """
+import os
 import platform
 import re
 import shutil
@@ -145,7 +146,8 @@ class R117131VirtualH4HostTest(unittest.TestCase):
         javac = shutil.which("javac")
         if not javac:
             raise unittest.SkipTest("javac unavailable")
-        sdk = Path("/Users/suiyuan/Library/Android/sdk/platforms")
+        sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+        sdk = Path(sdk_root) / "platforms" if sdk_root else Path.home() / "Library/Android/sdk/platforms"
         jars = [sdk / "android-36/android.jar", sdk / "android-37.0/android.jar"]
         if not all(jar.exists() for jar in jars):
             raise unittest.SkipTest("android-36/android-37 jars unavailable")

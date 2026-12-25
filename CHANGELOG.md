@@ -2,6 +2,46 @@
 
 > 状态标签：**已实现** = 源码存在；**已离线验证** = 主机测试/静态检查通过；**已实机验证** = 有 DEV-A 或所有者真机记录；**尚未验证 / NOT TESTED / PENDING** = 没有完成对应验证。离线测试不构成真机兼容性通过，未列出的设备/功能不视为支持。
 
+## F18droid 0.3.0 Preview — `0.3.0-preview-r117.8-s1.1` (1236, Pre-release)
+
+**状态：实验性 Preview 构建，不是正式稳定版。** 基于 `r117-8-integration`；Preview 签名证书 DN 含 `NOT FOR RELEASE`，仅以 Preview / Pre-release 形式发布。DEV-A（OPPO PMX110 / Android 17）已安装并完成 Storage 缓存专项实机验证；未进行全项目回归、Camera/Audio/GPU/Wi-Fi 全套重测。
+
+### 主要更新
+- Camera Disable / Enable：运行期相机关闭/启用门控，关闭时拒绝新预览、拍照、录像与变焦连接并释放 Android 相机；重新启用后重开预览。
+- Camera 视频录制音频适配：Video AAC 音轨收音与 Camera 麦克风设备注册修复。
+- LogCenter 日志管理：只读日志分类、清理预览与确认、清理审计、保留/轮转上限与受保护路径校验；**自动日志轮转尚未实现**。
+- StorageActivity 实际物理空间统计：按文件系统分配块统计物理占用，逻辑大小单独显示。
+- Sparse 文件识别：显示逻辑大小与物理分配差异，避免把 128 GiB sparse 逻辑大小误报为实际占用。
+- 完整 SHA-256 重复文件检测：同大小候选流式完整哈希分组，不跟随 symlink，硬链接只计一次。
+- 三档可回收空间展示：理论、安全、待所有者批准三档均为**估算/待确认空间，不是已经释放的空间**。
+- Storage 扫描缓存优化：60 秒 TTL、首尾指纹校验、扫描结束重算指纹；忽略 `files/ios18` 高频 mtime 及 `cellular-state`、`.ikernel-shm` 等运行时噪声；cancelled/incomplete/UNKNOWN 不写入可复用缓存。
+- F18 Settings 文字简化：简化相机、麦克风、帧率、图标、主题、日志等设置文案，并增加存储与日志管理入口。
+- DeviceIdentity 与照片元数据相关功能保持：沿用 R117.5/R117-CAMERA 的每安装设备身份与 MediaStore 照片同步/EXIF 处理。
+
+### 修复
+- CMCapture `CaptureSourceInfo` 缓存未在准备配置时失效的问题。
+- Camera 麦克风设备注册问题。
+- 视频 AAC 音轨收音问题。
+- Storage 将 128 GiB sparse 逻辑大小误报为实际物理占用的问题。
+- Storage 60 秒缓存复用问题：补齐扫描完成后的指纹重算、缓存写入门禁与运行时噪声过滤。**已知限制：DEV-A 实测缓存可命中，但 `files/ios18/network-v4` 等未过滤的运行期网络状态文件若在扫描期间更新，仍可能导致首尾指纹不一致而拒绝本次缓存写入，使首次重进回退为完整扫描。**
+
+### 已知限制
+- 本构建是实验性 Preview，不是生产稳定版；Preview 证书 DN 为 `CN=F18droid R108 Preview Internal Test (NOT FOR RELEASE)`，不能作为正式生产签名版本发布。
+- 未完成全部 GPU、蓝牙、蜂窝网络适配；不能视为这些模块已全面通过。
+- 自动日志轮转尚未实现；LogCenter 当前提供手动分类清理与安全校验，不承诺自动轮转。
+- 三档可回收空间是只读分析结果，不代表已删除或已释放任何文件。
+- Storage 缓存首次重进仍受运行期网络状态文件 `network-v4` 更新影响，后续版本需继续收敛运行时噪声识别。
+- 实机验收环境仅覆盖 DEV-A（OPPO PMX110 / Android 17 / API 37）；其他设备未验证。
+
+### 版本与安装
+- 包名：`org.f18droid.panel.preview`
+- versionCode：`1236`
+- versionName：`0.3.0-preview-r117.8-s1.1`
+- APK：`F18droid-0.3.0-preview-r117.8-s1.1-1236-preview-candidate.apk`
+- SHA-256：`281c3828b14cc7b7c620513e84465d2d814a3ee2d6f2da91b5e4c037b8af4ce3`
+- 文件大小：25,573,452 B
+- Preview 证书 SHA-256：`f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`
+
 ## R117.8-S1 / 0.3.0-preview-r117.8-s1 — Storage Physical Accounting (1235)
 
 **状态：源码已在 `r117-8-storage-accounting` 开发并合并到 `r117-8-integration`；15 个 Storage 主机测试与翻译检查通过；离线构建/签名/内容校验通过；DEV-A 安装 NOT TESTED（等待所有者为批准后原位升级）。**
