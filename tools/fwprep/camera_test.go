@@ -641,3 +641,122 @@ func TestD27CameraProfileOutputCapabilities(t *testing.T) {
 		}
 	}
 }
+
+// CMCapture vends its cached CaptureSourceInfo to FigCaptureSource backings without checking
+// the camera profile. cameraCmd must drop that derived cache so adding Microphone is visible
+// to the next copy of sources (mask=2), while preserving unrelated volatile preferences.
+func TestCameraProfileInvalidatesCaptureSourceInfoCache(t *testing.T) {
+	root := t.TempDir()
+	replaceSystemVersion(t, root, testIOS18Version, testIOS18Build)
+	profilePath := filepath.Join(root, cameraProfile)
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(profilePath, map[string]any{
+		"AVCaptureDevices": []any{
+			map[string]any{"uniqueName": "Back Camera", "MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{
+				"Common": map[string]any{}, "Photo": map[string]any{}, "Video": map[string]any{}}}},
+			map[string]any{"uniqueName": "Microphone", "mediaType": "soun", "prefersDecoupledIO": true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	prefsPath := filepath.Join(root, cameraCaptureVolatilePrefs)
+	if err := os.MkdirAll(filepath.Dir(prefsPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(prefsPath, map[string]any{
+		cameraSourceInfoKey:                map[string]any{"Version": 205, "Sources": []any{map[string]any{"MediaType": "vide"}}},
+		"VolatileDomainMigrationCompleted": true,
+		"ContinuityCaptureInUse":           false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cameraCmd([]string{root, module, caps, "-microphone"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(prefsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var left map[string]any
+	if _, err := plist.Unmarshal(raw, &left); err != nil {
+		t.Fatalf("volatile preferences after invalidation: %v", err)
+	}
+	if _, ok := left[cameraSourceInfoKey]; ok {
+		t.Fatal("cameraCmd left a stale CaptureSourceInfo cache")
+	}
+	if left["VolatileDomainMigrationCompleted"] != true || left["ContinuityCaptureInUse"] != false {
+		t.Fatalf("cameraCmd disturbed unrelated volatile preferences: %#v", left)
+	}
+	// The profile still carries the microphone device after invalidation.
+	var enabled struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(mustRead(t, profilePath), &enabled); err != nil {
+		t.Fatal(err)
+	}
+	if len(enabled.AVCaptureDevices) != 2 || enabled.AVCaptureDevices[1]["uniqueName"] != "Microphone" ||
+		enabled.AVCaptureDevices[1]["mediaType"] != "soun" {
+		t.Fatalf("microphone missing from profile: %v", enabled.AVCaptureDevices)
+	}
+}
+
+func TestCameraSourceInfoCacheInvalidationEdges(t *testing.T) {
+	root := t.TempDir()
+	if err := invalidateCameraSourceInfoCache(root); err != nil {
+		t.Fatalf("missing cache must be a no-op: %v", err)
+	}
+	path := filepath.Join(root, cameraCaptureVolatilePrefs)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(path, map[string]any{"Other": "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := invalidateCameraSourceInfoCache(root); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("cache invalidation rewrote preferences that have no CaptureSourceInfo")
+	}
+	if err := os.WriteFile(path, []byte("not a plist"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := invalidateCameraSourceInfoCache(root); err != nil {
+		t.Fatalf("corrupt volatile cache should be removed, got %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt volatile cache still exists: %v", err)
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

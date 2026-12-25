@@ -22,6 +22,12 @@ type cameraLens struct {
 // The phone's capture profile (board D27). The guest provider reads this path on every device.
 const cameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
 
+// CMCapture derives its built-in source list from cameraProfile once and caches the result in
+// this volatile preference. The cache is keyed by build/model, not by the profile, so a new
+// profile (e.g. adding the Microphone device) is ignored until this entry is dropped.
+const cameraCaptureVolatilePrefs = "private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist"
+const cameraSourceInfoKey = "CaptureSourceInfo"
+
 // The lens names the app's inventory uses, and what the guest provider makes of each: the stream
 // byte its open of the kernel's device sends the app (iDroidStream) and the Fig port type its
 // stream answers (iDroidPortType). "Back Ultra Wide Camera" is the back camera at its widest zoom
@@ -111,6 +117,12 @@ func cameraCmd(args []string) error {
 		}
 	}
 	if err = writeCameraFile(path, profile); err != nil {
+		return err
+	}
+	// The profile may have gained or lost the Microphone entry since the guest last built
+	// its source list. Drop only the derived source cache; CMCapture rebuilds it from the
+	// profile and repopulates this volatile domain on the next client copy.
+	if err = invalidateCameraSourceInfoCache(root); err != nil {
 		return err
 	}
 	if err = defaultCameraEncoding(root); err != nil {
@@ -296,6 +308,39 @@ func writeCameraFile(path string, data []byte) error {
 		return err
 	}
 	return writeFileAtomic(path, data)
+}
+
+// invalidateCameraSourceInfoCache removes CMCapture's cached CaptureSourceInfo from the guest's
+// volatile preferences. CMCapture's cs_getBackingsForBuiltInCameras reuses this cache whenever
+// it exists, checking only build/model; without this, a profile that now advertises Microphone
+// is still served the older video-only source list and mask=2 returns no audio source.
+// Only this derived entry is touched; other volatile preferences are preserved.
+func invalidateCameraSourceInfoCache(root string) error {
+	path := filepath.Join(root, cameraCaptureVolatilePrefs)
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	prefs := map[string]any{}
+	if _, err = plist.Unmarshal(raw, &prefs); err != nil {
+		// A malformed volatile cache is worthless; let CMCapture recreate the whole domain.
+		return os.Remove(path)
+	}
+	if _, ok := prefs[cameraSourceInfoKey]; !ok {
+		return nil
+	}
+	delete(prefs, cameraSourceInfoKey)
+	out, err := plist.Marshal(prefs, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, out)
 }
 
 // The D27 software capture path can encode JPEG. Only seed the default when
