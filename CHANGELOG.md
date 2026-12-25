@@ -2,6 +2,16 @@
 
 > 状态标签：**已实现** = 源码存在；**已离线验证** = 主机测试/静态检查通过；**已实机验证** = 有 DEV-A 或所有者真机记录；**尚未验证 / NOT TESTED / PENDING** = 没有完成对应验证。离线测试不构成真机兼容性通过，未列出的设备/功能不视为支持。
 
+## R117.8-S1 / 0.3.0-preview-r117.8-s1 — Storage Physical Accounting (1235)
+
+**状态：源码已在 `r117-8-storage-accounting` 开发并合并到 `r117-8-integration`；15 个 Storage 主机测试与翻译检查通过；离线构建/签名/内容校验通过；DEV-A 安装 NOT TESTED（等待所有者为批准后原位升级）。**
+
+- 版本：`versionName=0.3.0-preview-r117.8-s1`、`versionCode=1235`；保留已安装的 1234 / `0.3.0`，沿用原 Preview keystore 与证书 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`。
+- StorageManager：默认实际物理占用改为 `st_blocks * 512`（`Os.lstat`），逻辑大小单独保留；识别 sparse（逻辑减实际）、硬链接（按 `(dev, inode)` 只计一次并列出组）、symlink（不跟随）；同大小候选完整流式 SHA-256 分组（无 80 文件上限，1 MiB buffer）；输出理论/安全/待所有者批准三档可回收空间；保护正式 Guest root、Media/DCIM/PhotoData、release APK/keystore/bundle、reports/evidence/Git；取消已删除 experimental-test-root 误保护条目。
+- StorageActivity：后台扫描、可取消、进度、60 秒缓存/指纹失效、LogCenter 返回强制重扫；UI 显示实际物理、逻辑/sparse、Guest root/磁盘镜像、重复/硬链接/可回收/受保护、采样时间与只读重新扫描；保留 LogCenter 入口，不提供直接删除。
+- 离线验证：15 个真实文件系统测试类（含 sparse、hardlink、symlink、独立重复、受保护目录、权限 UNKNOWN、取消、性能）通过；`check-translations.py --require-complete values-zh values-b+zh+Hant` 617/617；新 1235 APK 离线构建签名及 ZIP/版本/证书/payload/现有入口校验通过（详见 `R117.8-S1-*.md` 报告）。
+- DEV-A：不自动安装、不卸载 F18、不清除 Guest 数据；待项目所有者批准后按 `R117.8-S1-DEVICE-INSTALL-PLAN.md` 原位升级。
+
 ## R117.8 / 0.3.0 — Camera Control & Storage Management (1234)
 
 **状态：源码已实现；Host 单元/静态测试通过；候选构建与 DEV-A 实机验证 NOT TESTED；未发布。**
