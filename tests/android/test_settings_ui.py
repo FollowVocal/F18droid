@@ -146,7 +146,7 @@ class SettingsUiTest(unittest.TestCase):
         allowed = {
             "Ui.ANIME_ICON", "Ui.THEME_LIGHT_GREEN", "Ui.SHOW_IOS_FPS",
             "MainActivity.NAV_BAR", "MainActivity.PIP",
-            "QuickButton.ENABLED", "CameraLink.ENABLED",
+            "QuickButton.ENABLED", "CameraLink.ENABLED", "CameraLink.GALLERY_SYNC",
             "PhoneDisplay.WIDTH", "PhoneDisplay.SCALE", "PhoneDisplay.PIXEL_PERFECT",
         }
         self.assertTrue(writes, "expected SettingsActivity writes")

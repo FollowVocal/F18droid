@@ -474,7 +474,7 @@
     <string name="settings_device">裝置</string>
 
 
-    <string name="settings_nav_bar">安卓導航欄</string>
+    <string name="settings_nav_bar">顯示 Android 導覽列</string>
 
 
     <string name="settings_nav_bar_on">始終顯示在螢幕下方，從底部邊緣上滑總是交給 iOS</string>
@@ -483,12 +483,12 @@
     <string name="settings_nav_bar_off">隱藏；從底部邊緣滑動可能會讓它重新出現</string>
 
 
-    <string name="settings_camera">iPhone 相機</string>
+    <string name="settings_camera">相機</string>
 
 
-    <string name="settings_camera_detail">不使用相機時可關閉此功能，減少記憶體和 GPU 佔用。下次啟動 iOS 時生效。</string>
-    <string name="settings_camera_gallery_sync">同步 iOS 拍攝照片到 Android 相簿</string>
-    <string name="settings_camera_gallery_sync_detail">在 iOS 相機中拍攝的新照片會自動儲存到 Android 系統相簿（DCIM/Camera/F18droid），僅處理新照片，無需重新啟動。</string>
+    <string name="settings_camera_detail">允許 iOS 相機拍照與錄影。</string>
+    <string name="settings_camera_gallery_sync">儲存照片到 Android 相簿</string>
+    <string name="settings_camera_gallery_sync_detail">將新的 iOS 照片儲存到 Android 相簿，無需重新啟動。</string>
 
 
     <string name="settings_pip">畫中畫</string>
@@ -572,7 +572,7 @@
     <string name="settings_logs">分享日誌</string>
 
 
-    <string name="settings_logs_detail">iOS、GPU 和安裝過程的日誌，打包成 ZIP 檔案</string>
+    <string name="settings_logs_detail">將 iOS、GPU 與啟動日誌打包為 ZIP 檔案。</string>
 
 
     <string name="logs_collecting">正在收集日誌…</string>
@@ -697,25 +697,25 @@
     <string name="settings_appearance">外觀</string>
 
 
-    <string name="settings_light_green">淺綠色主題</string>
+    <string name="settings_light_green">淺綠主題</string>
 
 
-    <string name="settings_light_green_detail">使用淺綠色界面；關閉則恢復深色界面</string>
+    <string name="settings_light_green_detail">使用淺綠色介面。</string>
 
 
-    <string name="settings_anime_icon">二次元角色圖標</string>
+    <string name="settings_anime_icon">二次元圖示</string>
 
 
-    <string name="settings_anime_icon_detail">使用帶 F18 發卡的二次元角色圖標；關閉則恢復原 F18 圖標</string>
+    <string name="settings_anime_icon_detail">使用二次元角色圖示，關閉後恢復預設 F18 圖示。</string>
 
 
     <string name="settings_icon_changed">已切換桌面圖標，桌面刷新可能需要片刻</string>
 
 
-    <string name="settings_ios_fps">顯示 iOS 幀率</string>
+    <string name="settings_ios_fps">顯示影格率</string>
 
 
-    <string name="settings_ios_fps_detail">在 iOS 運行界面顯示實時渲染幀率。</string>
+    <string name="settings_ios_fps_detail">顯示 iOS 即時算繪影格率。</string>
 
 
 
@@ -732,7 +732,7 @@
     <string name="settings_cat_controls">導覽與輸入</string>
 
 
-    <string name="settings_controls_summary">Android 導覽列、Guest 快速操作、相機與剪貼簿</string>
+    <string name="settings_controls_summary">導覽、Guest 快捷操作、相機與剪貼簿</string>
 
 
     <string name="settings_cat_desktop">桌布與桌面</string>
@@ -744,7 +744,7 @@
     <string name="settings_cat_advanced">進階設定</string>
 
 
-    <string name="settings_advanced_summary">實驗性圖形、診斷與除錯日誌</string>
+    <string name="settings_advanced_summary">實驗圖形、診斷與日誌</string>
 
 
     <string name="settings_device_guest">Guest 裝置</string>
@@ -771,7 +771,7 @@
     <string name="settings_service_manager">系統服務管理</string>
 
 
-    <string name="settings_service_manager_detail">檢視 22G100 服務註冊、裁切狀態與驗證狀態（唯讀）</string>
+    <string name="settings_service_manager_detail">檢視並驗證 Guest 系統服務（唯讀）</string>
 
 
     <string name="settings_guest_manage">iOS Guest</string>
@@ -786,7 +786,7 @@
     <string name="display_mode_hint">顯示模式已套用並儲存。</string>
 
 
-    <string name="settings_ios_fps_drag_hint">浮窗可拖曳，位置會自動儲存。</string>
+    <string name="settings_ios_fps_drag_hint">拖曳可移動，位置會自動儲存。</string>
 
 
     <string name="settings_display_graphics">圖形</string>
@@ -801,7 +801,7 @@
     <string name="settings_gpu_diag">GPU 與顯示診斷</string>
 
 
-    <string name="settings_gpu_diag_detail">開啟現有的啟動、顯示與影格時間診斷</string>
+    <string name="settings_gpu_diag_detail">檢視啟動、顯示與影格耗時診斷</string>
 
 
     <string name="settings_controls_guest">Guest 快速操作</string>
@@ -825,7 +825,7 @@
     <string name="settings_input_log_export_detail">匯出完整診斷 ZIP（iOS、GPU 與安裝日誌）</string>
 
 
-    <string name="settings_controls_input_note">目前版本沒有獨立的觸控事件追蹤或僅輸入日誌匯出；此處連結至現有診斷與完整日誌匯出。</string>
+    <string name="settings_controls_input_note">下方可開啟診斷與完整日誌匯出。</string>
 
 
     <string name="settings_desktop_note">目前版本未提供動態桌布與鎖屏選項。</string>
@@ -840,7 +840,7 @@
     <string name="settings_diag_detail">記憶體、溫度狀態、啟動與影格時間</string>
 
 
-    <string name="settings_advanced_note">目前版本未包含實驗性相容選項；進階設定中的變更不會修改 GPU 初始化參數。</string>
+    <string name="settings_advanced_note">實驗選項。修改不會改變 GPU 啟動參數。</string>
 
 
     <string name="about_feedback">問題回饋</string>
@@ -1037,4 +1037,13 @@
     <string name="storage_reclaimable">可回收 %1$s</string>
     <string name="storage_protected">受保護資料</string>
     <string name="storage_note">這裡顯示邏輯大小。由於檔案系統區塊、稀疏檔案與快取，Android 設定中的佔用可能不同。本頁不執行清理，請前往日誌管理。</string>
+    <string name="settings_microphone">麥克風</string>
+    <string name="settings_microphone_detail">為 iOS 相機拍攝的影片錄音。重新啟動 iOS 後生效。</string>
+    <string name="settings_microphone_denied">麥克風權限被拒絕。影片將靜音錄影。請在 Android 應用程式設定中允許麥克風權限，然後重新開啟此選項。</string>
+    <string name="settings_storage">儲存空間</string>
+    <string name="settings_storage_summary">檢視應用儲存空間佔用並清理日誌</string>
+    <string name="settings_log_management">日誌管理</string>
+    <string name="settings_log_management_detail">瀏覽日誌、設定上限並安全清理</string>
+    <string name="settings_microphone_settings">應用程式設定</string>
+    <string name="bluetooth_permission_off">藍牙權限已關閉</string>
 </resources>
