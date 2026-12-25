@@ -111,6 +111,19 @@
             android:label="系统服务管理"
             android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
+        <!-- R117.8: read-only storage overview and safe log management. -->
+        <activity
+            android:name=".StorageActivity"
+            android:exported="false"
+            android:label="@string/storage_title"
+            android:theme="@style/Theme.Idroid"
+            android:screenOrientation="portrait" />
+        <activity
+            android:name=".LogCenterActivity"
+            android:exported="false"
+            android:label="@string/log_center_title"
+            android:theme="@style/Theme.Idroid"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
