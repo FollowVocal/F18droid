@@ -303,7 +303,8 @@ def test_CameraAudioInputContractTest():
 def test_CameraVideoRegressionTest():
     ok = git_unchanged("tools/fwprep/camera.go") is False  # expected modified file
     changed = git_changed() or []
-    ok = ok and all(x in changed for x in ["tools/fwprep/camera.go", "tools/fwprep/camera_test.go"])
+    ok = ok and all(x in changed for x in ["tools/fwprep/camera.go", "tools/fwprep/camera_test.go",
+                                             "app/preview.properties"])
     ok = ok and all(x not in changed for x in [
         "guest/audio/idroid_audio.c", "app/src/dev/idroid/panel/MicLink.java",
         "app/src/dev/idroid/panel/GuestFiles.java",
