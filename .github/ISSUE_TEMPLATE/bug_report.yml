@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Before reporting:** read `KNOWN-ISSUES.md` and `docs/GPU-SUPPORT-MATRIX.md`. This repository provides source only; no public APK download or release is available. Do not include keystores, passwords, tokens, device serial numbers, local absolute paths or private logs.
+        **Before reporting:** read `KNOWN-ISSUES.md` and `docs/GPU-SUPPORT-MATRIX.md`. Public Preview APKs are available only from this repository's GitHub Releases; do not attach APKs, firmware, signing keys or private logs. Do not include keystores, passwords, tokens, device serial numbers, local absolute paths or private logs.
   - type: checkboxes
     id: checks
     attributes:
@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: F18droid version / baseline
-      placeholder: "R116.8 / build 1196 (public source tag v0.1.0-alpha.1-r116.8)"
+      placeholder: "0.3.0-preview (1239)"
     validations:
       required: true
   - type: input

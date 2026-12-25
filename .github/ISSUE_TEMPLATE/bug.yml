@@ -11,14 +11,14 @@ body:
 
         - Most stuck first boots are answered already: read the [known issues](https://github.com/FollowVocal/F18droid/blob/main/KNOWN-ISSUES.md) first.
         - Search [every issue, closed ones too](https://github.com/FollowVocal/F18droid/issues?q=is%3Aissue). For the same problem, add your logs to the issue that is there.
-        - F18droid is a closed-alpha compatibility experiment. Do not attach APKs, firmware, Apple system images, account details or device serial numbers.
+        - F18droid is an experimental compatibility project. Do not attach APKs, firmware, Apple system images, account details or device serial numbers.
 
   - type: checkboxes
     id: checks
     attributes:
       label: Checks
       options:
-        - label: I use a currently authorised F18droid closed-alpha build and did not replace its signing key or package name.
+        - label: I use an official F18droid Preview build from this repository's Releases and did not replace its signing key or package name.
           required: true
         - label: I read the known issues and searched the issues, closed ones too.
           required: true

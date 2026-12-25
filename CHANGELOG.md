@@ -2,6 +2,40 @@
 
 > 状态标签：**已实现** = 源码存在；**已离线验证** = 主机测试/静态检查通过；**已实机验证** = 有 DEV-A 或所有者真机记录；**尚未验证 / NOT TESTED / PENDING** = 没有完成对应验证。离线测试不构成真机兼容性通过，未列出的设备/功能不视为支持。
 
+## F18droid 0.3.0 Preview — Recovery Build 1239
+
+**状态：实验性 Preview（Pre-release），不是正式稳定版。** 基于 R117.8 已验证功能基线恢复，仅调整版本元数据以支持原位升级；沿用原 Preview 内部测试证书，不更改 Package ID。
+
+### 恢复说明
+- 恢复 R117.8 已验证功能基线。
+- 保留原 Preview 签名身份。
+- 修复版本升级路径兼容问题。
+- 恢复原有 Wallpaper cache 配置。
+- 恢复原有 CoreBrightness Registry 生成逻辑。
+- 恢复原有 launchd 裁剪策略。
+- 保持现有 Guest 数据与应用容器。
+- 保留 R117.9 实验研发成果，不纳入当前版本。
+
+### 0.3.0 / R117.8 功能更新（沿用已验证基线）
+- 完善相机拍照与视频录制。
+- 改进视频录制音频链路。
+- 增加相机禁用与恢复设置。
+- 优化 StorageActivity 物理占用统计。
+- 增强历史日志管理。
+- 优化重复文件识别。
+- 简化 F18 设置页面。
+
+### 版本与发布信息
+- **功能基线：** `977b54969a42580ed7a2b21c7ce728e37efac8fa`（R117.8）
+- **恢复构建提交：** `103b7b6fd1366b160781b501182e16637ac0b99d`（仅版本元数据）
+- **versionName / versionCode：** `0.3.0-preview` / `1239`
+- **Package ID：** `org.f18droid.panel.preview`
+- **APK：** `F18droid-0.3.0-preview-recovery-1239.apk`（25,573,452 B）
+- **APK SHA-256：** `fe1c8f9c0884dc58f39fd9541b897742d6245fec17eaed248b39c404a6c578a8`
+- **Preview 证书 SHA-256：** `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`
+- **Tag：** `v0.3.0-preview-build1239`；Release 标题：`F18droid 0.3.0 Preview`；类型：Pre-release。
+- 1237 原始 0.3.0-preview 构建、历史 Tag 与 Pre-release 资产继续保留；不发布 0.3.1 或 R117.9 实验功能。
+
 ## F18droid 0.3.0 Preview — Version Naming Cleanup (`0.3.0-preview`, 1237, Pre-release)
 
 **状态：实验性 Preview 构建，不是正式稳定版。** 本版本仅简化用户可见版本命名，不包含功能代码变更；既有的 1234/1235/1236 APK、旧 Tag `v0.3.0-preview-r117.8-s1.1` 与旧 GitHub Pre-release 均保留。内部研发编号 `R117.8-S1.1` 继续保留在 CHANGELOG、Git 提交历史和内部报告中。
