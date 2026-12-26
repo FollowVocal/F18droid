@@ -70,6 +70,9 @@ static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the su
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
+// R118-D2-FIX-08.16 diagnostics (log only, guarded by g_lock): how many of the first frames
+// were said in the log, applied to the layer and not applied.
+static int first_applied_said, first_miss_said;
 // Frames whose buffer was actually applied to the layer (not coalesced/superseded). Lock-free:
 // sampled at most once a second by the optional FPS overlay.
 static int64_t g_applied_frames;
@@ -578,8 +581,20 @@ static void serve(int fd) {
         __atomic_fetch_add(&g_applied_frames, 1, __ATOMIC_RELAXED);
         resized = g_size_changed;
         g_size_changed = 0;
+        // R118-D2-FIX-08.16: the first frames applied to the panel layer, so a log tells a
+        // frame that arrived from one that never came (log only; nothing about the frame changes).
+        if (first_applied_said < 3) {
+          ++first_applied_said;
+          LOGI("display link: frame %u applied to the layer (%dx%d buffer, %s acquire fence)",
+               (unsigned)p.c, (int)b->width, (int)b->height, fence >= 0 ? "with" : "no");
+        }
         pthread_mutex_unlock(&g_lock);
       } else {
+        if (b && first_miss_said < 3) {
+          ++first_miss_said;
+          LOGI("display link: frame %u not applied (layer %s, superseded %d)", (unsigned)p.c,
+               g_layer ? "there" : "missing", skip);
+        }
         uint32_t generation = g_generation;
         pthread_mutex_unlock(&g_lock);
         release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);

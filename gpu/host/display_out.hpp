@@ -250,6 +250,14 @@ class DisplayOut {
     }
     AHardwareBuffer* buffer = nullptr;
     if (link_ < 0 || !showing_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
+      // R118-D2-FIX-08.16: say why a presented frame is not sent (the first few only): the
+      // counter alone cannot tell "no frame came" from "a frame came and the app shows nothing".
+      if (drop_notes_ < 5) {
+        ++drop_notes_;
+        say_("the display: frame seq %u not sent to the app (%s; link %d, showing %d, retired %d)", seq_ + 1,
+             link_ < 0 ? "no link" : !showing_ ? "the app shows nothing" : !buffer ? "no buffer" : "?", link_ >= 0,
+             showing_ ? 1 : 0, retired_ ? 1 : 0);
+      }
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
@@ -304,6 +312,11 @@ class DisplayOut {
     if (fence >= 0) close(fence);
     held_[seq] = image;
     ++frames_;
+    // R118-D2-FIX-08.16: the first frames handed to the app (log only). The per-second count
+    // needs a whole second of frames, so one frame is otherwise silent.
+    if (++sent_total_ <= 3)
+      say_("the display: frame %u to the app (seq %u, %ux%u, buffer %#llx)", (unsigned)sent_total_, seq, width_,
+           height_, (unsigned long long)id);
     const double t = now();
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
@@ -548,4 +561,6 @@ class DisplayOut {
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
   uint32_t no_fence_ = 0;  // DIAG: frames sent to the app without an acquire fence
+  uint64_t sent_total_ = 0;  // R118-D2-FIX-08.16: frames sent to the app, never reset (log only)
+  uint32_t drop_notes_ = 0;  // R118-D2-FIX-08.16: how many dropped frames the log has named
 };
