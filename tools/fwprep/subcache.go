@@ -558,6 +558,14 @@ type cacheTxFS interface {
 	WriteAt(path string, off int64, b []byte) error
 	SHA256(path string) ([sha256.Size]byte, error)
 	Chmod(path string, mode os.FileMode) error
+	// Persistent journal primitives (R118-C-FIX-02.2). Callers write a temporary
+	// journal, fsync it, atomically rename it, and fsync the containing directory.
+	ReadFile(path string) ([]byte, error)
+	WriteFile(path string, data []byte, perm os.FileMode) error
+	SyncFile(path string) error
+	Rename(oldPath, newPath string) error
+	SyncDir(dir string) error
+	Remove(path string) error
 }
 
 type osCacheTxFS struct{}
@@ -623,6 +631,54 @@ func (osCacheTxFS) SHA256(path string) ([sha256.Size]byte, error) {
 }
 
 func (osCacheTxFS) Chmod(path string, mode os.FileMode) error { return os.Chmod(path, mode) }
+
+func (osCacheTxFS) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
+
+func (osCacheTxFS) WriteFile(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	n, err := f.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	cerr := f.Close()
+	if err != nil {
+		return err
+	}
+	return cerr
+}
+
+func (osCacheTxFS) SyncFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	cerr := f.Close()
+	if err != nil {
+		return err
+	}
+	return cerr
+}
+
+func (osCacheTxFS) Rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
+
+func (osCacheTxFS) SyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	cerr := d.Close()
+	if err != nil {
+		return err
+	}
+	return cerr
+}
+
+func (osCacheTxFS) Remove(path string) error { return os.Remove(path) }
 
 type strictPatchPlan struct {
 	patch         codePatch
@@ -794,145 +850,92 @@ func verifyStrictTxRecord(record *strictTxRecord, fs cacheTxFS) error {
 	return nil
 }
 
-func restoreStrictModes(files []*strictTxFile, fs cacheTxFS) []string {
-	var problems []string
-	for _, f := range files {
-		if !f.changedMode {
-			continue
-		}
-		if err := fs.Chmod(f.path, f.originalMode); err != nil {
-			problems = append(problems, fmt.Sprintf("%s: restore mode %v: %v", f.name, f.originalMode, err))
-		}
-	}
-	return problems
-}
-
-func rollbackStrictTransaction(files []*strictTxFile, fs cacheTxFS) error {
-	var problems []string
-	for i := len(files) - 1; i >= 0; i-- {
-		f := files[i]
-		for _, p := range f.patches {
-			if err := fs.WriteAt(f.path, int64(p.offset), p.originalBytes); err != nil {
-				problems = append(problems, fmt.Sprintf("%s: restore offset %#x: %v", f.name, p.offset, err))
-				continue
-			}
-			raw, err := fs.ReadAt(f.path, int64(p.offset), len(p.originalBytes))
-			if err != nil {
-				problems = append(problems, fmt.Sprintf("%s: verify restore at %#x: %v", f.name, p.offset, err))
-			} else if !bytes.Equal(raw, p.originalBytes) {
-				problems = append(problems, fmt.Sprintf("%s: verify restore at %#x: bytes do not match original", f.name, p.offset))
-			}
-		}
-		got, err := fs.SHA256(f.path)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s: SHA-256 after rollback: %v", f.name, err))
-		} else if got != f.originalSHA {
-			problems = append(problems, fmt.Sprintf("%s: SHA-256 after rollback %x != original %x", f.name, got, f.originalSHA))
-		}
-	}
-	problems = append(problems, restoreStrictModes(files, fs)...)
-	if len(problems) > 0 {
-		return fmt.Errorf("CRITICAL severe rollback failure: %s", strings.Join(problems, "; "))
-	}
-	return nil
-}
-
-// applyStrictSubcacheTransaction is the two-phase strict patch transaction:
-// phase A validates topology, ownership, mappings, expect and sum for every patch without
-// writing anything; phase B records original bytes/hashes, writes grouped by file, reads
-// every target back, and on any failure restores every file touched, recomputes SHA-256
-// and reports a severe error if rollback itself fails. Already-applied patches make the
-// operation idempotent (no writes on a repeat).
+// applyStrictSubcacheTransaction is the persistent two-phase strict patch transaction.
+// Phase A validates topology, ownership, mappings, expect and sum for every patch without
+// writing anything. Phase B persists a checksummed journal (PREPARED), persists APPLYING,
+// writes grouped by file with fsync and read-back/SHA-256 verification, persists COMMITTED
+// and only then removes the journal. Any failure after APPLYING enters rollback using the
+// journal, restores every modified file, verifies full-file SHA-256 and records
+// ROLLED_BACK or RECOVERY_REQUIRED. Already-applied patches are an idempotent no-op.
 func applyStrictSubcacheTransaction(dir, mainUUID string, patches []codePatch, fs cacheTxFS) error {
 	if fs == nil {
 		fs = cacheFileSystem
 	}
-	plans, _, err := planStrictSubcachePatches(dir, mainUUID, patches, fs)
+	unlock, err := tryLockStrictDir(dir)
 	if err != nil {
 		return err
 	}
-	byFile := map[string]*strictTxFile{}
-	var pendingFiles []string
-	for _, p := range plans {
-		if p.already {
-			continue
-		}
-		f := byFile[p.filename]
-		if f == nil {
-			f = &strictTxFile{name: p.filename, path: p.path}
-			byFile[p.filename] = f
-			pendingFiles = append(pendingFiles, p.filename)
-		}
-		f.patches = append(f.patches, p)
-	}
-	if len(pendingFiles) == 0 {
-		return nil // all patches already made: idempotent no-op
-	}
-	sort.Strings(pendingFiles)
-	record := &strictTxRecord{mainUUID: canonicalCacheUUID(mainUUID)}
-	for _, name := range pendingFiles {
-		f := byFile[name]
-		st, err := fs.Stat(f.path)
-		if err != nil {
-			return err
-		}
-		f.originalMode = st.Mode().Perm()
-		record.files = append(record.files, f)
-	}
-	// Establish mode changes and the verifiable transaction record before any write.
-	for _, f := range record.files {
-		if f.originalMode&0o200 == 0 {
-			if err := fs.Chmod(f.path, f.originalMode|0o200); err != nil {
-				restoreStrictModes(record.files, fs)
-				return fmt.Errorf("make %s writable: %w", f.name, err)
-			}
-			f.changedMode = true
-		}
-	}
-	for _, f := range record.files {
-		sum, err := fs.SHA256(f.path)
-		if err != nil {
-			restoreStrictModes(record.files, fs)
-			return fmt.Errorf("record %s SHA-256: %w", f.name, err)
-		}
-		f.originalSHA = sum
-	}
-	if err := verifyStrictTxRecord(record, fs); err != nil {
-		restoreStrictModes(record.files, fs)
+	defer unlock()
+	unlockOS, err := lockStrictDirOS(dir)
+	if err != nil {
 		return err
 	}
-
-	var touched []*strictTxFile
-	commitErr := func() error {
-		for _, f := range record.files {
-			touched = append(touched, f)
-			f.started = true
-			for _, p := range f.patches {
-				if err := fs.WriteAt(f.path, int64(p.offset), p.newBytes); err != nil {
-					return fmt.Errorf("write %s at %#x: %w", f.name, p.offset, err)
-				}
-			}
-			for _, p := range f.patches {
-				got, err := fs.ReadAt(f.path, int64(p.offset), len(p.newBytes))
-				if err != nil {
-					return fmt.Errorf("read back %s at %#x: %w", f.name, p.offset, err)
-				}
-				if !bytes.Equal(got, p.newBytes) {
-					return fmt.Errorf("read back %s at %#x: written instructions do not verify", f.name, p.offset)
-				}
-			}
-		}
-		return nil
-	}()
-	if commitErr != nil {
-		rbErr := rollbackStrictTransaction(touched, fs)
-		if rbErr != nil {
-			return fmt.Errorf("%v; %w", commitErr, rbErr)
-		}
-		return fmt.Errorf("%w; rollback restored all modified files and SHA-256 verified", commitErr)
+	defer unlockOS()
+	journalPath := filepath.Join(dir, strictJournalFileName)
+	if _, err := fs.Stat(journalPath); err == nil {
+		return fmt.Errorf("unfinished strict transaction journal exists in %s: run recovery before applying patches", dir)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat transaction journal: %w", err)
 	}
-	if problems := restoreStrictModes(record.files, fs); len(problems) > 0 {
-		return fmt.Errorf("patches committed but restoring file mode failed: %s", strings.Join(problems, "; "))
+	plans, top, err := planStrictSubcachePatches(dir, mainUUID, patches, fs)
+	if err != nil {
+		return err
+	}
+	anyAlready, anyPending := false, false
+	for _, p := range plans {
+		if p.already {
+			anyAlready = true
+		} else {
+			anyPending = true
+		}
+	}
+	if anyAlready && anyPending {
+		return fmt.Errorf("unknown mixed patch state without a transaction journal (some patches already applied, others not): refusing to continue (fail-closed)")
+	}
+	if !anyPending {
+		return nil // all patches already made: idempotent no-op
+	}
+	journal, record, err := buildStrictJournal(dir, canonicalCacheUUID(mainUUID), plans, top, fs)
+	if err != nil {
+		return err
+	}
+	if err := verifyStrictTxRecord(record, fs); err != nil {
+		return err
+	}
+	if err := persistStrictJournal(dir, journal, fs); err != nil {
+		return fmt.Errorf("persist PREPARED transaction journal: %w", err)
+	}
+	// PREPARED is durable and verified; only now may file modes or contents change.
+	if err := makeStrictJournalWritable(dir, journal, fs); err != nil {
+		if cleanupErr := abortPreparedStrictJournal(dir, journal, fs); cleanupErr != nil {
+			return fmt.Errorf("make cache files writable: %v; %w", err, cleanupErr)
+		}
+		return fmt.Errorf("make cache files writable: %w", err)
+	}
+	journal.Phase = strictPhaseApplying
+	if err := persistStrictJournal(dir, journal, fs); err != nil {
+		if problems := restoreStrictJournalModes(dir, journal, fs); len(problems) > 0 {
+			return fmt.Errorf("persist APPLYING transaction journal: %v; CRITICAL: restoring file modes after aborted journal transition failed: %s", err, strings.Join(problems, "; "))
+		}
+		return fmt.Errorf("persist APPLYING transaction journal: %w; journal left for recovery", err)
+	}
+	if err := commitStrictJournal(dir, journal, fs); err != nil {
+		return handleStrictCommitFailure(dir, journal, fs, err)
+	}
+	journal.Phase = strictPhaseCommitted
+	if err := persistStrictJournal(dir, journal, fs); err != nil {
+		return handleStrictCommitFailure(dir, journal, fs, fmt.Errorf("persist COMMITTED transaction journal: %w", err))
+	}
+	// COMMITTED is durable and verified; verify all target states again before deleting the
+	// journal, then restore modes, then atomically remove the journal and fsync the dir.
+	if err := verifyStrictJournalTerminalState(dir, journal, true, fs); err != nil {
+		return markStrictRecoveryRequired(dir, journal, fs, fmt.Errorf("verify COMMITTED state: %w", err))
+	}
+	if problems := restoreStrictJournalModes(dir, journal, fs); len(problems) > 0 {
+		return fmt.Errorf("CRITICAL: patches committed and COMMITTED journal persisted, but restoring file modes failed: %s", strings.Join(problems, "; "))
+	}
+	if err := cleanupStrictJournal(dir, journal.TransactionID, fs); err != nil {
+		return fmt.Errorf("patches committed but clearing transaction journal failed: %w", err)
 	}
 	return nil
 }

@@ -1009,6 +1009,9 @@ func discardCacheFile(name string) bool {
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
+	if err := recoverStrictSubcacheTransaction(dir, cacheFileSystem); err != nil {
+		return err
+	}
 	if err := selectCodePatches(dir); err != nil {
 		return err
 	}
@@ -1154,6 +1157,9 @@ func mapFile(path string, fn func(b []byte) error) error {
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
 func patchCache(dir string) error {
+	if err := recoverStrictSubcacheTransaction(dir, cacheFileSystem); err != nil {
+		return err
+	}
 	if err := selectCodePatches(dir); err != nil {
 		return err
 	}
