@@ -113,6 +113,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile boolean panelOn = true;
     private BootStats stats;
     private long linkBaseline;
+    // Experimental TEST_PATTERN (R118-D2-FIX-08.16): the GPU layer is the whole panel at once,
+    // with no guest panel link behind it. Off in every normal boot.
+    private volatile boolean testPattern;
 
     void observe(PanelLink source, BootStats boot, boolean fresh) {
         synchronized (lock) {
@@ -688,13 +691,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return now - lastFrameAt >= QUIET_MS || now - firstFrameAt >= MOVING_MS;
     }
 
+    /**
+     * Experimental TEST_PATTERN: shows the GPU host's layer at once and fully, without a guest
+     * panel link or boot animation. source_type=TEST_PATTERN, never a real desktop; off by default.
+     */
+    void testPattern(boolean on) {
+        testPattern = on;
+        draw();
+        placeLayer();
+    }
+
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
+        if (testPattern) return true;
         return connected && (ready || now - connectedAt >= readyAtLatest);
     }
 
     /** iosShown without moving anything on. Holds lock. */
     private float shown(long now) {
+        if (testPattern) return 1f;
         if (splashStart == 0) return up(now) ? 1 : 0;  // not yet started: black
         return splashFade == 0 ? 0 : Math.min(1, (float) (now - splashFade) / SPLASH_FADE_MS);
     }

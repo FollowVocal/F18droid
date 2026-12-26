@@ -707,6 +707,12 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        // R118-D2-FIX-08.16 experimental TEST_PATTERN: a marker file beside this device's guest
+        // root makes this start draw the GPU host's test pattern instead of booting a guest.
+        if (new java.io.File(Kernel.home(app), "test-pattern").isFile()) {
+            startTestPattern(app);
+            return;
+        }
         final Device requested = Device.current(app);
         final PanelLink startLink = link;
         // Seed the phone's ringer position before starting the boot thread so
@@ -769,6 +775,33 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
+    }
+
+    /**
+     * R118-D2-FIX-08.16 experimental TEST_PATTERN: runs the real GPU host with --test-pattern
+     * (real DisplayOut, real relay, this panel's real surface and layer) and shows its frames,
+     * with no guest: no ikernel, no backboardd, no SILManager, no Exclave. Selected only by the
+     * marker file `test-pattern` beside the guest root; frames are source_type=TEST_PATTERN and
+     * never a real desktop. The host's log is files/<device>/gpu-host.log.
+     */
+    private void startTestPattern(final android.content.Context app) {
+        final java.io.File home = Kernel.home(app);
+        new Thread(() -> {
+            Kernel.killAll(home);
+            boolean up = false;
+            try {
+                up = !Gpu.startTestPattern(app, home, Kernel.phoneDisplay(app)).isEmpty();
+            } catch (RuntimeException e) {
+                android.util.Log.w("iDroid", "TEST_PATTERN: the GPU host failed", e);
+            }
+            final boolean ok = up;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                panel.clearFailure();
+                panel.testPattern(true);
+                if (!ok) panel.setStatus("TEST_PATTERN: no GPU host", "see files/gpu-host.log");
+            });
+        }, "test-pattern").start();
     }
 
     /**

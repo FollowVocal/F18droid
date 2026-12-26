@@ -100,6 +100,24 @@ final class Gpu {
      * capture service, the rest of the system compositing on the CPU. The display stays on
      * the CPU.
      */
+    /**
+     * Experimental TEST_PATTERN (R118-D2-FIX-08.16): the same GPU host, display link and relay as
+     * a boot, with --test-pattern: the host draws a deterministic pattern into the panel's layer
+     * itself. No guest, ikernel, SILManager or Exclave takes part. Called only when the marker
+     * file `test-pattern` is beside the guest root (MainActivity); never on a normal boot.
+     */
+    static List<String> startTestPattern(Context c, File home, PhoneDisplay display) {
+        testPattern = true;
+        try {
+            return start(c, home, display, false);
+        } finally {
+            testPattern = false;
+        }
+    }
+
+    /** True only while startTestPattern's host is being launched: adds --test-pattern. */
+    private static volatile boolean testPattern;
+
     static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
@@ -138,7 +156,8 @@ final class Gpu {
                     if (panel != null) Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
                 boolean restricted = restricted(c, a);
-                if (!restricted) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                if (testPattern) cmd.add("--test-pattern");
+                if (!restricted || testPattern) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(attemptSocket);
                 long from = log.length();
                 try {
@@ -163,7 +182,7 @@ final class Gpu {
                 String attemptSocket = sockets[0] != null ? sockets[0] : baseSocket;
                 boolean restricted = restricted(c, a);
                 remember(c, home, a);
-                if (restricted) {
+                if (restricted && !testPattern) {
                     try {
                         PosterCache.refresh(new File(home, "root"));
                     } catch (IOException e) {

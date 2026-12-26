@@ -40,11 +40,18 @@
 #include <vector>
 
 #include "display_link.h"
+#include "test_pattern.h"
 
 class DisplayOut {
  public:
   // `say` writes a line of the host's log.
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+
+  // Experimental TEST_PATTERN (--test-pattern): this process draws a deterministic pattern into
+  // the reader's window itself, in place of the library's presents; the buffers still go to the
+  // app over the same display link, relay and panel layer. Set before start().
+  void set_test_pattern(bool on) { test_pattern_ = on; }
+  bool test_pattern() const { return test_pattern_; }
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
@@ -53,6 +60,8 @@ class DisplayOut {
     reader_ = make_reader(&window_);
     if (!reader_) return false;
     std::thread([this] { link_loop(); }).detach();
+    if (test_pattern_)
+      std::thread([this] { test_pattern_loop(); }).detach();
     return true;
   }
 
@@ -64,6 +73,12 @@ class DisplayOut {
   bool showing() {
     std::lock_guard<std::mutex> hold(lock_);
     return link_ >= 0 && showing_ && !retired_;
+  }
+
+  // Whether the relay's link is up (the app's listener answered).
+  bool linked() {
+    std::lock_guard<std::mutex> hold(lock_);
+    return link_ >= 0;
   }
 
   // A second's count, for the log: frames sent, and since the start.
@@ -83,7 +98,11 @@ class DisplayOut {
   AImageReader* make_reader(ANativeWindow** window) {
     // On ARM Mali with PanVK over mali_kbase, COMPOSER_OVERLAY selects vendor AFBC/tiled
     // layouts that SurfaceFlinger shows black; linear uncompressed buffers stay zero-copy.
-    const uint64_t usage = panvk_
+    // TEST_PATTERN: this process fills the buffers on the CPU, so the queue also needs CPU use.
+    const uint64_t usage = test_pattern_
+        ? (AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+           AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY)
+        : panvk_
         ? (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
         : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
@@ -295,6 +314,94 @@ class DisplayOut {
     }
   }
 
+  // The buffer tag the pattern's footer strip carries (the 08.4 host tests' "TEST").
+  static constexpr uint32_t kTestPatternTag = 0x54455354u;
+
+  // FNV-1a 64 over the logical pixels of every 64th row (y % 64 == 0): fast, padding-independent
+  // and deterministic; the offline verifier recomputes the same digest from the expected frame.
+  static uint64_t pattern_row_digest(const uint8_t* src, uint32_t width, uint32_t height,
+                                     uint32_t stride_bytes) {
+    uint64_t h = 1469598103934665603ull;
+    const size_t row_bytes = static_cast<size_t>(width) * 4u;
+    for (uint32_t y = 0; y < height; y += 64) {
+      const uint8_t* p = src + static_cast<size_t>(y) * stride_bytes;
+      for (size_t i = 0; i < row_bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+      }
+    }
+    return h;
+  }
+
+  // --test-pattern: 30 frames a second of the deterministic pattern (test_pattern.h) locked
+  // straight into the reader's window, in place of the library's presents. Nothing here waits
+  // for a guest; the frames take the production path out: AImageReader -> image_available ->
+  // relay -> the app's panel layer.
+  void test_pattern_loop() {
+    pthread_setname_np(pthread_self(), "test-pattern");
+    ANativeWindow* w = window_;
+    if (!w) return;
+    if (width_ < 1152 || height_ < 900) {
+      say_("test-pattern: the mode %ux%u is below the pattern's layout minimum 1152x900", width_, height_);
+      return;
+    }
+    const int32_t geo = ANativeWindow_setBuffersGeometry(w, static_cast<int32_t>(width_),
+                                                         static_cast<int32_t>(height_),
+                                                         WINDOW_FORMAT_RGBA_8888);
+    if (geo != 0) say_("test-pattern: setBuffersGeometry returned %d", geo);
+    while (!linked()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    say_("test-pattern: drawing %ux%u RGBA_8888 at 30 frames a second", width_, height_);
+    ANativeWindow_acquire(w);
+    uint32_t frame = 0, failures = 0;
+    const auto period = std::chrono::milliseconds(33);
+    auto due = std::chrono::steady_clock::now();
+    for (;;) {
+      ANativeWindow_Buffer b = {};
+      const int32_t r = ANativeWindow_lock(w, &b, nullptr);
+      if (r != 0) {
+        if (++failures <= 5) say_("test-pattern: cannot lock the window (%d)", r);
+        due = std::chrono::steady_clock::now() + period;
+        std::this_thread::sleep_for(period);
+        continue;
+      }
+      ++frame;
+      TestPatternSpec spec = {};
+      spec.width = width_;
+      spec.height = height_;
+      spec.stride_bytes = static_cast<uint32_t>(b.stride) * 4u;
+      spec.format = static_cast<uint32_t>(AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
+      spec.frame_id = frame;
+      spec.buffer_tag = kTestPatternTag;
+      const size_t cap = static_cast<size_t>(spec.stride_bytes) * spec.height;
+      uint8_t* pixels = static_cast<uint8_t*>(b.bits);
+      const bool usable = pixels && b.width == static_cast<int32_t>(width_) &&
+                          b.height == static_cast<int32_t>(height_) &&
+                          b.format == WINDOW_FORMAT_RGBA_8888 && b.stride >= static_cast<int32_t>(width_) &&
+                          spec.stride_bytes >= spec.width * 4u;
+      uint64_t digest = 0;
+      if (usable) {
+        tp_fill_pattern(pixels, cap, &spec);
+        digest = pattern_row_digest(pixels, width_, height_, spec.stride_bytes);
+      }
+      const int32_t posted = ANativeWindow_unlockAndPost(w);
+      if (!usable) {
+        if (++failures <= 5)
+          say_("test-pattern: locked buffer unusable: %dx%d format %d stride %d bits %p", b.width, b.height,
+               b.format, b.stride, static_cast<void*>(b.bits));
+      } else if (posted != 0) {
+        if (++failures <= 5) say_("test-pattern: unlockAndPost returned %d", posted);
+      } else {
+        say_("test-pattern: frame=%u width=%u height=%u stride=%u format=%s buffer_tag=%#x rowhash=%016llx",
+             static_cast<unsigned>(frame), static_cast<unsigned>(width_), static_cast<unsigned>(height_),
+             static_cast<unsigned>(b.stride), TP_FORMAT_NAME, static_cast<unsigned>(kTestPatternTag),
+             static_cast<unsigned long long>(digest));
+      }
+      due += period;
+      const auto at = std::chrono::steady_clock::now();
+      if (due > at) std::this_thread::sleep_until(due); else due = at;
+    }
+  }
+
   // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
     pthread_setname_np(pthread_self(), "display-link");
@@ -422,6 +529,7 @@ class DisplayOut {
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   bool panvk_ = false;
+  bool test_pattern_ = false;  // --test-pattern: this process draws the pattern (set before start)
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
 
   std::mutex lock_;  // all below

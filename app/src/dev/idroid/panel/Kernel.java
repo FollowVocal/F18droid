@@ -45,6 +45,18 @@ final class Kernel {
         return Device.current(c).home(c);
     }
 
+    /**
+     * The phone display a boot hands ikernel and the GPU host (R118-D2-FIX-08.16: the TEST_PATTERN
+     * path takes the same width, height and density a boot would, with no ikernel.args overrides).
+     */
+    static PhoneDisplay phoneDisplay(Context c) {
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+        int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+        return Device.phoneDisplay(c,
+                prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(c)), quality)
+                .effective(new java.util.ArrayList<String>());
+    }
+
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
     static boolean hasFirmware(Context c) {
         return new File(home(c), "root/sbin/launchd").exists();
@@ -1087,7 +1099,7 @@ final class Kernel {
      * this one did (seconds of stalls on a driver whose creates are slow). A host that has not
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
-    private static void killAll(File home) {
+    static void killAll(File home) {
         closeVideo();
         CameraVideoGallery.stop();
         killManagedExperimental(home);

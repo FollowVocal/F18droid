@@ -534,9 +534,11 @@ class Host {
     config.callbacks = &cb;
     config.guest_arch = RVG_GUEST_ARCH_ARM64;
     // The display's window, the image reader's: the library draws what is presented into it.
+    // Under --test-pattern nothing is presented by the library: DisplayOut fills the window
+    // itself, so the library gets no swapchain on it.
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
-    if (display) {
+    if (display && !display->test_pattern()) {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
       rvg_android_set_native_window(display->window());
@@ -3564,6 +3566,7 @@ int main(int argc, char** argv) {
   const char* relay = nullptr;
   const char* driver = nullptr;
   bool adapt = false;
+  bool test_pattern = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
@@ -3595,6 +3598,8 @@ int main(int argc, char** argv) {
       driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--adapt")) {
       adapt = true;
+    } else if (!strcmp(argv[arg], "--test-pattern")) {
+      test_pattern = true;
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
@@ -3623,7 +3628,11 @@ int main(int argc, char** argv) {
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
-            "                   command that runs the display link's relay as the app's user\n");
+            "                   command that runs the display link's relay as the app's user\n"
+            "  --test-pattern   experimental: this process draws a deterministic test pattern\n"
+            "                   (test_pattern.h) at 30 frames a second into the display's window,\n"
+            "                   with no guest; needs --display and takes the same link, relay and\n"
+            "                   app panel layer (source_type=TEST_PATTERN, never a real desktop)\n");
     return 2;
   }
   const char* path = argv[arg];
@@ -3658,6 +3667,11 @@ int main(int argc, char** argv) {
   threads::install();
   static Host host;
   static DisplayOut display(say);
+  if (test_pattern && !relay) {
+    fprintf(stderr, "gpu-host: --test-pattern needs --display RELAY\n");
+    return 2;
+  }
+  if (test_pattern) display.set_test_pattern(true);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   started.store(true);
