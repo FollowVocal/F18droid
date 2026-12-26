@@ -722,7 +722,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
         if (testPattern) return true;
-        return connected && (ready || now - linkUpSince >= readyAtLatest);
+        // Round 5: a link that dropped less than RECONNECT_GRACE_MS ago is still the same
+        // connection, so a quick reconnect (D93's 30 s backboardd cycle) does not take the
+        // fallback back to the splash for seconds every time.
+        boolean linkAlive = connected || (linkUpSince != 0 && now - linkDownAt <= RECONNECT_GRACE_MS);
+        if (!linkAlive) return false;
+        return ready || now - linkUpSince >= readyAtLatest;
     }
 
     /** iosShown without moving anything on. Holds lock. */
