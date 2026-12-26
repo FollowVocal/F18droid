@@ -177,7 +177,8 @@ final class Kernel {
         int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
         // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率（含宿主机物理比例与导航栏扣除）。
         try {
-            display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
+            display = Device.phoneDisplay(c,
+                    prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(c)), quality).effective(extra);
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid phone display option", e);
         }
@@ -500,7 +501,8 @@ final class Kernel {
                 Context.MODE_PRIVATE);
         int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
         try {
-            display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality)
+            display = Device.phoneDisplay(c,
+                    prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(c)), quality)
                     .effective(new java.util.ArrayList<String>());
         } catch (IllegalArgumentException e) {
             recordExperimentalLaunchFailure(home, "display_options:" + e.getMessage());

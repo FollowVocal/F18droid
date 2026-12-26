@@ -19,9 +19,12 @@ final class DisplayDefaults {
 
     static void restore(Context c) {
         SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+        // Profile-driven default: D27 restores 390 pt (historical), D93 restores its
+        // native 402 pt. PhoneDisplay.DEFAULT_WIDTH stays the original D27 constant.
+        int defaultPoints = Device.displayDefaultPoints(c);
         prefs.edit()
                 .putString(DisplaySetting.KEY, DisplayMode.Mode.AUTO.key())
-                .putInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH)
+                .putInt(PhoneDisplay.WIDTH, defaultPoints)
                 .putInt(PhoneDisplay.SCALE, PhoneDisplay.AUTO)
                 .putBoolean(PhoneDisplay.PIXEL_PERFECT, false)
                 .commit();

@@ -11,37 +11,92 @@ final class PhoneDisplay {
     // The widths offered by the app and accepted by kernel/identity.cpp. #1896 adds 406 pt:
     // at 3x it is 1218 pixels wide, close to the native width of several tall Android panels.
     static final int[] WIDTHS = {320, 346, 390, 406, 460, 520};
+
+    /**
+     * Hardware-profile-driven display limits. Every accepted points width, the default
+     * width, the native panel geometry and the aspect bounds come from the selected
+     * Device profile; kernel/device_profile.cpp carries the identical values for ikernel.
+     * D27 (iPhone14,7) keeps the upstream list and 390 pt default unchanged; D93
+     * (iPhone17,1) adds its native 402 pt (1206x2622 @3x) as the default.
+     */
+    static final class Profile {
+        final String productType;
+        final int defaultPoints;
+        final int[] widths;
+        final int nativeWidth, nativeHeight, nativePpi;
+        final int minAspectNum, minAspectDen, maxAspectNum, maxAspectDen;
+
+        Profile(String productType, int defaultPoints, int[] widths,
+                int nativeWidth, int nativeHeight, int nativePpi,
+                int minAspectNum, int minAspectDen, int maxAspectNum, int maxAspectDen) {
+            this.productType = productType;
+            this.defaultPoints = defaultPoints;
+            this.widths = widths.clone();
+            this.nativeWidth = nativeWidth;
+            this.nativeHeight = nativeHeight;
+            this.nativePpi = nativePpi;
+            this.minAspectNum = minAspectNum;
+            this.minAspectDen = minAspectDen;
+            this.maxAspectNum = maxAspectNum;
+            this.maxAspectDen = maxAspectDen;
+        }
+
+        int standardHeight() {
+            return 2 * ((defaultPoints * minAspectNum + minAspectDen) / (2 * minAspectDen)) * 3;
+        }
+    }
+
+    static final Profile D27 = new Profile("iPhone14,7", DEFAULT_WIDTH, WIDTHS,
+            1170, 2532, 460, 844, 390, 21, 9);
+    static final Profile D93 = new Profile("iPhone17,1", 402,
+            new int[]{320, 346, 390, 402, 406, 460, 520},
+            1206, 2622, 460, 874, 402, 21, 9);
+
+    static Profile profileForModel(String productType) {
+        return "iPhone17,1".equals(productType) ? D93 : D27;
+    }
+
     private final int shortSide, longSide;
+    final Profile profile;
     final int points, quality, scale, width, height;
 
     PhoneDisplay(int requested, int quality) {
-        this(requested, quality, false);
+        this(D27, requested, quality, false, 0, 0);
     }
 
     PhoneDisplay(int requested, int quality, boolean saving) {
-        this(requested, quality, saving, 0, 0);
+        this(D27, requested, quality, saving, 0, 0);
+    }
+
+    PhoneDisplay(int requested, int quality, boolean saving, int shortSide, int longSide) {
+        this(D27, requested, quality, saving, shortSide, longSide);
     }
 
     /**
      * Physical host sides are the panel's short and long sides (0 when unknown). Keeping the
      * selected iPhone width and backing scale while deriving the logical height from the host
      * aspect is upstream #1860: it lets tall Android screens use the iPhone layout without
-     * stretching the guest framebuffer.
+     * stretching the guest framebuffer. The profile supplies its native aspect and width
+     * limits instead of a fixed A15-only list.
      */
-    PhoneDisplay(int requested, int quality, boolean saving, int shortSide, int longSide) {
+    PhoneDisplay(Profile profile, int requested, int quality, boolean saving, int shortSide, int longSide) {
+        this.profile = profile == null ? D27 : profile;
         this.shortSide = shortSide;
         this.longSide = longSide;
-        int valid = DEFAULT_WIDTH;
-        for (int w : WIDTHS) if (w == requested) valid = w;
+        int valid = this.profile.defaultPoints;
+        for (int w : this.profile.widths) if (w == requested) valid = w;
         points = valid;
         this.quality = quality == AUTO || quality == 2 ? quality : 3;
         scale = this.quality == AUTO ? (saving ? 2 : 3) : this.quality;
         width = points * scale;
         // Round in points first so both backing scales have the same layout and even pixels.
-        // Extend the iPhone layout on tall phones, up to 21:9. Keep the stock layout on
-        // tablets, foldable inner displays and unusually long screens.
+        // Extend the iPhone layout on tall phones, up to 21:9. Keep the profile's native
+        // layout on tablets, foldable inner displays and unusually long/short screens.
+        final float nativeRatio = (float) this.profile.nativeHeight / this.profile.nativeWidth;
+        final float minRatio = (float) this.profile.minAspectNum / this.profile.minAspectDen;
+        final float maxRatio = (float) this.profile.maxAspectNum / this.profile.maxAspectDen;
         float ratio = shortSide > 0 ? (float) longSide / shortSide : 0;
-        if (ratio < 844f / 390 || ratio > 21f / 9) ratio = 844f / 390;
+        if (ratio < minRatio || ratio > maxRatio) ratio = nativeRatio;
         height = 2 * Math.round(points * ratio / 2) * scale;
     }
 
@@ -137,10 +192,10 @@ final class PhoneDisplay {
             // mode (upstream #1860 review follow-up). Otherwise keep the historical suppression.
             return matchesPanel(found) ? this : null;
         }
-        for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
-            PhoneDisplay candidate = new PhoneDisplay(w, s);
+        for (int w : profile.widths) for (int s = 2; s <= 3; s++) {
+            PhoneDisplay candidate = new PhoneDisplay(profile, w, s, false, 0, 0);
             if (candidate.spec().equals(found.spec)) return candidate;
-            candidate = new PhoneDisplay(w, s, false, shortSide, longSide);
+            candidate = new PhoneDisplay(profile, w, s, false, shortSide, longSide);
             if (candidate.spec().equals(found.spec)) return candidate;
         }
         throw new IllegalArgumentException("Invalid --phone-display");
@@ -155,6 +210,8 @@ final class PhoneDisplay {
         return cache.delete() || !cache.exists();
     }
 
-    boolean standard() { return width == 1170 && height == 2532; }
+    boolean standard() {
+        return width == profile.defaultPoints * 3 && height == profile.standardHeight();
+    }
     String mode() { return width + "x" + height; }
 }

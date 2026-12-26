@@ -6,7 +6,7 @@
 // The firmware version strings come from the root's SystemVersion.plist and kernelcache;
 // identity.cpp reads only the file beside the registry.
 //   c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti tests/host/identitytest.cpp \
-//       kernel/identity.cpp -o build/host/identitytest
+//       kernel/identity.cpp kernel/device_profile.cpp -o build/host/identitytest
 //
 // This host test supplies path::resolve itself (only the identity path is mapped into a
 // temporary root), so it links kernel/identity.cpp alone and runs on macOS or arm64 Linux:
@@ -209,6 +209,29 @@ static void checkPhoneDisplay(const identity::Identity& id) {
   check(!identity::configure_display("abc"), "malformed spec rejected");
 }
 
+static void checkD93(const identity::Identity& id) {
+  checkStr(id.machine, "iPhone17,1", "D93 machine");
+  checkStr(id.board, "D93AP", "D93 board");
+  checkStr(id.target_type, "D93", "D93 target type");
+  check(id.panel_width == 1206 && id.panel_height == 2622 && id.panel_ppi == 460,
+        "D93 native panel from fwprep identity");
+  check(identity::phone(), "D93 is phone");
+  // 402 pt is the D93 native width; 1206x2622@3 is accepted and keeps PPI 460.
+  check(identity::configure_display("1206x2622@3"), "D93 402@3 native accepted");
+  check(id.panel_width == 1206 && id.panel_height == 2622 && id.panel_ppi == 460,
+        "D93 402@3 native geometry/ppi");
+  check(identity::display_scale() == 3, "D93 402@3 scale");
+  check(identity::configure_display("804x1748@2"), "D93 402@2 native accepted");
+  check(id.panel_width == 804 && id.panel_height == 1748 && identity::display_scale() == 2,
+        "D93 402@2 geometry");
+  check(!identity::configure_display("1206x2616@3"), "D93 shorter than native aspect rejected");
+  check(identity::configure_display("1206x2796@3"), "D93 taller within 21:9 accepted");
+  check(!identity::configure_display("1206x2820@3"), "D93 beyond 21:9 rejected");
+  check(identity::configure_display("1170x2544@3"), "D93 explicit 390 pt follows D93 native aspect");
+  check(!identity::configure_display("1170x2532@3"), "D93 old 390@3 stock height rejected by D93 profile");
+  check(!identity::configure_display("999x2532@3"), "D93 unknown width rejected");
+}
+
 static void checkNonPhone(const identity::Identity& id) {
   checkStr(id.machine, "Watch7,1", "machine from file");
   checkStr(id.board, "Watch7,1", "board from file");
@@ -241,6 +264,12 @@ int main() {
           "os_version=\nos_build=\nos_release=\nkern_version=\n", checkEmptyValues);
   runCase("truncated identity", "os_version", checkTruncated);
   runCase("phone display mode parser (#1860/#1896)", "", checkPhoneDisplay);
+  runCase("D93 identity and 402pt display profile",
+          "machine=iPhone17,1\nboard=D93AP\ntarget_type=D93\n"
+          "panel_width=1206\npanel_height=2622\npanel_ppi=460\n"
+          "os_version=18.6.2\nos_build=22G100\nos_release=24.6.0\n"
+          "kern_version=Darwin Kernel Version 24.6.0: Tue Jul 15 21:54:59 PDT 2025; root:xnu-11417.140.69~16/RELEASE_ARM64_T8140\n",
+          checkD93);
   runCase("non-phone identity keeps upstream fields",
           "machine=Watch7,1\nboard=Watch7,1\ntarget_type=Watch7\nos_version=11.0\nos_build=22A1\n",
           checkNonPhone);
@@ -248,6 +277,6 @@ int main() {
     fprintf(stderr, "identitytest: %d failures\n", failures);
     return 1;
   }
-  printf("identitytest: 8/8 PASS\n");
+  printf("identitytest: 9/9 PASS\n");
   return 0;
 }

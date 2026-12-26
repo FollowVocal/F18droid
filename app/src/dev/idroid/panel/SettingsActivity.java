@@ -293,7 +293,8 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         if (current.ios()) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
+            PhoneDisplay display = Device.phoneDisplay(this,
+                    prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(this)),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
             LinearLayout screen = group(getString(R.string.settings_display_screen));
             DisplayMode.Mode displayMode = DisplaySetting.load(this);
@@ -631,7 +632,8 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
-        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3, PhoneDisplay.AUTO};
+        int[] choices = zoom ? Device.current(this).displayProfile().widths
+                : new int[]{2, 3, PhoneDisplay.AUTO};
         String[] labels = new String[choices.length];
         int checked = 0;
         for (int i = 0; i < choices.length; i++) {

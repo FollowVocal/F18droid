@@ -67,6 +67,94 @@ const CpuProfile kD93Cpu = {
     kCpuFeatureArmV8 | kCpuFeatureAdvSimd | kCpuFeatureFp,
 };
 
+constexpr DisplayProfile kD27Display = {
+    /*present=*/true,
+    /*default_points=*/390,
+    {320, 346, 390, 406, 460, 520},
+    /*allowed_count=*/6,
+    /*native_width=*/1170,
+    /*native_height=*/2532,
+    /*native_ppi=*/460,
+    /*min_aspect_num=*/844,
+    /*min_aspect_den=*/390,
+    /*max_aspect_num=*/21,
+    /*max_aspect_den=*/9,
+};
+
+// R118-D: D93 native panel 402x874 pt = 1206x2622 px @3x, 460 ppi (fwprep writes the
+// native panel from the D93 build profile). 402 pt is added to the allowed widths;
+// 390 pt and the other upstream widths remain selectable without changing D27 defaults.
+constexpr DisplayProfile kD93Display = {
+    /*present=*/true,
+    /*default_points=*/402,
+    {320, 346, 390, 402, 406, 460, 520},
+    /*allowed_count=*/7,
+    /*native_width=*/1206,
+    /*native_height=*/2622,
+    /*native_ppi=*/460,
+    /*min_aspect_num=*/874,
+    /*min_aspect_den=*/402,
+    /*max_aspect_num=*/21,
+    /*max_aspect_den=*/9,
+};
+
+// D27's GPU profile is the pre-R118-D Reims answer set, preserved verbatim:
+// featureProfile 9 (kIPhoneA15), Apple families 1001..1008, iOS feature sets 0..16.
+constexpr GpuProfile kD27Gpu = {
+    /*present=*/true,
+    "D27",
+    "gpu,t8110",
+    "Apple A15 GPU",
+    "APPLE8",
+    "APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0",
+    /*feature_profile=*/9,
+    /*feature_profile_verified=*/true,
+    /*max_apple_family=*/1008,
+    /*max_ios_feature_set=*/16,
+    /*feature_set_detail_verified=*/false,
+    /*memory_class=*/6,
+    /*memory_class_verified=*/true,
+    /*metal_standard=*/256,
+    /*opengl_standard=*/768,
+    /*perf_states=*/0,  // not recorded for D27 in this profile
+    /*reg_count=*/2,
+    {0x4000000, 0x4d00000},
+    {0x4000000, 0x20000},
+    /*artwork_scale=*/3,
+    /*framebuffer_identifier=*/nullptr,
+    /*legacy_a15_answers=*/true,
+};
+
+// R118-D D93/A18 Pro GPU profile. Evidence: original D93 DeviceTree (gpu,t8140,
+// APPLE9, memory class 8, metal 256, opengl 768, 2 perf states, 3x artwork scale,
+// regs 0x270000000/0x4000000 and 0x270d00000/0x12c000) and AGXMetalG17P
+// -[AGXG17FamilyDevice featureProfile] = 11 (R118-D evidence). The exact Apple9
+// feature-set matrix is NOT VERIFIED; legacy answer 0..16 is kept conservative.
+constexpr GpuProfile kD93Gpu = {
+    /*present=*/true,
+    "D93",
+    "gpu,t8140",
+    "Apple A18 Pro GPU",
+    "APPLE9",
+    "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0",
+    /*feature_profile=*/11,
+    /*feature_profile_verified=*/true,
+    /*max_apple_family=*/1009,
+    /*max_ios_feature_set=*/16,
+    /*feature_set_detail_verified=*/false,
+    /*memory_class=*/8,
+    /*memory_class_verified=*/true,
+    /*metal_standard=*/256,
+    /*opengl_standard=*/768,
+    /*perf_states=*/2,
+    /*reg_count=*/2,
+    {0x270000000ull, 0x270d00000ull},
+    {0x4000000ull, 0x12c000ull},
+    /*artwork_scale=*/3,
+    /*framebuffer_identifier=*/"4E5532ED-1470-47D1-BDF4-7AA90C26957A",
+    /*legacy_a15_answers=*/false,
+};
+
 const Profile kD27 = {
     "D27",
     "iPhone 14",
@@ -81,6 +169,8 @@ const Profile kD27 = {
     "CH/A",
     true,
     kD27Cpu,
+    kD27Display,
+    kD27Gpu,
 };
 
 // R118-B: D93 / iPhone 16 Pro enabled from the D93AP 22G100 DeviceTree and build
@@ -100,6 +190,8 @@ const Profile kD93 = {
     nullptr,
     true,
     kD93Cpu,
+    kD93Display,
+    kD93Gpu,
 };
 
 }  // namespace
@@ -117,6 +209,16 @@ const Profile* for_model(const char* product_type) {
 const CpuProfile* cpu_profile_for_model(const char* product_type) {
   const Profile* p = for_model(product_type);
   return p ? &p->cpu : nullptr;
+}
+
+const GpuProfile* gpu_profile_for_model(const char* product_type) {
+  const Profile* p = for_model(product_type);
+  return p ? &p->gpu : nullptr;
+}
+
+const DisplayProfile* display_profile_for_model(const char* product_type) {
+  const Profile* p = for_model(product_type);
+  return p ? &p->display : nullptr;
 }
 
 bool cpu_profile_consistent(const CpuProfile& c, char* why, size_t cap) {
@@ -171,6 +273,53 @@ bool cpu_profile_consistent(const CpuProfile& c, char* why, size_t cap) {
   if (c.l2_known && c.l2_cache == 0) return fail("global L2 is marked known but zero");
   if (c.feature_flags == 0 || (c.feature_flags & ~kCpuFeatureKnownMask) != 0)
     return fail("cpu feature flags are invalid");
+  if (why && cap) why[0] = '\0';
+  return true;
+}
+
+bool gpu_profile_consistent(const GpuProfile& g, char* why, size_t cap) {
+  auto fail = [&](const char* msg) {
+    if (why && cap) snprintf(why, cap, "%s", msg);
+    return false;
+  };
+  if (!g.present) return fail("gpu profile is missing");
+  if (!g.id || !g.id[0] || !g.compatible || !g.compatible[0]) return fail("gpu identity is missing");
+  if (!g.feature_set_class || !g.feature_set_class[0]) return fail("gpu feature-set class is missing");
+  if (!g.feature_profile_verified || g.feature_profile == 0) return fail("gpu featureProfile is UNKNOWN");
+  if (g.max_apple_family < 1001 || g.max_apple_family > 1999)
+    return fail("gpu Apple family out of range");
+  if (g.max_ios_feature_set > 16) return fail("gpu iOS feature-set answer exceeds legacy bound");
+  if (!g.memory_class_verified || g.memory_class == 0) return fail("gpu memory class is UNKNOWN");
+  if (g.metal_standard == 0 || g.opengl_standard == 0) return fail("gpu standards are UNKNOWN");
+  if (g.reg_count == 0 || g.reg_count > 2) return fail("gpu register count invalid");
+  for (uint32_t i = 0; i < g.reg_count; ++i)
+    if (g.reg_base[i] == 0 || g.reg_size[i] == 0) return fail("gpu register region invalid");
+  if (g.artwork_scale == 0) return fail("gpu artwork scale invalid");
+  if (g.legacy_a15_answers && (g.feature_profile != 9 || g.max_apple_family != 1008))
+    return fail("legacy A15 answers must keep featureProfile 9 / Apple8");
+  if (why && cap) why[0] = '\0';
+  return true;
+}
+
+bool display_profile_consistent(const DisplayProfile& d, char* why, size_t cap) {
+  auto fail = [&](const char* msg) {
+    if (why && cap) snprintf(why, cap, "%s", msg);
+    return false;
+  };
+  if (!d.present) return fail("display profile is missing");
+  if (d.allowed_count == 0 || d.allowed_count > 8) return fail("display width list invalid");
+  bool hasDefault = false;
+  for (uint32_t i = 0; i < d.allowed_count; ++i) {
+    if (d.allowed_points[i] < 320 || d.allowed_points[i] > 520)
+      return fail("display width out of supported range");
+    if (d.allowed_points[i] == d.default_points) hasDefault = true;
+  }
+  if (!hasDefault) return fail("display default width is not allowed");
+  if (d.native_width == 0 || d.native_height == 0 || d.native_ppi == 0)
+    return fail("display native panel is missing");
+  if (d.min_aspect_den == 0 || d.max_aspect_den == 0 ||
+      d.min_aspect_num * d.max_aspect_den > d.max_aspect_num * d.min_aspect_den)
+    return fail("display aspect bounds invalid");
   if (why && cap) why[0] = '\0';
   return true;
 }

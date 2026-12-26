@@ -115,6 +115,16 @@ enum Device {
         };
     }
 
+    /** The selected hardware profile's display limits (D27 upstream / D93 402pt native). */
+    PhoneDisplay.Profile displayProfile() {
+        return this == IPHONE16PRO ? PhoneDisplay.D93 : PhoneDisplay.D27;
+    }
+
+    /** Default logical width in points for the selected profile. */
+    static int displayDefaultPoints(Context c) {
+        return current(c).displayProfile().defaultPoints;
+    }
+
     static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
         int w = 0, h = 0;
         try {
@@ -160,8 +170,8 @@ enum Device {
         }
         int[] sides = PhoneDisplay.usablePanel(w, h, navLeft, navRight, navBottom, keepNav);
         android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
-        return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
-                sides[0], sides[1]);
+        return new PhoneDisplay(current(c).displayProfile(), points, quality,
+                power != null && power.isPowerSaveMode(), sides[0], sides[1]);
     }
 
     /** What is downloaded, in all. */

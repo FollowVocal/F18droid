@@ -153,6 +153,41 @@ public final class PhoneDisplayTest {
             for (PhoneDisplay p : new PhoneDisplay[]{fast, full3})
                 System.out.println(p.mode() + "@" + p.scale);
         }
+        // R118-D: D93 hardware profile adds native 402 pt (1206x2622 @3x) and keeps D27 intact.
+        check(PhoneDisplay.profileForModel("iPhone14,7") == PhoneDisplay.D27, "D27 profile lookup");
+        check(PhoneDisplay.profileForModel("iPhone17,1") == PhoneDisplay.D93, "D93 profile lookup");
+        check(PhoneDisplay.profileForModel("iPhone99,1") == PhoneDisplay.D27, "unknown profile keeps D27");
+        check(PhoneDisplay.D93.defaultPoints == 402, "D93 default 402 pt");
+        check(Arrays.equals(PhoneDisplay.D93.widths,
+                new int[]{320, 346, 390, 402, 406, 460, 520}), "D93 width list includes 402");
+        check(PhoneDisplay.D27.defaultPoints == 390 && PhoneDisplay.D27.widths.length == 6,
+                "D27 default and width list unchanged");
+        PhoneDisplay d93 = new PhoneDisplay(PhoneDisplay.D93, -1, 3, false, 0, 0);
+        check(d93.points == 402 && d93.mode().equals("1206x2622") && d93.scale == 3 && d93.standard(),
+                "D93 default resolves 402@3 1206x2622 standard");
+        PhoneDisplay d93Host = new PhoneDisplay(PhoneDisplay.D93, 402, 3, false, 1206, 2622);
+        check(d93Host.mode().equals("1206x2622") && d93Host.standard(), "D93 host 1206x2622 standard");
+        check(d93Host.effective(Collections.emptyList()) == null, "D93 standard suppressed without args");
+        PhoneDisplay d93Fast = new PhoneDisplay(PhoneDisplay.D93, 402, 2, false, 1206, 2622);
+        check(d93Fast.mode().equals("804x1748") && d93Fast.scale == 2, "D93 402@2 native");
+        PhoneDisplay d93AutoSaving = new PhoneDisplay(PhoneDisplay.D93, 402, PhoneDisplay.AUTO, true, 1206, 2622);
+        check(d93AutoSaving.spec().equals("804x1748@2"), "D93 AUTO saving picks 2x");
+        PhoneDisplay d93Auto = new PhoneDisplay(PhoneDisplay.D93, 402, PhoneDisplay.AUTO, false, 1206, 2622);
+        check(d93Auto.spec().equals("1206x2622@3"), "D93 AUTO normal picks 3x");
+        check(d93Host.effective(Arrays.asList("--phone-display", "1206x2622@3"))
+                .spec().equals("1206x2622@3"), "D93 explicit native override");
+        PhoneDisplay d93Tall = new PhoneDisplay(PhoneDisplay.D93, 402, 3, false, 1206, 2796);
+        check(d93Tall.effective(Arrays.asList("--phone-display", "1206x2796@3"))
+                .mode().equals("1206x2796"), "D93 tall within 21:9 override");
+        check(new PhoneDisplay(PhoneDisplay.D93, 390, 3, false, 0, 0).mode().equals("1170x2544"),
+                "D93 explicit 390 pt follows D93 native aspect");
+        check(d93Host.effective(Arrays.asList("--panel", "1206x2622@460")) != null,
+                "D93 matching explicit panel keeps geometry");
+        try {
+            d93Host.effective(Arrays.asList("--phone-display", "1206x2616@3"));
+            throw new AssertionError("D93 shorter than native must throw");
+        } catch (IllegalArgumentException expected) { }
+
         System.out.println("PhoneDisplayTest: PASS checks=" + checks);
     }
 }
