@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "gpu.h"
+#include "identity.h"
 #include "ipc.h"
 #include "log.h"
 #include "memobj.h"
@@ -655,6 +656,35 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 namespace {
 
+// R118-D2-FIX-08.15: the D93 (iPhone 17,1) guest asks for kCVPixelFormatType_Lossless_32BGRA
+// ('&BGA', 0x26424741) when backboardd makes its display surface (1206x2652 at 22G100); the
+// stock D27 firmware never asks for a '&' format (its dyld cache has no SILManager/Exclave
+// path), so this stays off for every profile but D93. Nothing here compresses or decompresses:
+// the surface is backed linearly and reported to its creator as plain BGRA ('BGRA', 0x42475241),
+// the same lossless-as-linear contract upstream's #1050 wrote for the '&' family — it is not
+// marked as compressed data decoded. The compressed-tile plane geometry the request carries
+// (16x16 tiles) is replaced by the linear 4-byte pixel layout, so layout() derives true linear
+// strides. Every mapping is logged (at most 4 a process) with what was asked and what was made.
+bool lossless_bga_linear_enabled() {
+  return strcmp(identity::get().machine, "iPhone17,1") == 0;
+}
+
+void serve_lossless_bga_as_linear(Props& p) {
+  if (p.plane_count) {
+    if (!p.width) p.width = p.planes[0].width;
+    if (!p.height) p.height = p.planes[0].height;
+  }
+  p.pixel_format = 0x42475241;  // 'BGRA'
+  p.plane_count = 0;
+  p.offset = 0;
+  p.bytes_per_row = 0;
+  p.alloc_size = 0;
+  p.bytes_per_element = 4;
+  p.element_width = 1;
+  p.element_height = 1;
+  memset(p.planes, 0, sizeof p.planes);
+}
+
 // Apple's lossless-compression formats (the '&' ones) are served as their linear
 // equivalents: nothing here compresses or decompresses, so a surface asked for in a
 // compressed format is backed linearly and reported as the linear format — which every
@@ -944,11 +974,35 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
       // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
       // float RGBA surface that SBRendererService asks for, is the same family.
-      if ((props->pixel_format >> 24) == '&') {
-        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
-        return kIOReturnUnsupported;
-      }
       Props p = *props;
+      if ((p.pixel_format >> 24) == '&') {
+        if (p.pixel_format == 0x26424741 && lossless_bga_linear_enabled()) {
+          // R118-D2-FIX-08.15 (D93 only): serve Lossless_32BGRA as its linear equivalent BGRA.
+          static std::atomic<uint32_t> g_lossless_linear_logged{0};
+          const Props asked = p;
+          serve_lossless_bga_as_linear(p);
+          Props laid = p;
+          const bool ok_layout = layout(laid);
+          if (++g_lossless_linear_logged <= 4) {
+            const char* base = strrchr(g_exe_path, '/');
+            logf("ikernel: %s: IOSurface lossless format served as linear: asked %llux%llu fmt %#x '&BGA' planes %u bpr %llu bpe %u size %#llx -> %llux%llu fmt %#x 'BGRA' planes %u bpr %llu bpe %u alloc %#llx (%s)",
+                 base ? base + 1 : g_exe_path, (unsigned long long)asked.width,
+                 (unsigned long long)asked.height, asked.pixel_format, asked.plane_count,
+                 (unsigned long long)asked.bytes_per_row, asked.bytes_per_element,
+                 (unsigned long long)asked.alloc_size, (unsigned long long)laid.width,
+                 (unsigned long long)laid.height, laid.pixel_format, laid.plane_count,
+                 (unsigned long long)laid.bytes_per_row, laid.bytes_per_element,
+                 (unsigned long long)laid.alloc_size, ok_layout ? "layout ok" : "layout refuses");
+          }
+          if (!ok_layout) {
+            create_failed("no linear layout for lossless", p, kIOReturnBadArgument);
+            return kIOReturnBadArgument;
+          }
+        } else {
+          create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
+          return kIOReturnUnsupported;
+        }
+      }
       if (!layout(p)) {
         create_failed("no layout", p, kIOReturnBadArgument);
         return kIOReturnBadArgument;
