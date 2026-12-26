@@ -134,6 +134,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private boolean connected;
+    private float alphaSaid = -1f;     // guarded by lock: the last shown() value said in the log
     private boolean ready;             // guarded by lock; iOS said its Home Screen is up
     private long connectedAt;          // guarded by lock
     // Guarded by lock: the frames after iOS's word, how many there were then, how many were last
@@ -583,6 +584,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     }
                 }
                 alpha = shown(SystemClock.uptimeMillis());
+                if (alpha != alphaSaid) {
+                    alphaSaid = alpha;
+                    android.util.Log.i("iDroid", "panel: shown " + alpha + " (connected=" + connected
+                            + " ready=" + ready + " onScreen=" + layerOnScreen + " frame=" + (frame != null)
+                            + " splash=" + (splashStart != 0) + " failed=" + failed + ")");
+                }
             }
             // A failure shows nothing of the GPU's own layer, whatever the link says it has
             // ready: the reason is the screen.
@@ -888,6 +895,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
             connectedAt = now;
+            android.util.Log.i("iDroid", "panel link: " + (isConnected ? "connected" : "disconnected")
+                    + " gen=" + gen + " ready=" + ready);
             ++connectionChanges;
             if (wasUp) downSince = now;
             // Cleared while holding lock: a stale reader callback can never wipe a newer
@@ -913,6 +922,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             ready = isReady;
             if (wasUp && !up(now)) downSince = now;
+            android.util.Log.i("iDroid", "panel: ready=" + isReady + " connected=" + connected);
         }
         draw();
         post(this::keepMoving);

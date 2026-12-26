@@ -432,8 +432,14 @@ static int superseded(int fd) {
 }
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
+static int shown_said = -1;  // R118-D2-FIX-08.16: the last visibility said in the log
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && g_alpha > 0;
+  if (visible != shown_said) {
+    shown_said = visible;
+    LOGI("display link: layer visible=%d (panel=%d on_screen=%d alpha=%.3f seq=%u)",
+         visible, g_shown, g_on_screen, g_alpha, (unsigned)g_on_screen_seq);
+  }
   ASurfaceTransaction_setVisibility(t, g_layer->control,
                                     visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
   if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
@@ -946,6 +952,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
   if (alpha > 1) alpha = 1;
   pthread_mutex_lock(&g_lock);
   if (alpha != g_alpha) {
+    LOGI("display link: alpha %.3f -> %.3f (panel=%d on_screen=%d)", g_alpha, alpha, g_shown, g_on_screen);
     g_alpha = alpha;
     if (g_layer) {
       ASurfaceTransaction* t = ASurfaceTransaction_create();
