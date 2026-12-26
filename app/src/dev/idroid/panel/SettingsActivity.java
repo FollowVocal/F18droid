@@ -503,11 +503,20 @@ public final class SettingsActivity extends Activity {
     private void switchDevice(Device d) {
         if (deleting || switchingDevice || deviceSwitch == null) return;
         if (d == null || d == Device.current(this)) return;
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
         switchingDevice = true;
         boolean submitted = deviceSwitch.submit(d, outcome -> {
             switchingDevice = false;
             if (isFinishing() || isDestroyed()) return;
-            if (!outcome.ok && !outcome.cancelled) reportSwitchFailure(outcome);
+            if (outcome.ok) {
+                MainActivity.openSelectedDevice(getApplicationContext(), !Kernel.hasFirmware(this));
+                finish();
+                return;
+            }
+            if (!outcome.cancelled) reportSwitchFailure(outcome);
             render();
         });
         if (!submitted) switchingDevice = false;

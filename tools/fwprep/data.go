@@ -25,10 +25,8 @@ import (
 func prepareData(root, ikernel string, lockscreen bool) error {
 	v := filepath.Join(root, "private/var")
 	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
-	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
-		return err
-	}
-	if err := touch(filepath.Join(root, "private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl")); err != nil {
+	// Seed it from this root's own per-profile identity, never from another profile's UUID.
+	if err := seedXartGigalocker(root); err != nil {
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
@@ -550,5 +548,38 @@ func dataCmd(args []string) error {
 		return err
 	}
 	clearSetAside(*root)
+	return nil
+}
+
+// seedXartGigalocker makes the xART gigalocker named after the persisted identity UUID
+// of the profile installed under root. It never injects another profile's platform UUID.
+func seedXartGigalocker(root string) error {
+	xarts := filepath.Join(root, "private/xarts")
+	if err := os.MkdirAll(xarts, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "private/var/db/idroid"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "device-identity") || strings.HasSuffix(e.Name(), ".lock") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(root, "private/var/db/idroid", e.Name()))
+		if err != nil {
+			return err
+		}
+		id, err := parseDeviceIdentity(raw)
+		if err != nil || id.UUID == "" {
+			continue
+		}
+		if err := touch(filepath.Join(xarts, id.UUID+".gl")); err != nil {
+			return err
+		}
+	}
 	return nil
 }

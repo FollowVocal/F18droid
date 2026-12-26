@@ -29,9 +29,9 @@ enum Device {
             "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-21361/F0033AA8-4016-4030-BA3A-5C6E3E1FE7D4/"
                     + "iPhone17,1_18.6.2_22G100_Restore.ipsw",
             9850511772L,
-            new String[] {"Firmware/all_flash/DeviceTree.d93ap.im4p", "043-19349-102.dmg.aea", "043-19259-102.dmg.aea"},
-            // The D93 tree's packed size (64653), then cryptex, system.
-            new long[] {64653L, 1677721600L, 7180648448L},
+            new String[] {"Firmware/all_flash/DeviceTree.d93ap.im4p", "043-19349-102.dmg.aea", "043-19259-102.dmg.aea", "043-18719-102.dmg.aea"},
+            // The D93 tree's packed size (64653), then cryptex, system, ExclaveOS (Ap,ExclaveOS AEA in BuildManifest).
+            new long[] {64653L, 1677721600L, 7180648448L, 239075328L},
             new long[] {14_000_000_000L, 4_500_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
             55_000_000_000L, 1206f / 2622f, 1206, "24.6.0");
 
@@ -267,7 +267,23 @@ enum Device {
         Device picked = forModel(d == null ? null : d.model);
         if (picked == null) throw new IllegalArgumentException("unknown device: " + d);
         try {
-            Files.write(new File(c.getFilesDir(), "device").toPath(), picked.model.getBytes(StandardCharsets.UTF_8));
+            java.nio.file.Path target = new File(c.getFilesDir(), "device").toPath();
+            java.nio.file.Path temporary = Files.createTempFile(target.getParent(), ".device-", ".tmp");
+            try {
+                try (java.io.FileOutputStream output = new java.io.FileOutputStream(temporary.toFile())) {
+                    output.write(picked.model.getBytes(StandardCharsets.UTF_8));
+                    output.getFD().sync();
+                }
+                Files.move(temporary, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                // A failed write or rename leaves the previous file in place.
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (IOException e) {
+                    android.util.Log.w("iDroid", "cannot remove temporary device selection", e);
+                }
+            }
         } catch (IOException e) {
             android.util.Log.w("iDroid", "cannot keep the choice of device", e);
             // Do not cache a choice that was not persisted: the caller must report failure

@@ -78,10 +78,10 @@ func TestR118BD93ProfileAndFills(t *testing.T) {
 }
 
 func TestR118BD93FirmwareVersionAndSelection(t *testing.T) {
-	if got, want := firmwares["iPhone14,7-ios18"], (firmwareSet{9178153651, "043-19442-102.dmg.aea", 6979321856, "043-19195-102.dmg.aea", 1677721600, "DeviceTree.d27ap.im4p", 50862}); got != want {
+	if got, want := firmwares["iPhone14,7-ios18"], (firmwareSet{9178153651, "043-19442-102.dmg.aea", 6979321856, "043-19195-102.dmg.aea", 1677721600, "", 0, "DeviceTree.d27ap.im4p", 50862}); got != want {
 		t.Fatalf("D27 firmware changed: %+v, want %+v", got, want)
 	}
-	if got, want := firmwares["iPhone17,1-ios18"], (firmwareSet{9850511772, "043-19259-102.dmg.aea", 7180648448, "043-19349-102.dmg.aea", 1677721600, "DeviceTree.d93ap.im4p", 64712}); got != want {
+	if got, want := firmwares["iPhone17,1-ios18"], (firmwareSet{9850511772, "043-19259-102.dmg.aea", 7180648448, "043-19349-102.dmg.aea", 1677721600, "043-18719-102.dmg.aea", 239075328, "DeviceTree.d93ap.im4p", 64712}); got != want {
 		t.Fatalf("D93 firmware = %+v, want %+v", got, want)
 	}
 	d27v, ok := firmwareVersions[firmwareKey{model: "iPhone14,7", build: "22G100"}]
@@ -187,8 +187,11 @@ func TestR118BD93IdentityAndRegistryGuard(t *testing.T) {
 	if _, err := os.Stat(d27idPath); !os.IsNotExist(err) {
 		t.Fatalf("D93 install created D27 device identity file: %v", err)
 	}
-	if err := verifyRoot(root, "iPhone17,1-ios18"); err != nil {
-		t.Fatalf("verify D93 root: %v", err)
+	if _, err := verifyRootMetadata(root, "iPhone17,1-ios18"); err != nil {
+		t.Fatalf("verify D93 root metadata: %v", err)
+	}
+	if err := verifyRoot(root, "iPhone17,1-ios18"); err == nil {
+		t.Fatal("verifyRoot must fail-closed on D93 root without a dyld cache")
 	}
 
 	// D93 must not accept a mismatched tree/profile or unknown device selection.
@@ -555,8 +558,11 @@ func TestR118BD93RealDeviceTreeAndRegistry(t *testing.T) {
 	if err := installRegistryFor(root, treePath, "iPhone17,1-ios18"); err != nil {
 		t.Fatalf("install D93 registry: %v", err)
 	}
-	if err := verifyRoot(root, "iPhone17,1-ios18"); err != nil {
-		t.Fatalf("verify D93 registry root: %v", err)
+	if _, err := verifyRootMetadata(root, "iPhone17,1-ios18"); err != nil {
+		t.Fatalf("verify D93 registry root metadata: %v", err)
+	}
+	if err := verifyRoot(root, "iPhone17,1-ios18"); err == nil {
+		t.Fatal("verifyRoot must fail-closed on D93 registry-only root without a dyld cache")
 	}
 	idm := readIdentityMap(t, root)
 	for k, want := range map[string]string{

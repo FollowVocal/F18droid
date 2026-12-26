@@ -51,11 +51,9 @@ var strictSubcacheSuffixRE = regexp.MustCompile(`^\.[0-9]+(\.dyld[a-z]+)?$`)
 // are independently approved with runtime evidence. Tests install synthetic entries.
 var subcachePatchesByCache = map[string][]codePatch{}
 
-// noPatchCacheEvidence explicitly registers a main cache UUID as verified to need no
-// Apple code patch. The value must be non-empty evidence (e.g. a report/section reference);
-// an unknown UUID is never treated as no-patch. D27 is not listed here; its legacy list
-// keeps its existing behavior.
-var noPatchCacheEvidence = map[string]string{}
+// Verified No-Patch caches are registered in verifiedNoPatchCaches (nopatch.go): a
+// separate C-class policy with a complete per-file manifest. An unknown UUID is never
+// treated as no-patch, and a no-patch cache is never classified as strict.
 
 type cachePolicyKind int
 
@@ -64,13 +62,14 @@ const (
 	cachePolicyLegacy
 	cachePolicyStrict
 	cachePolicyNoPatch
+	cachePolicyRelocatedNoCodePatch
 )
 
 type cachePolicy struct {
 	kind     cachePolicyKind
 	mainUUID string
 	patches  []codePatch
-	evidence string
+	noPatch  *verifiedNoPatchRegistry
 }
 
 func canonicalCacheUUID(s string) string {
@@ -144,7 +143,9 @@ func cachePolicyForDir(dir string) (cachePolicy, error) {
 			return cachePolicy{}, fmt.Errorf("dyld shared cache UUID %s: %w", id, err)
 		}
 		if kind == cachePolicyLegacy {
-			if err := validatePatchMappingsFile(path, p); err != nil {
+			// D27: legacy patches live in the subcaches of the split cache; check each
+			// target maps into the cache set (main + subcaches), not the main file alone.
+			if err := validatePatchMappingsDir(dir, p); err != nil {
 				return cachePolicy{}, fmt.Errorf("dyld shared cache UUID %s: %w", id, err)
 			}
 			return cachePolicy{kind: cachePolicyLegacy, mainUUID: id, patches: p}, nil
@@ -167,11 +168,14 @@ func cachePolicyForDir(dir string) (cachePolicy, error) {
 		}
 		return cachePolicy{kind: cachePolicyStrict, mainUUID: id, patches: p}, nil
 	}
-	if ev, ok := noPatchCacheEvidence[id]; ok {
-		if strings.TrimSpace(ev) == "" {
-			return cachePolicy{}, fmt.Errorf("dyld shared cache UUID %s: no-patch registration lacks evidence", id)
+	if reg, ok := verifiedNoPatchCaches[id]; ok {
+		if err := validateVerifiedNoPatchShape(reg, id); err != nil {
+			return cachePolicy{}, fmt.Errorf("dyld shared cache UUID %s: invalid verified no-patch registration: %w", id, err)
 		}
-		return cachePolicy{kind: cachePolicyNoPatch, mainUUID: id, evidence: ev}, nil
+		if reg.TargetMode == relocatedTargetMode {
+			return cachePolicy{kind: cachePolicyRelocatedNoCodePatch, mainUUID: id, noPatch: reg}, nil
+		}
+		return cachePolicy{kind: cachePolicyNoPatch, mainUUID: id, noPatch: reg}, nil
 	}
 	return cachePolicy{}, fmt.Errorf("dyld shared cache UUID %s is not registered: refusing Apple cache code patches (fail-closed)", id)
 }

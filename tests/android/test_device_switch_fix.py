@@ -56,16 +56,18 @@ def test_kernel_off_main_thread_guard():
     body = method_body(kernel, "static synchronized boolean switchTo(Context c, Device d, java.util.function.BooleanSupplier cancelled)")
     assert "Looper.myLooper() == android.os.Looper.getMainLooper()" in body
     assert "must run off the main thread" in body
-    assert "cancelled.getAsBoolean()" in body
-    assert "DeviceSwitchFlow.run(port, target, cancelled, PANEL_GONE_MS, backend)" in body
-    assert "Device.select(c, t)" in body, "Device.select must remain the commit step in the backend"
-    assert "return DeviceSwitchFlow.run(port, target, cancelled, PANEL_GONE_MS, backend);" in body, \
-        "Kernel must return the tested flow result"
-    assert "PanelProbe.answers" not in kernel and "if (!answers) continue" not in kernel
-    assert "PanelProbe.probe(p, PanelProbe.POWER, cancel)" in body
-    probe = method_body(kernel, "private static boolean panelAnswers()")
-    assert "PanelProbe.probe(panelPort) == PanelProbeResult.RESPONDED" in probe
-    assert "Socket" not in probe and "connect(" not in probe, "blocking socket code stays in PanelProbe"
+    assert "firmwareSwitchGate.beginSwitch()" in body and "firmwareSwitchGate.endSwitch()" in body
+    assert "switchLocked(c, target, cancelled)" in body
+    locked = method_body(kernel, "private static boolean switchLocked(")
+    assert "DeviceSwitchFlow.run(panelPort, target, cancelled, GUEST_EXIT_MS, backend)" in locked
+    assert "Kernel.oldGuestExited(old)" in locked and "Device.select(c, t)" in locked
+    assert "PanelProbe.probe(p, PanelProbe.POWER, cancel)" in locked
+    assert "plan.alreadyRunning = () -> false" in kernel
+    setup = read("SetupActivity.java")
+    assert "deviceRows()" in method_body(setup, "private void welcome()")
+    assert "deviceRows()" in method_body(setup, "private void firmware()")
+    main = read("MainActivity.java")
+    assert "Setup.needed(this)" in main and "SetupActivity.OPEN_FIRMWARE" in main
 
 
 def test_panel_probe_is_bounded_and_pure_java():
@@ -92,11 +94,11 @@ def test_panel_probe_is_bounded_and_pure_java():
     assert "static final int POWER = 0x57504449;" in link and "POWER = 0x57504449;" in probe, \
         "PanelProbe.POWER must equal PanelLink.POWER (IDPW)"
     body = method_body(flow, "static boolean run(int port, Device target, BooleanSupplier cancelled,")
-    gate = body.index("if (!probe.allowsDeviceSwitch())")
     stop = body.index("backend.stopOldGuest()")
+    gate = body.index("while (!backend.oldGuestExited())")
     select = body.index("backend.select(target)")
-    assert gate < stop < select, "probe gate must precede stopOldGuest and Device.select"
-    assert "throw new PanelProbeException(probe)" in body
+    assert stop < gate < select, "exit gate must be after stop and before select"
+    assert "probe.allowsDeviceSwitch()" not in body
     assert "if (isCancelled(cancelled)) return false;" in body
     assert "POLL_MS = 50" in flow
 

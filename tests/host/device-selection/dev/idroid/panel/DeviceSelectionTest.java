@@ -39,6 +39,8 @@ public final class DeviceSelectionTest {
         check(d93.members[0].endsWith("DeviceTree.d93ap.im4p") && d93.sizes[0] == 64653L, "D93 DeviceTree member");
         check(d93.members[1].equals("043-19349-102.dmg.aea") && d93.sizes[1] == 1677721600L, "D93 cryptex member");
         check(d93.members[2].equals("043-19259-102.dmg.aea") && d93.sizes[2] == 7180648448L, "D93 system member");
+        check(d93.members[3].equals("043-18719-102.dmg.aea") && d93.sizes[3] == 239075328L, "D93 ExclaveOS member");
+        check(d93.downloadTotal() == 64653L + 1677721600L + 7180648448L + 239075328L, "D93 download total");
         check(d93.panelWidth == 1206 && d93.aspect == 1206f / 2622f, "D93 display shape");
         for (String m : d93.members) check(!m.contains("d27") && !m.contains("D27"), "D93 member reused D27 name");
         for (String m : Device.IOS18.members) check(!m.contains("d93"), "D27 member reused D93 name");

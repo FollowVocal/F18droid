@@ -78,10 +78,10 @@ final class GuestFiles {
         return cmd;
     }
 
-    /** `fwprep verify -root ROOT -device MODEL`: structural check of the root's version state. */
+    /** `fwprep verify -root ROOT -device MODEL -exclaveos`: structural + D93 ExclaveOS asset check at boot. */
     static java.util.List<String> verifyCommand(Context c, File root) {
         return new java.util.ArrayList<>(Arrays.asList(
-                fwprepBinary(c).getPath(), "verify", "-root", root.getPath(), "-device", Device.current(c).model));
+                fwprepBinary(c).getPath(), "verify", "-root", root.getPath(), "-device", Device.current(c).model, "-exclaveos"));
     }
 
     /** Camera preparation (best effort): may rewrite the registry's camera services. */

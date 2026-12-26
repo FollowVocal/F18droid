@@ -667,36 +667,6 @@ func TestStrictSubcachePolicyFailClosed(t *testing.T) {
 		_ = pB
 		_ = pC
 	})
-	t.Run("explicit no-patch registration requires evidence and skips writes", func(t *testing.T) {
-		f := newSynthCache(t)
-		_, _, _ = f.seedCandidates()
-		before := allFileSHAs(t, f.dir)
-		noPatchCacheEvidence[synthMainUUID] = ""
-		err := patchCache(f.dir)
-		delete(noPatchCacheEvidence, synthMainUUID)
-		if err == nil || !strings.Contains(err.Error(), "lacks evidence") {
-			t.Fatalf("empty no-patch evidence accepted: %v", err)
-		}
-		noPatchCacheEvidence[synthMainUUID] = "HOST-TESTS: synthetic no-patch evidence"
-		err = patchCache(f.dir)
-		delete(noPatchCacheEvidence, synthMainUUID)
-		if err != nil {
-			t.Fatalf("explicit no-patch cache failed: %v", err)
-		}
-		assertSHAsEqual(t, before, allFileSHAs(t, f.dir))
-	})
-	t.Run("explicit no-patch registration still validates topology", func(t *testing.T) {
-		f := newSynthCache(t)
-		if err := os.Remove(f.subPath(1)); err != nil {
-			t.Fatal(err)
-		}
-		noPatchCacheEvidence[synthMainUUID] = "HOST-TESTS: synthetic no-patch evidence"
-		err := patchCache(f.dir)
-		delete(noPatchCacheEvidence, synthMainUUID)
-		if err == nil || !strings.Contains(err.Error(), "subcache") {
-			t.Fatalf("malformed no-patch cache accepted: %v", err)
-		}
-	})
 	t.Run("strict policy dispatches through patchCache", func(t *testing.T) {
 		f := newSynthCache(t)
 		pA, pB, pC := f.seedCandidates()
@@ -729,16 +699,26 @@ func TestStrictSubcachePolicyFailClosed(t *testing.T) {
 		_ = pB
 		_ = pC
 	})
-	t.Run("D93 main UUID is not registered in production policies", func(t *testing.T) {
+	t.Run("D93 is registered only as the separate Verified No-Patch class", func(t *testing.T) {
 		const d93 = "62a1b003b9c43550a2ba6f731b533441"
 		if _, ok := subcachePatchesByCache[d93]; ok {
-			t.Fatal("D93 strict patch policy must remain unregistered/BLOCKED")
-		}
-		if _, ok := noPatchCacheEvidence[d93]; ok {
-			t.Fatal("D93 must not be registered as no-patch without explicit approval")
+			t.Fatal("D93 must not be a strict patch policy")
 		}
 		if _, ok := patchesByCache[d93]; ok {
 			t.Fatal("D93 must not be in legacy patchesByCache")
+		}
+		reg, ok := verifiedNoPatchCaches[d93]
+		if !ok || reg == nil {
+			t.Fatal("D93 Verified No-Patch registration is missing")
+		}
+		if err := validateVerifiedNoPatchShape(reg, d93); err != nil {
+			t.Fatalf("D93 Verified No-Patch registration shape invalid: %v", err)
+		}
+		if reg.Policy != verifiedNoPatchPolicyName || reg.SubcacheCount != 66 || len(reg.Files) != 67 {
+			t.Fatalf("D93 registration summary changed: policy=%q subcaches=%d files=%d", reg.Policy, reg.SubcacheCount, len(reg.Files))
+		}
+		if len(subcachePatchesByCache) != 0 {
+			t.Fatalf("strict patch policy must stay empty, got %d entries", len(subcachePatchesByCache))
 		}
 	})
 }

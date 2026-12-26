@@ -24,7 +24,6 @@ public final class DeviceSwitchTest {
     public static void main(String[] args) throws Exception {
         testBackgroundSuccess();
         testSocketTimeoutBounded();
-        testPanelNoResponseFailsWithoutPersist();
         testConnectionRefusedIsExplicitFailure();
         testRapidClicksSingleFlight();
         testCancelBeforeStart();
@@ -65,30 +64,6 @@ public final class DeviceSwitchTest {
             long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
             check(r == PanelProbeResult.TIMEOUT, "silent panel must return TIMEOUT");
             check(ms >= PanelProbe.READ_TIMEOUT_MS - 100 && ms < 2500, "bounded read timeout, took " + ms);
-        }
-    }
-
-    private static void testPanelNoResponseFailsWithoutPersist() throws Exception {
-        try (PanelTestServer server = new PanelTestServer(PanelTestServer.Mode.SILENT)) {
-            ExecutorService worker = Executors.newSingleThreadExecutor();
-            CountDownLatch done = new CountDownLatch(1);
-            AtomicReference<DeviceSwitchCoordinator.Outcome<String>> result = new AtomicReference<>();
-            AtomicBoolean persisted = new AtomicBoolean();
-            DeviceSwitchCoordinator<String> c = new DeviceSwitchCoordinator<>(worker, Runnable::run,
-                    (target, cancel) -> {
-                        PanelProbeResult r = PanelProbe.probe(server.port(), cancel::isCancelled);
-                        if (r != PanelProbeResult.RESPONDED && r != PanelProbeResult.PEER_DISCONNECTED) {
-                            throw new PanelProbeException(r);
-                        }
-                        persisted.set(true);
-                        return true;
-                    });
-            c.submit("D93", o -> { result.set(o); done.countDown(); });
-            check(done.await(5, TimeUnit.SECONDS), "no-response switch finishes");
-            check(!result.get().ok && !result.get().cancelled, "silent panel is failure, not success");
-            check(result.get().probeResult == PanelProbeResult.TIMEOUT, "outcome keeps TIMEOUT");
-            check(!persisted.get(), "unresponsive panel must not persist target");
-            worker.shutdownNow();
         }
     }
 

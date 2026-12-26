@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "../../kernel/display_socket.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -694,22 +695,20 @@ static void pin_to_perf_cores(void) {
 }
 
 static void* listen_main(void* arg) {
-  (void)arg;
+  struct sockaddr_un sa;
+  const socklen_t length = display_socket_address(arg, &sa);
+  free(arg);
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
   hint_init_for_tid((int32_t)syscall(SYS_gettid));
   pthread_mutex_unlock(&g_lock);
-  struct sockaddr_un sa = {0};
-  sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
-  int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
+  int ls = length ? socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) : -1;
+  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, length) != 0 ||
       listen(ls, 1) != 0) {
     LOGI("display link: cannot listen: %s", strerror(errno));
     if (ls >= 0) close(ls);
-    return NULL;
+    goto ended;
   }
   for (;;) {
     int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
@@ -717,15 +716,28 @@ static void* listen_main(void* arg) {
       if (errno == EINTR) continue;
       break;
     }
+#ifdef __linux__
+    struct ucred peer;
+    socklen_t peer_length = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_length) != 0
+        || peer_length != sizeof(peer) || peer.uid != getuid()) {
+      close(fd);
+      continue;
+    }
+#endif
     serve(fd);
   }
   close(ls);
+ended:
+  pthread_mutex_lock(&g_lock);
+  g_started = 0;
+  pthread_mutex_unlock(&g_lock);
   return NULL;
 }
 
 // The surface the layer lies on (null: none), from the panel's view.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
-                                                                   jobject parent) {
+                                                                   jobject parent, jstring socket_name) {
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
   if (g_on_frame_size == NULL) {
@@ -836,15 +848,29 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   }
   pace(0, 0, 0);
   send_showing();
-  if (!g_started) {
-    g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
-    g_started = 1;
-    pthread_t t;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
-    pthread_attr_destroy(&attr);
+  if (!g_started && surface && socket_name) {
+    const char* name = (*env)->GetStringUTFChars(env, socket_name, NULL);
+    if (name) {
+      struct sockaddr_un address;
+      char* listener_name = display_socket_address(name, &address) ? strdup(name) : NULL;
+      (*env)->ReleaseStringUTFChars(env, socket_name, name);
+      if (listener_name) {
+        g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
+        pthread_t t;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int err = pthread_create(&t, &attr, listen_main, listener_name);
+        pthread_attr_destroy(&attr);
+        if (err == 0) g_started = 1;
+        else {
+          LOGI("display link: cannot start listener: %s", strerror(err));
+          free(listener_name);
+        }
+      } else {
+        LOGI("display link: missing or invalid app socket name");
+      }
+    }
   }
   pthread_mutex_unlock(&g_lock);
 }

@@ -142,7 +142,8 @@ final class Gpu {
                 cmd.add(attemptSocket);
                 long from = log.length();
                 try {
-                    Process p = launch(cmd, dir, log, a.small, diag);
+                    Process p = launch(cmd, dir, log, a.small, diag,
+                            DisplaySocketName.forApp(c.getPackageName(), android.os.Process.myUid()));
                     if (listens(p, log, from, attemptSocket)) {
                         Log.i(TAG, "the GPU's host is up (" + attemptName(a)
                                 + (restricted ? ", for selected services" : "") + ")");
@@ -246,7 +247,7 @@ final class Gpu {
                 Collections.addAll(cmd, "-v", probeSocket);
                 long from = log.length();
                 try {
-                    Process p = launch(cmd, dir, log, a.small, diag);
+                    Process p = launch(cmd, dir, log, a.small, diag, null);
                     boolean up = listens(p, log, from, probeSocket);
                     boolean ended = end(p);
                     if (!ended) stuck[0] = true;
@@ -409,13 +410,16 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small, boolean diag) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small, boolean diag,
+                                  String displaySocket) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
                 .directory(dir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
+        b.environment().remove(DisplaySocketName.ENV);
+        if (displaySocket != null) b.environment().put(DisplaySocketName.ENV, displaySocket);
         b.environment().put("HOME", dir.getPath());
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());

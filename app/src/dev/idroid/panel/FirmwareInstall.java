@@ -53,7 +53,7 @@ final class FirmwareInstall {
         volatile String error;
     }
 
-    static final Status status = new Status();
+    static volatile Status status = new Status();
 
     private final Context context;
     private final Uri local;
@@ -121,6 +121,8 @@ final class FirmwareInstall {
                     "-device", device.model)
                     .directory(home)
                     .redirectError(new File(home, "fwprep.log"));
+            // Keep the D93 download available for verification and a non-destructive retry.
+            if (device == Device.IPHONE16PRO) b.command().add("-keep");
             if (fd != null) {
                 try { Os.lseek(fd.getFileDescriptor(), 0, OsConstants.SEEK_SET); }
                 catch (android.system.ErrnoException e) { throw new IOException("Select a local, seekable IPSW file", e); }

@@ -713,39 +713,87 @@ func cachePatchesForDir(dir string) ([]codePatch, error) {
 	}
 }
 
-// validatePatchMappingsFile rejects a selected patch whose target address is not inside
-// any mapping of the main cache file. Small header-only fixtures are left to skip.
-func validatePatchMappingsFile(path string, patches []codePatch) error {
-	f, err := os.Open(path)
+// validatePatchMappingsDir rejects a selected legacy (D27) patch whose target address is
+// not inside any mapping of the cache set in dir: the main file and its subcaches
+// (dyld_shared_cache_arm64e.*). D27 22G100 is a split cache: its main file carries only the
+// header mapping (0x180000000..0x180084000) and its three legacy patches live in
+// subcaches .01 (0x18476B7C4, 0x18488CFE4) and .21 (0x1C42A7314). Validating against the
+// main file alone, as R118-B did (7256c399c), refused every real D27 cache. Small
+// header-only fixtures are left to skip, and so are subcache files without a readable
+// dyld header; applyCodePatches still refuses a malformed file it reaches.
+func validatePatchMappingsDir(dir string, patches []codePatch) error {
+	paths := []string{filepath.Join(dir, strictMainCacheName)}
+	subs, err := filepath.Glob(filepath.Join(dir, strictMainCacheName+".*"))
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
+	sort.Strings(subs)
+	for _, s := range subs {
+		if discardCacheFile(filepath.Base(s)) {
+			continue
+		}
+		paths = append(paths, s)
 	}
-	if info.Size() < 0x200 {
-		return nil
-	}
-	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
-	if err != nil {
-		return err
-	}
-	defer syscall.Munmap(b)
-	maps, err := plainMappings(b)
-	if err != nil {
-		return err
-	}
+	var pending []codePatch
 	for _, p := range patches {
 		if p.cpuSubcache != "" {
 			continue
 		}
-		if !patchInMappings(p, maps, len(b)) {
-			return fmt.Errorf("patch at %#x does not map into the cache (wrong mapping)", p.addr)
+		pending = append(pending, p)
+	}
+	for _, path := range paths {
+		if len(pending) == 0 {
+			break
 		}
+		located, maps, fileLen, err := cacheMappings(path)
+		if err != nil {
+			return err
+		}
+		if !located {
+			continue
+		}
+		left := pending[:0]
+		for _, p := range pending {
+			if !patchInMappings(p, maps, fileLen) {
+				left = append(left, p)
+			}
+		}
+		pending = left
+	}
+	if len(pending) > 0 {
+		return fmt.Errorf("patch at %#x does not map into the cache (wrong mapping)", pending[0].addr)
 	}
 	return nil
+}
+
+// cacheMappings returns the plain mappings of one cache file. Small header-only files and
+// files whose header is not a dyld cache report located=false.
+func cacheMappings(path string) (located bool, maps []mapping, fileLen int, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, nil, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, nil, 0, err
+	}
+	if info.Size() < 0x200 {
+		return false, nil, 0, nil
+	}
+	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+	if err != nil {
+		return false, nil, 0, err
+	}
+	defer syscall.Munmap(b)
+	if !bytes.HasPrefix(b[:7], []byte("dyld_v1")) {
+		return false, nil, 0, nil
+	}
+	maps, err = plainMappings(b)
+	if err != nil {
+		return false, nil, 0, err
+	}
+	return true, maps, len(b), nil
 }
 
 func patchInMappings(p codePatch, maps []mapping, fileLen int) bool {
@@ -872,23 +920,15 @@ func checkCPUCode(path string, p codePatch) error {
 
 var activePatches = codePatches
 
-// applyCodePatches makes the code patches in b. The patches that are not made already
-// are all checked before any is made: one that does not fit (a cache they were not made
-// for) leaves the cache as it was, and the words of the ones before it as the firmware's -
-// made half way, they would look made already on the next run.
+// applyCodePatches makes the code patches in b. A patch applies to the file whose mapping
+// holds its address and is skipped in every other file of the set: D27's three legacy
+// patches live in subcaches .01 and .21, never in the main file. Coverage of every
+// selected patch is checked once for the whole cache set by validatePatchMappingsDir.
+// The patches that are not made already are all checked before any is made: one that
+// does not fit (a cache they were not made for) leaves the cache as it was, and the
+// words of the ones before it as the firmware's - made half way, they would look made
+// already on the next run.
 func applyCodePatches(b []byte) (int, error) {
-	return applyCodePatchesMode(b, false)
-}
-
-// applyCodePatchesMain is applyCodePatches for the main cache file: a selected patch whose
-// address is not in any mapping is rejected (wrong mapping) instead of silently skipped.
-// Subcaches legitimately lack the main cache's addresses, so they keep skipping patches
-// that do not belong to them.
-func applyCodePatchesMain(b []byte) (int, error) {
-	return applyCodePatchesMode(b, true)
-}
-
-func applyCodePatchesMode(b []byte, strictMappings bool) (int, error) {
 	maps, err := plainMappings(b)
 	if err != nil {
 		return 0, err
@@ -904,7 +944,6 @@ func applyCodePatchesMode(b []byte, strictMappings bool) (int, error) {
 		if p.cpuSubcache != "" {
 			continue
 		}
-		locatedPatch := false
 		for _, m := range maps {
 			if p.addr < m.addr || p.addr >= m.addr+m.size {
 				continue
@@ -913,7 +952,6 @@ func applyCodePatchesMode(b []byte, strictMappings bool) (int, error) {
 			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
 				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
-			locatedPatch = true
 			same := true
 			for i, w := range p.words {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
@@ -931,9 +969,6 @@ func applyCodePatchesMode(b []byte, strictMappings bool) (int, error) {
 			}
 			done++
 			break
-		}
-		if !locatedPatch && strictMappings {
-			return 0, fmt.Errorf("patch at %#x does not map into the cache (wrong mapping)", p.addr)
 		}
 	}
 	for _, l := range todo {
@@ -1016,6 +1051,14 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		return err
 	}
 	policy := activePolicy
+	// Verified No-Patch is a separate C-class policy: verify the complete registration
+	// and return without slide rewrites, code patches, symbol removal or metadata writes.
+	if policy.kind == cachePolicyNoPatch {
+		return verifyNoPatchPolicy(dir, policy.noPatch, nil)
+	}
+	if policy.kind == cachePolicyRelocatedNoCodePatch {
+		return prepareRelocatedNoCodePatch(dir, policy.noPatch, progress)
+	}
 	// Strict subcache patches run as one transaction after every file's generic
 	// preparation; legacy D27 keeps applying its patches inside prepareCacheFile.
 	workerPatch := policy.kind == cachePolicyLegacy || policy.kind == cachePolicyNone
@@ -1071,10 +1114,6 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		if err := applyStrictSubcacheTransaction(dir, policy.mainUUID, policy.patches, cacheFileSystem); err != nil {
 			return err
 		}
-	case cachePolicyNoPatch:
-		if _, err := parseStrictTopology(dir, policy.mainUUID, cacheFileSystem); err != nil {
-			return err
-		}
 	}
 	return finishCachePatches(dir)
 }
@@ -1110,11 +1149,9 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 			}
 		}
 		if patch {
-			if filepath.Base(path) == "dyld_shared_cache_arm64e" {
-				_, err = applyCodePatchesMain(b)
-			} else {
-				_, err = applyCodePatches(b)
-			}
+			// Legacy D27 patches live in subcaches (.01/.21); every file of the set skips
+			// the patches that do not map into it (validatePatchMappingsDir checked the set).
+			_, err = applyCodePatches(b)
 		}
 		return err
 	})
@@ -1156,7 +1193,11 @@ func mapFile(path string, fn func(b []byte) error) error {
 }
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
-func patchCache(dir string) error {
+func patchCache(dir string) error { return patchCacheWithContext(dir, nil) }
+
+// patchCacheWithContext is patchCache with the install profile/firmware provenance, so a
+// Verified No-Patch registration is also checked against the device being installed.
+func patchCacheWithContext(dir string, ctx *noPatchInstallContext) error {
 	if err := recoverStrictSubcacheTransaction(dir, cacheFileSystem); err != nil {
 		return err
 	}
@@ -1164,14 +1205,20 @@ func patchCache(dir string) error {
 		return err
 	}
 	policy := activePolicy
+	if policy.kind == cachePolicyNoPatch {
+		return verifyNoPatchPolicy(dir, policy.noPatch, ctx)
+	}
+	if policy.kind == cachePolicyRelocatedNoCodePatch {
+		if ctx != nil {
+			if err := validateVerifiedNoPatchContext(policy.noPatch, *ctx); err != nil {
+				return err
+			}
+		}
+		return prepareRelocatedNoCodePatch(dir, policy.noPatch, nil)
+	}
 	switch policy.kind {
 	case cachePolicyStrict:
 		if err := applyStrictSubcacheTransaction(dir, policy.mainUUID, policy.patches, cacheFileSystem); err != nil {
-			return err
-		}
-		return finishCachePatches(dir)
-	case cachePolicyNoPatch:
-		if _, err := parseStrictTopology(dir, policy.mainUUID, cacheFileSystem); err != nil {
 			return err
 		}
 		return finishCachePatches(dir)
@@ -1188,10 +1235,6 @@ func patchCache(dir string) error {
 		if err := mapFile(p, func(b []byte) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
-			}
-			if filepath.Base(p) == "dyld_shared_cache_arm64e" {
-				_, err := applyCodePatchesMain(b)
-				return err
 			}
 			_, err := applyCodePatches(b)
 			return err

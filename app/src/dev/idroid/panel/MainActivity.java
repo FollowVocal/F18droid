@@ -54,13 +54,20 @@ public final class MainActivity extends Activity {
         applyImmersiveMode();
     };
 
+    static void openSelectedDevice(android.content.Context c, boolean download) {
+        c.startActivity(new android.content.Intent(c, MainActivity.class)
+                .putExtra(SetupActivity.OPEN_FIRMWARE, download)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         Ui.applyTheme(this);
         Ui.applyIcon(this);
         super.onCreate(savedInstanceState);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
-            startActivity(new android.content.Intent(this, SetupActivity.class));
+            startActivity(new android.content.Intent(this, SetupActivity.class)
+                    .putExtra(SetupActivity.OPEN_FIRMWARE, getIntent().getBooleanExtra(SetupActivity.OPEN_FIRMWARE, false)));
             finish();
             return;
         }
@@ -700,6 +707,7 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        final Device requested = Device.current(app);
         final PanelLink startLink = link;
         // Seed the phone's ringer position before starting the boot thread so
         // PanelLink's connect handshake never sends its default (ring=true) ahead
@@ -707,43 +715,49 @@ public final class MainActivity extends Activity {
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         final AudioLink startSound = new AudioLink();
         sound = startSound;
-        new Thread(() -> {  // (it looks for a running system over the network first)
+        new Thread(() -> {
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            Kernel.State state = Kernel.boot(app);
-            BootStats current = Kernel.stats;
-            panel.observe(startLink, current, previous != current);
-            int port = Kernel.panelPort;
-            if (state != Kernel.State.FAILED && port > 0) {
-                startLink.start(port);
-                startSound.start(port + 1);
-            }
-            if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
-            if (state == Kernel.State.FAILED) {
-                String failure = Kernel.lastFailure();
-                String detail = failure != null && !failure.isEmpty()
-                        ? failure + "\n" + app.getString(R.string.status_retry_hint)
-                        : app.getString(R.string.status_failed_detail);
-                if (detail.length() > 300) detail = detail.substring(0, 299) + "…";
-                panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(), detail);
-            }
-            else if (first) {
-                panel.clearFailure();  // a first boot on its way is not the failure the last one left
-                panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
-            }
-            else if (Kernel.started())
-                panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
-            if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
-            else BackgroundService.stop();
-            if (state == Kernel.State.RUNNING) {
-                // R117.7: boot has prepared (or removed) the MicLink FIFOs; start capture only
-                // if the panel is already foreground and focused.
-                runOnUiThread(() -> {
+            Kernel.State state = Kernel.boot(app, requested);
+            if (requested != Device.current(app) || isFinishing() || isDestroyed()) return;
+            int boot = Kernel.generation();
+            int expectedPort = Kernel.panelPort;
+            int port = state == Kernel.State.RUNNING ? Kernel.awaitPanelPort(boot) : 0;
+            boolean panelUnavailable = state == Kernel.State.RUNNING && expectedPort > 0 && port == 0;
+            runOnUiThread(() -> {
+                if (sound != startSound || boot != Kernel.generation() || requested != Device.current(app) || isFinishing() || isDestroyed()) return;
+                BootStats current = Kernel.stats;
+                panel.observe(startLink, current, previous != current);
+                if (port > 0) {
+                    startLink.start(port);
+                    startSound.start(port + 1);
+                }
+                if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
+                if (state == Kernel.State.FAILED || panelUnavailable) {
+                    String failure = panelUnavailable ? "Panel listener did not bind: " + expectedPort
+                            : Kernel.lastFailure();
+                    String detail = failure != null && !failure.isEmpty()
+                            ? failure + "\n" + app.getString(R.string.status_retry_hint)
+                            : app.getString(R.string.status_failed_detail);
+                    if (detail.length() > 300) detail = detail.substring(0, 299) + "…";
+                    panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(), detail);
+                }
+                else if (first) {
+                    panel.clearFailure();  // a first boot on its way is not the failure the last one left
+                    panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+                }
+                else if (Kernel.started())
+                    panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
+                if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
+                else BackgroundService.stop();
+                if (state == Kernel.State.RUNNING) {
+                    // R117.7: boot has prepared (or removed) the MicLink FIFOs; start capture only
+                    // if the panel is already foreground and focused.
                     if (mic != null && resumed && hasWindowFocus() && !isInPictureInPictureMode())
                         mic.focus(true);
-                });
-                if (Kernel.started()) watchBoot(app);
-            }
+                    if (Kernel.started()) watchBoot(app);
+                }
+            });
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this, startSound::outputLatencyMs);
@@ -876,6 +890,7 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        sound = null;
         // Release any finger still on the panel while the link is alive, then stop it.
         panel.cancelTouches();
         link.stop();
