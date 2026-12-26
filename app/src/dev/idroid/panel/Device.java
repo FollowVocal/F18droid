@@ -8,6 +8,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Supported iOS 18.6.2 (22G100) targets: iPhone 14 (iPhone14,7 / D27, the default) and
@@ -220,6 +221,8 @@ enum Device {
     }
 
     private static volatile Device current;
+    /** Counts Device.select calls so host/device switch-safety tests prove failures never commit. */
+    static final AtomicInteger SELECT_CALLS = new AtomicInteger();
 
     /**
      * The device the app is now. No saved selection (or no Context, as in host EXIF tests)
@@ -249,6 +252,7 @@ enum Device {
 
     /** Keeps the chosen profile name for scripts and fwprep; only listed targets are accepted. */
     static void select(Context c, Device d) {
+        SELECT_CALLS.incrementAndGet();
         if (c == null) throw new IllegalArgumentException("missing context for device selection");
         Device picked = forModel(d == null ? null : d.model);
         if (picked == null) throw new IllegalArgumentException("unknown device: " + d);

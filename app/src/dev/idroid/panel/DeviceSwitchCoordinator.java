@@ -47,12 +47,19 @@ final class DeviceSwitchCoordinator<T> {
         final boolean ok;
         final boolean cancelled;
         final String error;
+        /** Typed panel probe failure for a pre-commit refusal, null for other outcomes. */
+        final PanelProbeResult probeResult;
 
         Outcome(T target, boolean ok, boolean cancelled, String error) {
+            this(target, ok, cancelled, error, null);
+        }
+
+        Outcome(T target, boolean ok, boolean cancelled, String error, PanelProbeResult probeResult) {
             this.target = target;
             this.ok = ok;
             this.cancelled = cancelled;
             this.error = error;
+            this.probeResult = probeResult;
         }
     }
 
@@ -100,7 +107,9 @@ final class DeviceSwitchCoordinator<T> {
             } catch (Exception e) {
                 String message = e.getMessage();
                 if (message == null || message.isEmpty()) message = e.getClass().getSimpleName();
-                outcome = new Outcome<>(target, false, false, message);
+                PanelProbeResult probe = e instanceof PanelProbeException
+                        ? ((PanelProbeException) e).result : null;
+                outcome = new Outcome<>(target, false, false, message, probe);
             }
         }
         active.compareAndSet(cancellation, null);

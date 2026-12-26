@@ -506,16 +506,30 @@ public final class SettingsActivity extends Activity {
         boolean submitted = deviceSwitch.submit(d, outcome -> {
             switchingDevice = false;
             if (isFinishing() || isDestroyed()) return;
-            if (!outcome.ok) {
-                if (!outcome.cancelled) {
-                    android.widget.Toast.makeText(this,
-                            getString(R.string.settings_device_switch_failed, String.valueOf(outcome.error)),
-                            android.widget.Toast.LENGTH_LONG).show();
-                }
-            }
+            if (!outcome.ok && !outcome.cancelled) reportSwitchFailure(outcome);
             render();
         });
         if (!submitted) switchingDevice = false;
+    }
+
+    /** One toast for one failed switch, chosen from the typed panel probe result. */
+    private void reportSwitchFailure(DeviceSwitchCoordinator.Outcome<Device> outcome) {
+        PanelProbeResult probe = outcome.probeResult;
+        if (probe == PanelProbeResult.CANCELLED) return;
+        final int message;
+        if (probe == PanelProbeResult.TIMEOUT) {
+            message = R.string.settings_device_switch_failed_panel_timeout;
+        } else if (probe == PanelProbeResult.PROTOCOL_ERROR) {
+            message = R.string.settings_device_switch_failed_panel_protocol;
+        } else if (probe == PanelProbeResult.CONNECTION_REFUSED || probe == PanelProbeResult.IO_ERROR) {
+            message = R.string.settings_device_switch_failed_panel_connection;
+        } else {
+            android.widget.Toast.makeText(this,
+                    getString(R.string.settings_device_switch_failed, String.valueOf(outcome.error)),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
     }
 
     /**

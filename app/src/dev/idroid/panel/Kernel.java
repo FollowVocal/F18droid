@@ -718,8 +718,16 @@ final class Kernel {
      * the switch ran) waits and then starts the new device, never the old one again, and
      * never takes the old one's last moments for the new one running.
      */
-    static synchronized void switchTo(Context c, Device d) {
-        switchTo(c, d, null);
+    static synchronized boolean switchTo(Context c, Device d) {
+        try {
+            return switchTo(c, d, null);
+        } catch (PanelProbeException e) {
+            // Internal callers (deleteSystem, restartPhone) must not die with an uncaught
+            // exception on their worker thread; they see the switch did not happen.
+            Log.w(TAG, "device switch refused: " + e.getMessage()
+                    + (d == null ? "" : " target=" + d.model));
+            return false;
+        }
     }
 
     /**
@@ -728,12 +736,19 @@ final class Kernel {
      * The panel probe performs a blocking Socket.connect/read, which Android rejects with
      * NetworkOnMainThreadException on the main thread, so that misuse fails fast here.
      *
-     * @param cancelled checked only before the old guest is stopped; once killAll begins the
+     * <p>R118-C-FIX-03: the old panel is probed BEFORE anything is stopped. Only an explicit
+     * RESPONDED or a clean PEER_DISCONNECTED allows the switch to continue; TIMEOUT,
+     * PROTOCOL_ERROR, CONNECTION_REFUSED, IO_ERROR and CANCELLED stop here with
+     * Device.current/files/device untouched and Device.select never called.
+     *
+     * @param cancelled checked before the old guest is stopped; once killAll begins the
      *                  switch is committed and always finishes persisting the selection so
      *                  files/device and the stopped/running guest never disagree.
      * @return true when the target was persisted, false when cancelled before committing.
+     * @throws PanelProbeException when the panel probe did not permit the switch.
      */
-    static synchronized boolean switchTo(Context c, Device d, java.util.function.BooleanSupplier cancelled) {
+    static synchronized boolean switchTo(Context c, Device d, java.util.function.BooleanSupplier cancelled)
+            throws PanelProbeException {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
             throw new IllegalStateException("Kernel.switchTo must run off the main thread");
         if (c == null) throw new IllegalArgumentException("missing context for device switch");
@@ -741,20 +756,35 @@ final class Kernel {
         if (target == null) throw new IllegalArgumentException("unknown device: " + d);
         if (cancelled != null && cancelled.getAsBoolean()) return false;
         if (process == null) panelPort = savedPort(c);
-        BackgroundService.stop();
-        ExitReport.finish();
-        killAll(home(c));
-        stats = null;
-        process = null;
+        final int port = panelPort;
+        DeviceSwitchFlow.Backend backend = new DeviceSwitchFlow.Backend() {
+            @Override public PanelProbeResult probe(int p, java.util.function.BooleanSupplier cancel) {
+                PanelProbeResult result = PanelProbe.probe(p, PanelProbe.POWER, cancel);
+                Log.i(TAG, "panel probe before device switch to " + target.model + ": " + result);
+                return result;
+            }
+            @Override public void stopOldGuest() {
+                BackgroundService.stop();
+                ExitReport.finish();
+                killAll(home(c));
+                stats = null;
+                process = null;
+            }
+            @Override public boolean panelStillServing() {
+                PanelProbeResult result = PanelProbe.probe(port);
+                if (result != PanelProbeResult.RESPONDED) {
+                    Log.i(TAG, "old panel link " + result + " after stopping; persisting " + target.model);
+                }
+                return result == PanelProbeResult.RESPONDED;
+            }
+            @Override public long uptimeMillis() { return android.os.SystemClock.uptimeMillis(); }
+            @Override public void sleep(long millis) { android.os.SystemClock.sleep(millis); }
+            @Override public void select(Device t) { Device.select(c, t); }
+            @Override public boolean currentIs(Device t) { return Device.current(c) == t; }
+        };
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
-        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline) {
-            if (cancelled != null && cancelled.getAsBoolean()) break;  // committed: persist now
-            android.os.SystemClock.sleep(50);
-        }
-        Device.select(c, target);
-        return Device.current(c) == target;
+        return DeviceSwitchFlow.run(port, target, cancelled, PANEL_GONE_MS, backend);
     }
 
     /** Where a deleted system goes until it is all deleted (deleteSystem, finishDeleting). */
@@ -770,7 +800,7 @@ final class Kernel {
      * firmware; finishDeleting then frees the storage. Returns whether all of it moved.
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
-        if (d == Device.current(c)) switchTo(c, d);
+        if (d == Device.current(c) && !switchTo(c, d)) return false;
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
         boolean moved = true;
@@ -794,7 +824,7 @@ final class Kernel {
     /** Restart the running iPhone, for the same device, even if its activity goes away while the guest stops. */
     static synchronized void restartPhone(Context c) {
         if (!hasFirmware(c)) return;
-        switchTo(c, Device.current(c));
+        if (!switchTo(c, Device.current(c))) return;
         boot(c);
     }
 
@@ -871,7 +901,7 @@ final class Kernel {
      * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client).
      */
     private static boolean panelAnswers() {
-        return PanelProbe.answers(panelPort);
+        return PanelProbe.probe(panelPort) == PanelProbeResult.RESPONDED;
     }
 
     /**

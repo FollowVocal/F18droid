@@ -1089,4 +1089,7 @@
     <string name="settings_microphone_settings">應用程式設定</string>
     <string name="bluetooth_permission_off">藍牙權限已關閉</string>
     <string name="settings_device_switch_failed">無法切換 Guest 裝置：%1$s</string>
+    <string name="settings_device_switch_failed_panel_timeout">裝置切換失敗，請檢查宿主服務。</string>
+    <string name="settings_device_switch_failed_panel_protocol">裝置切換失敗，Panel 回應無效。</string>
+    <string name="settings_device_switch_failed_panel_connection">裝置切換失敗，請檢查 Panel 連線。</string>
 </resources>

@@ -459,4 +459,7 @@
     <string name="settings_log_management">Log management</string>
     <string name="settings_log_management_detail">Browse logs, set limits and clean safely</string>
     <string name="settings_device_switch_failed">Could not switch the guest device: %1$s</string>
+    <string name="settings_device_switch_failed_panel_timeout">Device switch failed. Check the host service.</string>
+    <string name="settings_device_switch_failed_panel_protocol">Device switch failed. The Panel response was invalid.</string>
+    <string name="settings_device_switch_failed_panel_connection">Device switch failed. Check the Panel connection.</string>
 </resources>
