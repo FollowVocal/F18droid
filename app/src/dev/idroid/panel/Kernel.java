@@ -10,7 +10,6 @@ import android.util.Log;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.Socket;
 
 /**
  * iOS on this device: ikernel (the native library libikernel.so of this package, an
@@ -720,6 +719,27 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        switchTo(c, d, null);
+    }
+
+    /**
+     * Blocking device switch, for worker threads only. SettingsActivity runs this through
+     * DeviceSwitchCoordinator; deleteSystem and restartPhone already run off the UI thread.
+     * The panel probe performs a blocking Socket.connect/read, which Android rejects with
+     * NetworkOnMainThreadException on the main thread, so that misuse fails fast here.
+     *
+     * @param cancelled checked only before the old guest is stopped; once killAll begins the
+     *                  switch is committed and always finishes persisting the selection so
+     *                  files/device and the stopped/running guest never disagree.
+     * @return true when the target was persisted, false when cancelled before committing.
+     */
+    static synchronized boolean switchTo(Context c, Device d, java.util.function.BooleanSupplier cancelled) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+            throw new IllegalStateException("Kernel.switchTo must run off the main thread");
+        if (c == null) throw new IllegalArgumentException("missing context for device switch");
+        Device target = Device.forModel(d == null ? null : d.model);
+        if (target == null) throw new IllegalArgumentException("unknown device: " + d);
+        if (cancelled != null && cancelled.getAsBoolean()) return false;
         if (process == null) panelPort = savedPort(c);
         BackgroundService.stop();
         ExitReport.finish();
@@ -729,9 +749,12 @@ final class Kernel {
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
+        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline) {
+            if (cancelled != null && cancelled.getAsBoolean()) break;  // committed: persist now
             android.os.SystemClock.sleep(50);
-        Device.select(c, d);
+        }
+        Device.select(c, target);
+        return Device.current(c) == target;
     }
 
     /** Where a deleted system goes until it is all deleted (deleteSystem, finishDeleting). */
@@ -848,18 +871,7 @@ final class Kernel {
      * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client).
      */
     private static boolean panelAnswers() {
-        int port = panelPort;
-        if (port <= 0) return false;
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", port), 300);
-            s.setSoTimeout(1000);
-            byte[] magic = new byte[4];
-            new java.io.DataInputStream(s.getInputStream()).readFully(magic);
-            return java.nio.ByteBuffer.wrap(magic).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt()
-                    == PanelLink.POWER;
-        } catch (IOException e) {
-            return false;
-        }
+        return PanelProbe.answers(panelPort);
     }
 
     /**

@@ -22,6 +22,7 @@ import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.Executors;
 
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
@@ -45,6 +46,9 @@ public final class SettingsActivity extends Activity {
     private TextView logsDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
+    /** Serializes and runs device switches off the UI thread; see DeviceSwitchCoordinator. */
+    private DeviceSwitchCoordinator<Device> deviceSwitch;
+    private boolean switchingDevice;
 
     @Override protected void onStart() {
         super.onStart();
@@ -55,6 +59,11 @@ public final class SettingsActivity extends Activity {
         diagnostics.pause();
         if (crashes != null) crashes.dismiss();
         super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        if (deviceSwitch != null) deviceSwitch.shutdown();
+        super.onDestroy();
     }
     private boolean collecting;
 
@@ -94,6 +103,15 @@ public final class SettingsActivity extends Activity {
         Ui.applyTheme(this);
         Ui.applyIcon(this);
         super.onCreate(saved);
+        final android.content.Context app = getApplicationContext();
+        deviceSwitch = new DeviceSwitchCoordinator<>(
+                Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "device-switch");
+                    t.setDaemon(true);
+                    return t;
+                }),
+                runnable -> new Handler(Looper.getMainLooper()).post(runnable),
+                (target, cancel) -> Kernel.switchTo(app, target, cancel::isCancelled));
         WindowBrightness.apply(this);
         ui = new Ui(this);
         WHITE = ui.textPrimary;
@@ -474,11 +492,30 @@ public final class SettingsActivity extends Activity {
     /** Whether a system is being deleted (deleteSystem), on the main thread. */
     private static boolean deleting;
 
-    /** Switches the active guest target after stopping the old one, then refreshes this page. */
+    /**
+     * Switches the active guest target after stopping the old one, then refreshes this page.
+     * The blocking stop and panel probe run on DeviceSwitchCoordinator's worker thread (never
+     * the UI thread); the result comes back on the main looper and only then is the page
+     * refreshed. Rapid taps are rejected while a switch is in flight, and a failed or
+     * cancelled switch reports an error and does not pretend the target was saved.
+     */
     private void switchDevice(Device d) {
-        if (deleting || d == Device.current(this)) return;
-        Kernel.switchTo(this, d);
-        render();
+        if (deleting || switchingDevice || deviceSwitch == null) return;
+        if (d == null || d == Device.current(this)) return;
+        switchingDevice = true;
+        boolean submitted = deviceSwitch.submit(d, outcome -> {
+            switchingDevice = false;
+            if (isFinishing() || isDestroyed()) return;
+            if (!outcome.ok) {
+                if (!outcome.cancelled) {
+                    android.widget.Toast.makeText(this,
+                            getString(R.string.settings_device_switch_failed, String.valueOf(outcome.error)),
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+            }
+            render();
+        });
+        if (!submitted) switchingDevice = false;
     }
 
     /**

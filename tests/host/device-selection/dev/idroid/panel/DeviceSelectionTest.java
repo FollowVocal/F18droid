@@ -64,6 +64,25 @@ public final class DeviceSelectionTest {
         Device.select(c, Device.IOS18);
         resetCurrent();
         check(Device.current(c) == Device.IOS18, "D27 selectable and default behavior kept");
+
+        // R118-C-FIX: a selection that cannot be persisted must throw and must not move current.
+        File notADir = new File(dir, "not-a-directory");
+        Files.write(notADir.toPath(), new byte[] {1});
+        resetCurrent();
+        Device.current(c);  // cache D27 from the real files/device
+        boolean writeFailed = false;
+        try { Device.select(new Context(notADir), Device.IPHONE16PRO); }
+        catch (IllegalStateException expected) { writeFailed = true; }
+        check(writeFailed, "unwritable device selection must throw, not report success");
+        check(Device.current(c) == Device.IOS18, "failed persistence must not move current device");
+        resetCurrent();
+        check(Device.current(c) == Device.IOS18, "failed persistence left D27 on disk");
+
+        Device unknown = Device.forModel("iPhone99,1-ios18");
+        check(unknown == null, "unknown device model is rejected");
+        boolean rejectedUnknown = false;
+        try { Device.select(c, null); } catch (IllegalArgumentException expected) { rejectedUnknown = true; }
+        check(rejectedUnknown, "null target rejected");
         System.out.println("DeviceSelectionTest: PASS");
     }
 }

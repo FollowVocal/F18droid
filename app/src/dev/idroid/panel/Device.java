@@ -256,6 +256,9 @@ enum Device {
             Files.write(new File(c.getFilesDir(), "device").toPath(), picked.model.getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             android.util.Log.w("iDroid", "cannot keep the choice of device", e);
+            // Do not cache a choice that was not persisted: the caller must report failure
+            // and Device.current() must keep agreeing with files/device.
+            throw new IllegalStateException("cannot keep the choice of device " + picked.model, e);
         }
         current = picked;
     }

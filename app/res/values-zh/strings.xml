@@ -455,4 +455,5 @@
     <string name="settings_log_management">日志管理</string>
     <string name="settings_log_management_detail">浏览日志、设置上限并安全清理</string>
     <string name="bluetooth_permission_off">蓝牙权限已关闭</string>
+    <string name="settings_device_switch_failed">无法切换 Guest 设备：%1$s</string>
 </resources>

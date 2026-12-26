@@ -458,4 +458,5 @@
     <string name="settings_storage_summary">Check app storage use and clean logs</string>
     <string name="settings_log_management">Log management</string>
     <string name="settings_log_management_detail">Browse logs, set limits and clean safely</string>
+    <string name="settings_device_switch_failed">Could not switch the guest device: %1$s</string>
 </resources>
