@@ -51,6 +51,17 @@ type codePatch struct {
 	expect      []uint32
 	words       []uint32
 	sum         string // the SHA-256, in hex, of the bytes that words replaces
+
+	// Strict multi-file subcache ownership (R118-C-FIX-02.1). All zero for legacy
+	// D27 patches; when any of these is set, every field is required and the strict
+	// transaction validates them against the main header and subcache bytes.
+	mainUUID     string   // main dyld_shared_cache UUID, 32 hex chars
+	subcache     string   // target subcache basename, e.g. dyld_shared_cache_arm64e.01
+	subcacheUUID string   // target subcache header UUID
+	fileOffset   uint64   // target file offset computed from the parsed mapping
+	mapAddr      uint64   // target mapping VA start
+	mapSize      uint64   // target mapping size
+	rollback     []uint32 // original instructions restored on rollback (equals expect)
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -687,34 +698,19 @@ var patchesByCache = map[string][]codePatch{
 // cachePatchesForDir selects patches by the main cache's UUID. A dir without a main cache,
 // or whose main file is not a dyld cache, is a no-op. A dyld cache with an unregistered UUID
 // is an explicit error so no Apple code patch is applied to an unknown device (D93 22G100
-// is UNKNOWN/BLOCKED this round).
+// is UNKNOWN/BLOCKED this round). Strict subcache policies are returned here too; legacy
+// callers only use them through patchCache/prepareCache, never through applyCodePatches.
 func cachePatchesForDir(dir string) ([]codePatch, error) {
-	path := filepath.Join(dir, "dyld_shared_cache_arm64e")
-	f, err := os.Open(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
+	policy, err := cachePolicyForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	header := make([]byte, 0x68)
-	if _, err := f.ReadAt(header, 0); err != nil {
-		f.Close()
-		return nil, nil // too short to be a cache header: leave non-cache files alone
-	}
-	f.Close()
-	if !bytes.HasPrefix(header[:7], []byte("dyld_v1")) {
+	switch policy.kind {
+	case cachePolicyLegacy, cachePolicyStrict:
+		return policy.patches, nil
+	default:
 		return nil, nil
 	}
-	id := hex.EncodeToString(header[0x58:0x68])
-	p, ok := patchesByCache[id]
-	if !ok {
-		return nil, fmt.Errorf("dyld shared cache UUID %s is not registered: refusing Apple cache code patches (fail-closed)", id)
-	}
-	if err := validatePatchMappingsFile(path, p); err != nil {
-		return nil, fmt.Errorf("dyld shared cache UUID %s: %w", id, err)
-	}
-	return p, nil
 }
 
 // validatePatchMappingsFile rejects a selected patch whose target address is not inside
@@ -767,13 +763,23 @@ func patchInMappings(p codePatch, maps []mapping, fileLen int) bool {
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 // On refusal it leaves no active patches so no caller can accidentally apply a stale list.
+// Only legacy policies populate activePatches; strict/no-patch policies leave it nil so
+// the legacy in-place mapper can never touch a strict subcache outside the transaction.
+var activePolicy cachePolicy
+
 func selectCodePatches(dir string) error {
-	p, err := cachePatchesForDir(dir)
+	policy, err := cachePolicyForDir(dir)
 	if err != nil {
 		activePatches = nil
+		activePolicy = cachePolicy{}
 		return err
 	}
-	activePatches = p
+	activePolicy = policy
+	if policy.kind == cachePolicyLegacy {
+		activePatches = policy.patches
+	} else {
+		activePatches = nil
+	}
 	return nil
 }
 
@@ -1006,6 +1012,10 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	if err := selectCodePatches(dir); err != nil {
 		return err
 	}
+	policy := activePolicy
+	// Strict subcache patches run as one transaction after every file's generic
+	// preparation; legacy D27 keeps applying its patches inside prepareCacheFile.
+	workerPatch := policy.kind == cachePolicyLegacy || policy.kind == cachePolicyNone
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -1032,7 +1042,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				err := prepareCacheFile(p, o, true)
+				err := prepareCacheFile(p, o, workerPatch)
 				mu.Lock()
 				if err != nil && failure == nil {
 					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
@@ -1052,6 +1062,16 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	wg.Wait()
 	if failure != nil {
 		return failure
+	}
+	switch policy.kind {
+	case cachePolicyStrict:
+		if err := applyStrictSubcacheTransaction(dir, policy.mainUUID, policy.patches, cacheFileSystem); err != nil {
+			return err
+		}
+	case cachePolicyNoPatch:
+		if _, err := parseStrictTopology(dir, policy.mainUUID, cacheFileSystem); err != nil {
+			return err
+		}
 	}
 	return finishCachePatches(dir)
 }
@@ -1137,6 +1157,20 @@ func patchCache(dir string) error {
 	if err := selectCodePatches(dir); err != nil {
 		return err
 	}
+	policy := activePolicy
+	switch policy.kind {
+	case cachePolicyStrict:
+		if err := applyStrictSubcacheTransaction(dir, policy.mainUUID, policy.patches, cacheFileSystem); err != nil {
+			return err
+		}
+		return finishCachePatches(dir)
+	case cachePolicyNoPatch:
+		if _, err := parseStrictTopology(dir, policy.mainUUID, cacheFileSystem); err != nil {
+			return err
+		}
+		return finishCachePatches(dir)
+	}
+	// Legacy D27 (and the existing no-main/non-cache no-op path): unchanged loop.
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
