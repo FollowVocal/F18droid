@@ -100,6 +100,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final float SPLASH_WIDTH = 0.40f;
     /** How long iOS may take to say it is ready, once there (the first boot of a Data volume takes minutes). */
     private static final long READY_AT_LATEST_MS = 120_000;
+    /**
+     * R118-D2-FIX-08.16 Round 5: a link that comes back within this long after it dropped is
+     * taken as the same connection. A guest whose daemons restart on their own (R118-D2 D93:
+     * backboardd ends about every 30 s, the link is back in under a second) would otherwise
+     * start the READY_AT_LATEST_MS clock again on every reconnect and never reach the fallback.
+     */
+    private static final long RECONNECT_GRACE_MS = 15_000;
     private final long readyAtLatest;
     /**
      * After iOS's word: frames that stop for QUIET_MS have taken the Apple logo away; ones that
@@ -137,6 +144,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float alphaSaid = -1f;     // guarded by lock: the last shown() value said in the log
     private boolean ready;             // guarded by lock; iOS said its Home Screen is up
     private long connectedAt;          // guarded by lock
+    private long linkUpSince;          // guarded by lock: when the link first came up; 0: never
+    private long linkDownAt;           // guarded by lock: when the link last dropped; 0: not since up
     // Guarded by lock: the frames after iOS's word, how many there were then, how many were last
     // seen and when, and when the first after it came (0: none yet).
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
@@ -264,6 +273,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             this.link = link;
             this.linkGeneration = link == null ? 0 : link.generation();
+            linkUpSince = 0;
+            linkDownAt = 0;
         }
         onConnection(link, false);
     }
@@ -711,7 +722,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
         if (testPattern) return true;
-        return connected && (ready || now - connectedAt >= readyAtLatest);
+        return connected && (ready || now - linkUpSince >= readyAtLatest);
     }
 
     /** iosShown without moving anything on. Holds lock. */
@@ -894,9 +905,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             boolean wasUp = up(now);
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
-            connectedAt = now;
+            if (isConnected) {
+                // The same connection when the link is back within the grace: its clock keeps running.
+                if (linkUpSince == 0 || now - linkDownAt > RECONNECT_GRACE_MS) {
+                    linkUpSince = now;
+                    connectedAt = now;
+                }
+            } else {
+                linkDownAt = now;
+                connectedAt = now;
+            }
             android.util.Log.i("iDroid", "panel link: " + (isConnected ? "connected" : "disconnected")
-                    + " gen=" + gen + " ready=" + ready);
+                    + " gen=" + gen + " ready=" + ready + " linkUpSince=" + linkUpSince
+                    + " age=" + (linkUpSince == 0 ? 0 : now - linkUpSince));
             ++connectionChanges;
             if (wasUp) downSince = now;
             // Cleared while holding lock: a stale reader callback can never wipe a newer
