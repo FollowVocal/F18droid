@@ -278,12 +278,6 @@ int guest_env(const char* gpath, const char** out) {
     add("CI_LOSSY_COMPRESSED_INTERMEDIATES=0");
   }
   if (g_panel_env) add(g_panel_env);
-  // FIX-08.22 temporary diagnostic (1272/1273): mirror os_log of touch pipeline processes to stderr.
-  {
-    std::string_view gp(gpath);
-    if (gp.ends_with("/backboardd") || gp.ends_with("/SpringBoard") || gp.ends_with("/powerd"))
-      add("OS_ACTIVITY_DT_MODE=1");
-  }
   // Respect an existing DYLD_INSERT_LIBRARIES (panel/developer override); only the phone
   // identity gets these injections. The guest launchd may clear DYLD variables for its
   // children, so the preload is added at exec/spawn time for the exact system daemon path.
@@ -294,12 +288,6 @@ int guest_env(const char* gpath, const char** out) {
       break;
     }
   if (!dyldSet && identity::phone()) {
-    // FIX-08.23 temporary diagnostic: CoreBrightness server-state probe for backboardd (D93 diagnosis only).
-    if (std::string_view(gpath) == "/usr/libexec/backboardd") {
-      char host[path::kMax];
-      if (path::resolve("/usr/libexec/idroid-cbprobe.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-cbprobe.dylib");
-    }
     if (std::string_view(gpath) == "/usr/libexec/cameracaptured") {
       char host[path::kMax];
       if (path::resolve("/usr/libexec/idroid-h13isp.dylib", true, host) == 0 && access(host, R_OK) == 0)
