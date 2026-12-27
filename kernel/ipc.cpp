@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdio>
@@ -2826,6 +2827,28 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       if (proc::info_of_pid(pid, &pi)) memcpy(comm, pi.comm, 16);
       logf("touchdbg mig-send id=0x%x(%u) size=%u remote=%u pid=%d comm=%s body=%s",
            a.id, a.id, a.send_size, a.remote, static_cast<int>(pid), comm, hex);
+      ucontext_t* uc = c.uc;
+      if (uc) {
+        char stk[600];
+        int sn = snprintf(stk, sizeof stk, "t=%lld.%03lld",
+                          (long long)(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch()).count() / 1000),
+                          (long long)(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch()).count() % 1000));
+        sn += snprintf(stk + sn, sizeof stk - sn, " pc=%#llx lr=%#llx",
+                       (unsigned long long)(uc->uc_mcontext.pc & 0xffffffffffull),
+                       (unsigned long long)(uc->uc_mcontext.regs[30] & 0xffffffffffull));
+        uint64_t fp = uc->uc_mcontext.regs[29];
+        for (int i = 0; i < 14 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
+          uint64_t f[2];
+          memcpy(f, reinterpret_cast<void*>(fp), 16);
+          if (!f[1]) break;
+          sn += snprintf(stk + sn, sizeof stk - sn, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
+          if (sn >= static_cast<int>(sizeof stk) - 24 || f[0] <= fp) break;
+          fp = f[0];
+        }
+        logf("touchdbg mig-stack id=0x%x pid=%d comm=%s%s", a.id, static_cast<int>(pid), comm, stk);
+      }
     }
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
