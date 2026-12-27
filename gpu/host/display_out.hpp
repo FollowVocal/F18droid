@@ -31,6 +31,9 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <set>
@@ -163,6 +166,32 @@ class DisplayOut {
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  // R118-D2-FIX-08.17 (P2): wall-clock time and a stamp (local HH:MM:SS.mmm) for the frame
+  // freshness records. now() is monotonic and only measures intervals.
+  static double wall_now() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+  }
+  static void stamp(char* out, size_t n) {
+    const auto tp = std::chrono::system_clock::now();
+    const std::time_t s = std::chrono::system_clock::to_time_t(tp);
+    const long ms = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count() % 1000);
+    std::tm tm = {};
+    localtime_r(&s, &tm);
+    std::snprintf(out, n, "%02d:%02d:%02d.%03ld", tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
+  }
+  // say_ with a leading wall-clock stamp: "<stamp> <message>".
+  void say_t_(const char* fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    char ts[16];
+    stamp(ts, sizeof ts);
+    say_("%s %s", ts, msg);
   }
 
   static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
@@ -318,11 +347,25 @@ class DisplayOut {
       say_("the display: frame %u to the app (seq %u, %ux%u, buffer %#llx)", (unsigned)sent_total_, seq, width_,
            height_, (unsigned long long)id);
     const double t = now();
+    // R118-D2-FIX-08.17 (P2): the first frames and the first frame after a gap of half a
+    // second carry their wall-clock time and sequence, so a stopped picture holding on the
+    // panel is told from one still being drawn.
+    const double w = wall_now();
+    if (sent_total_ <= 3 || last_sent_wall_ == 0 || w - last_sent_wall_ >= 0.5) {
+      char ts[16];
+      stamp(ts, sizeof ts);
+      say_("the display: frame-sent t=%s n=%llu seq=%u %ux%u buffer=%#llx gap=%.2f", ts,
+           (unsigned long long)sent_total_, seq, width_, height_, (unsigned long long)id,
+           last_sent_wall_ == 0 ? 0.0 : w - last_sent_wall_);
+    }
+    last_sent_wall_ = w;
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
-      say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
-          "for release, %zu held, %u with no acquire fence)",
-          frames_, t - since_, presented_, released_, dropped_, waited_, held_.size(), no_fence_);
+      char ts[16];
+      stamp(ts, sizeof ts);
+      say_("the display: %u frames to the app in %.2f s (at %s, last seq %u, %u presents asked, %u released, "
+          "%u dropped, %u waits for release, %zu held, %u with no acquire fence)",
+          frames_, t - since_, ts, seq_, presented_, released_, dropped_, waited_, held_.size(), no_fence_);
       since_ = t, frames_ = presented_ = released_ = dropped_ = waited_ = no_fence_ = 0;
     }
   }
@@ -490,7 +533,8 @@ class DisplayOut {
           // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
           const bool compatible = p.c == kDisplayVersion;
           const bool showing = compatible && p.a != 0;
-          if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
+          if (showing != showing_)
+            say_t_("the display: the app %s (gen %d)", showing ? "shows it" : "has no surface", ++link_gens_);
           // Losing the layer does not release submitted images. The app can still acknowledge them.
           release_fences_ = compatible && p.b != 0;
           showing_ = showing;
@@ -503,7 +547,7 @@ class DisplayOut {
       bool retired;
       {
         std::lock_guard<std::mutex> hold(lock_);
-        if (showing_) say_("the display: the app is gone");
+        if (showing_) say_t_("the display: the app is gone (gen %d)", link_gens_);
         link_ = -1;
         showing_ = false;
         release_fences_ = false;
@@ -563,4 +607,6 @@ class DisplayOut {
   uint32_t no_fence_ = 0;  // DIAG: frames sent to the app without an acquire fence
   uint64_t sent_total_ = 0;  // R118-D2-FIX-08.16: frames sent to the app, never reset (log only)
   uint32_t drop_notes_ = 0;  // R118-D2-FIX-08.16: how many dropped frames the log has named
+  double last_sent_wall_ = 0;  // R118-D2-FIX-08.17 (P2): wall-clock time of the last frame sent to the app
+  int link_gens_ = 0;          // R118-D2-FIX-08.17 (P2): showing-state changes on the app link
 };

@@ -3232,6 +3232,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       const uint64_t opened = g_conns.add(node, type);
+      // R118-D2-FIX-08.17 (P2): say which process opened a framebuffer client, and for which
+      // head: every frame on the link is drawn by the generation that opened it.
+      if (conforms(g_nodes[node], "IOMobileFramebufferShim")) {
+        proc::Info pinfo{};
+        const int32_t cpid = proc::self_pid();
+        const char* pcomm = (proc::info_of_pid(cpid, &pinfo) && pinfo.comm[0]) ? pinfo.comm : "?";
+        logf("fb-client: open %s pid=%d node=%d external=%d", pcomm, static_cast<int>(cpid), node,
+             is_external_display(node) ? 1 : 0);
+      }
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -3688,6 +3697,9 @@ bool guest_os_version(char* version, size_t cap, int* major) {
 }
 
 void init() {
+  // R118-D2-FIX-08.17 (P2): one line in the kernel log for each guest boot, so every
+  // framebuffer client, crash and frame after it is attributed to a guest generation.
+  logf("ikernel: guest boot generation begin (iokit init)");
   g_latest_motion = shm::make<LatestMotion>();
   char version[32] = "";
   int major = 0;

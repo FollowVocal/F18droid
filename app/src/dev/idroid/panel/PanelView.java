@@ -151,6 +151,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     private long linkPresentedFrames;  // guarded by lock: link frames copied into the panel bitmap
+    // R118-D2-FIX-08.17 (P2): the frame count when the newest frame was seen, and when.
+    private long frameMovedAt, frameTotalSeen;  // guarded by lock
     private int connectionChanges;     // guarded by lock: changes on every connection transition
     // The host pictures' size the rectangle was made for (0 where it is not made for them: the
     // link's frames, no link). Main thread's; the link's reads it and posts back.
@@ -215,9 +217,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    // R118-D2-FIX-08.17 (P2): every 5 s say the panel's frame count and how long ago its
+    // newest frame came, so an old picture held on screen is not taken for live rendering.
+    private static final long FRESHNESS_MS = 5000;
+    private final android.os.Handler freshnessHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable freshness = new Runnable() {
+        @Override public void run() {
+            long now = SystemClock.uptimeMillis();
+            synchronized (lock) {
+                long total = DisplayLink.frames() + linkFrames;
+                if (total != frameTotalSeen) {
+                    frameTotalSeen = total;
+                    frameMovedAt = now;
+                }
+                long age = frameMovedAt == 0 ? -1 : now - frameMovedAt;
+                android.util.Log.i("iDroid", "panel: freshness uptime=" + now + " frames=" + total
+                        + " linkFrames=" + linkFrames + " presented=" + linkPresentedFrames
+                        + " ageMs=" + age + " connected=" + connected + " ready=" + ready
+                        + " linkUpSince=" + linkUpSince + " connGen=" + connectionChanges
+                        + " testPattern=" + testPattern);
+            }
+            freshnessHandler.postDelayed(this, FRESHNESS_MS);
+        }
+    };
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        freshnessHandler.postDelayed(freshness, FRESHNESS_MS);
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.registerOnSharedPreferenceChangeListener(phoneDisplayChanged);
             refreshPixelPerfect(phoneDisplayPrefs);
@@ -230,6 +258,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        freshnessHandler.removeCallbacks(freshness);
         cancelTouches();
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
@@ -782,6 +811,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 hadFrame = frame != null;
                 frame = null;
                 ++linkFrames;
+                frameMovedAt = SystemClock.uptimeMillis();
+                frameTotalSeen = DisplayLink.frames() + linkFrames;
             }
             if (hadFrame) draw();
             return;
@@ -795,6 +826,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             frame.copyPixelsFromBuffer(pixels);
             ++linkFrames;
             ++linkPresentedFrames;
+            frameMovedAt = SystemClock.uptimeMillis();
+            frameTotalSeen = DisplayLink.frames() + linkFrames;
         }
         if (resized) {
             int lw = getWidth(), lh = getHeight();
