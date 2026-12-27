@@ -520,12 +520,16 @@ func buildRegistryForProfile(dt *dtNode, camera bool, ioKitBuildVersion string, 
 	drop(tree, "baseband")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
+	// A second display pipe (dispext0, the external-display subsystem of iPhone 16 Pro)
+	// carries a framebuffer service of its own, as on the phone: the framework counts the
+	// pipes by device_type ("display-subsystem" and "ext-display-subsystem") and waits for
+	// as many framebuffer services as pipes. The external head is a separate display with
+	// its own geometry; it is not a copy of the built-in panel (IOMFBDisplayExternal=true).
 	if disp0 := find(tree, "disp0"); disp0 != nil {
-		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
-			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
-				{"IOMFBNumLayers", framebufferLayers()}}})
+		disp0.children = append(disp0.children, framebufferShim("disp0", false, id))
+	}
+	if dispext0 := find(tree, "dispext0"); dispext0 != nil {
+		dispext0.children = append(dispext0.children, framebufferShim("dispext0", true, id))
 	}
 	if node := find(tree, "backlight"); node != nil && lcd(dt) {
 		node.children = append(node.children, backlightService(node, id))
@@ -566,6 +570,20 @@ func buildRegistryForProfile(dt *dtNode, camera bool, ioKitBuildVersion string, 
 // of the screen in layer 2, and the map, shown alone and stretched, covered the whole screen.
 func framebufferLayers() value {
 	return vDict{{"MaxNumLayers", vU32(1)}, {"FullFrameRequired", vBool(true)}}
+}
+
+// framebufferShim is the framebuffer service of one display pipe: disp0's drives the
+// built-in panel; dispext0's is the external display head (IOMobileFramebuffer.framework
+// reads IOMFBDisplayExternal to tell the two apart, and names the second "external-N").
+// Each is a child of its pipe's DeviceTree node so that the framework's walk of the pipes
+// (device_type: display-subsystem / ext-display-subsystem) and its lookup of the
+// framebuffer service under each pipe find it.
+func framebufferShim(name string, external bool, id *ids) *regNode {
+	return &regNode{name: name, class: "IOMobileFramebufferShim",
+		chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
+		props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(external)},
+			{"IOMFBNumLayers", framebufferLayers()}}}
 }
 
 // powerd matches this IOPMPowerSource. The kernel overlays one host reading per

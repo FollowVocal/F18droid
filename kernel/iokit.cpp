@@ -63,6 +63,14 @@ int g_touch_rotate = 0;
 
 namespace {
 std::atomic<bool>* g_panel_on;
+
+// The external display head (the dispext0 framebuffer service, IOMFBDisplayExternal=true): a
+// display pipeline of its own, not the built-in panel. No external sink is attached to this
+// host, so the head is powered down and scans nothing out: swaps given to it are waited for
+// on the GPU and then retired without reaching the panel. The counters say how many.
+std::atomic<bool> g_ext_power{false};
+std::atomic<uint32_t> g_ext_swap_id{0};
+std::atomic<uint64_t> g_ext_frames{0};
 }
 
 void init_panel_power() {
@@ -872,6 +880,43 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
+// Whether a registry node is the external display's framebuffer service: the framebuffer
+// service of the DeviceTree's ext-display-subsystem pipe (dispext0) says
+// IOMFBDisplayExternal=true, the built-in panel's (disp0) says false. The two are separate
+// displays in the registry and in the panel hardware model.
+bool is_external_display(int node) {
+  if (node < 0 || node >= static_cast<int>(g_nodes.size())) return false;
+  const Value* v = g_nodes[node].props.get("IOMFBDisplayExternal");
+  return v && v->t == Value::kBool && v->b;
+}
+
+// The geometry the DeviceTree gives a display pipe's framebuffer: framebuffer-width and
+// framebuffer-height on the pipe node (disp0's is the panel; dispext0's the external
+// framebuffer, 4096x2160 on iPhone 17,1). Numbers or 4-byte data, as the tree has them.
+uint32_t tree_u32(const Value& v) {
+  if (v.t == Value::kNumber) return static_cast<uint32_t>(v.num);
+  if (v.t == Value::kData && v.s.size() >= 4) {
+    uint32_t x;
+    memcpy(&x, v.s.data(), 4);
+    return x;
+  }
+  return 0;
+}
+bool external_display_size(const Node& shim, uint32_t* w, uint32_t* h) {
+  *w = *h = 0;
+  for (int p = shim.parent, up = 0; p >= 0 && p < static_cast<int>(g_nodes.size()) && up < 4; ++up) {
+    const Value* pw = g_nodes[p].props.get("framebuffer-width");
+    const Value* ph = g_nodes[p].props.get("framebuffer-height");
+    if (pw && ph) {
+      *w = tree_u32(*pw);
+      *h = tree_u32(*ph);
+      break;
+    }
+    p = g_nodes[p].parent;
+  }
+  return *w && *h;
+}
+
 void sync_display_timing() {
   if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
@@ -884,8 +929,12 @@ void sync_display_timing() {
   const uint32_t h = kPanelHeight;
   const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
   const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
-  for (auto& n : g_nodes) {
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    Node& n = g_nodes[i];
     if (n.cls != "IOMobileFramebufferShim") continue;
+    // The built-in panel's timing is not the external head's: the host panel says nothing
+    // of a display that is not attached to it.
+    if (is_external_display(static_cast<int>(i))) continue;
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
@@ -1613,6 +1662,7 @@ struct Swap {
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
   bool held = false;       // temporary IOSurface ref held across queue wait for eventless swaps
   bool paced = false;      // an eventless swap counted in g_swaps_unshown (R83 experiment)
+  uint8_t display = 0;     // 0: the built-in panel (disp0); 1: the external display head (dispext0)
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -1730,6 +1780,30 @@ void* show_swaps(void*) {
       logf("DIAG swap_waits_done id=%u t_ns=%llu waited_ms=%llu failed=%d",
            swap.id, (unsigned long long)waits_ns, (unsigned long long)((waits_ns - take_ns) / 1000000), wait_failed ? 1 : 0);
     }
+    if (swap.display == 1) {
+      // The external display head: the GPU's work on the surface is done (above); no sink is
+      // attached to the head, so there is no picture to scan out and the surface is free as
+      // soon as its picture is whole: its signals are given here. It never replaces the
+      // panel's front surface, and the panel's own swaps and signals are not touched.
+      const uint64_t n = g_ext_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 3 || n % 120 == 0)
+        logf("ext-display: frame %llu id=%u surf=%u retired (no sink attached to dispext0)", (unsigned long long)n,
+             swap.id, swap.surface);
+      for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
+      if (swap.held) iosurface::unhold(swap.surface);
+      if (!swap.signals.empty() && swapdiag_on()) {
+        g_swapdiag_lines.fetch_add(1, std::memory_order_relaxed);
+        logf("DIAG ext_swap_signals id=%u signals=%zu t_ns=%llu", swap.id, swap.signals.size(),
+             (unsigned long long)frames_now_ns());
+      }
+      if (swap.surface) last_shown_ns[swap.surface] = frames_now_ns();
+      if (swap.paced) {
+        std::lock_guard<std::mutex> hold(g_swaps_lock);
+        if (g_swaps_unshown) --g_swaps_unshown;
+        g_swaps_shown.notify_all();
+      }
+      continue;
+    }
     bool copied = false;
     if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
     const uint64_t present_ns = frames_now_ns();
@@ -1809,7 +1883,8 @@ void swap_end(Swap swap) {
     // GPU host is active and this process is not excluded (--gpu-not) so frames
     // take the zero-copy AHardwareBuffer display link, SwapEnd stays asynchronous,
     // frame_hint gets queued_ns, and swaps_blank() works.
-    if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
+    if (swap.display == 0 && swap.waits.empty() && swap.signals.empty() &&
+        (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
       if (swap.surface) present(swap.id, swap.surface);
       return;
@@ -1819,7 +1894,7 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (swap.surface && swap.display == 0) present(swap.id, swap.surface);
       return;
     }
     pthread_detach(thread);
@@ -3344,29 +3419,57 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       } else if (cls == "IOMobileFramebufferShim") {
-        // The panel geometry (CLI --panel override or identity::get()). Everything else answers
-        // success with zeros.
+        // Two kinds of framebuffer service share this class. disp0's (IOMFBDisplayExternal
+        // false) drives the built-in panel: the panel geometry (CLI --panel override or
+        // identity::get()). dispext0's (IOMFBDisplayExternal true) is the external display
+        // head: a display of its own, sized from the DeviceTree's external framebuffer and
+        // never the panel's. No external sink is attached to this host, so the head is not
+        // the main display, has no physical dot pitch or area to report, starts powered down,
+        // and swaps given to it are retired without reaching the panel. Everything else
+        // answers success with zeros.
+        const bool ext = is_external_display(cn.node);
+        uint32_t ext_w = 0, ext_h = 0;
+        if (ext && !external_display_size(g_nodes[cn.node], &ext_w, &ext_h) && !said_before(0xE1720000ull)) {
+          logf("ext-display: no external framebuffer geometry in the registry under this framebuffer (node %d)", cn.node);
+        }
+        if (ext && !said_before(0xE1710000ull | static_cast<uint64_t>(selector)))
+          logf("ext-display: selector %u on the external framebuffer (node %d)", selector, cn.node);
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
-          oscal[0] = kPanelWidth;
-          oscal[1] = kPanelHeight;
+          oscal[0] = ext ? ext_w : kPanelWidth;
+          oscal[1] = ext ? ext_h : kPanelHeight;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
-          oscal[0] = kPanelPpi;
+          oscal[0] = ext ? 0 : kPanelPpi;
         } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: mm, two floats
-          float mm[2] = {kPanelWidth * 25.4f / kPanelPpi, kPanelHeight * 25.4f / kPanelPpi};
+          float mm[2];
+          if (ext) {
+            mm[0] = 0;
+            mm[1] = 0;
+          } else {
+            mm[0] = kPanelWidth * 25.4f / kPanelPpi;
+            mm[1] = kPanelHeight * 25.4f / kPanelPpi;
+          }
           memcpy(obytes.data(), mm, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           const bool on = scalars[0] != 0;
-          g_panel_on->store(on, std::memory_order_release);
-          hostlink::power(on);
-          if (!on) swaps_blank();
+          if (ext) {
+            // The external head's power is its own: it never turns the panel off or on.
+            const bool was = g_ext_power.exchange(on, std::memory_order_acq_rel);
+            if (was != on)
+              logf("ext-display: power change on=%d (external head, no sink attached)", on ? 1 : 0);
+          } else {
+            g_panel_on->store(on, std::memory_order_release);
+            hostlink::power(on);
+            if (!on) swaps_blank();
+          }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
-          // The virtual framebuffer drives the sole built-in panel.
-          oscal[0] = 1;
+          // The built-in panel's framebuffer is the main display; the external head is not.
+          oscal[0] = ext ? 0 : 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on->load(std::memory_order_acquire);
+          oscal[0] = ext ? (g_ext_power.load(std::memory_order_acquire) ? 1 : 0)
+                         : (g_panel_on->load(std::memory_order_acquire) ? 1 : 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
-          oscal[0] = ++swap_id;
+          oscal[0] = ext ? ++g_ext_swap_id : ++swap_id;
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
           if (log_on(Log::kMissing)) {
             // The whole state, as non-zero 32-bit words (to learn its layout).
@@ -3388,6 +3491,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(ids, inband.data() + 0x98, sizeof ids);
           Swap swap;
           swap.id = ids[0];
+          swap.display = ext ? 1 : 0;
+          const uint32_t geo_w = ext ? ext_w : g_panel_width;
+          const uint32_t geo_h = ext ? ext_h : g_panel_height;
           for (int l = 1; l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (l > 1) {
@@ -3396,7 +3502,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= g_panel_width / 2 && lay.height >= g_panel_height / 2;
+              const bool full = lay.width >= geo_w / 2 && lay.height >= geo_h / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
