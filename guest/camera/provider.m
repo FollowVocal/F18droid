@@ -435,6 +435,11 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       CFRelease(fmt);
     }
   }
+  if (!*out) {
+    static int unknownLogs;
+    if (++unknownLogs <= 240)
+      fprintf(stderr, "camera-diag: stream-copy missing key=%s\n", [(NSString *)k UTF8String]);
+  }
   return *out ? 0 : -12784;
 }
 static bool is_output_dictionary_property(CFStringRef k) {
@@ -1058,6 +1063,11 @@ static int device_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     *out = CFRetain(CMClockGetHostTimeClock());
   else if (CFEqual(k, CFSTR("StreamArray")))
     *out = CFRetain(*(CFArrayRef *)CMBaseObjectGetDerivedStorage(o));
+  if (!*out) {
+    static int unknownDevLogs;
+    if (++unknownDevLogs <= 120)
+      fprintf(stderr, "camera-diag: device-copy missing key=%s\n", [(NSString *)k UTF8String]);
+  }
   return *out ? 0 : -12784;
 }
 static void dispose(CFTypeRef dev) {
