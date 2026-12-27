@@ -2499,25 +2499,36 @@ const MotionSensor* motion_sensor_of(int node) {
   return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
 }
 
-// FIX-08.22 temporary diagnostic (1272): log top-level keys of set_properties on touchscreen.
+// FIX-08.22 temporary diagnostic (1272/1273): log top-level keys of set_properties (deduped per node+keys).
 void td_touch_set_props(int node, const Request& rq) {
-  if (node < 0 || g_nodes[node].name != "touchscreen") return;
+  if (node < 0) return;
   std::string keys;
+  Value v;
+  bool parsed = false;
   if (rq.size >= 24 + 4 + 16 && rq.body[4 + 11] == 1) {
     uint64_t addr = 0;
     uint32_t size = 0;
     memcpy(&addr, rq.body + 4, 8);
     memcpy(&size, rq.body + 4 + 12, 4);
-    Value v;
     if (size > 0 && size < 131072 && vm::range_in_guest(addr, size) &&
         parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v) && v.t == Value::kDict) {
+      parsed = true;
       for (size_t i = 0; i < v.dict.size() && i < 24; ++i) {
         if (!keys.empty()) keys += ",";
         keys += v.dict[i].first;
       }
     }
   }
-  logf("touchdbg set-props node=%d rq=%u keys=[%s] %s", node, rq.id, keys.c_str(), td_who().c_str());
+  static std::mutex td_sp_mu;
+  static std::map<std::string, int> td_sp_seen;
+  std::string dedup = std::to_string(node) + ":" + std::to_string(rq.id) + ":" + keys;
+  {
+    std::lock_guard<std::mutex> lk(td_sp_mu);
+    if (td_sp_seen[dedup] >= 4) return;
+    td_sp_seen[dedup]++;
+  }
+  logf("touchdbg set-props node=%d name=%s rq=%u keys=[%s] m=%.280s %s", node, g_nodes[node].name.c_str(), rq.id,
+       keys.c_str(), (parsed ? describe(v).c_str() : "-"), td_who().c_str());
 }
 
 // Properties the HID event system sets on a service (io_registry_entry_set_properties or
@@ -3093,6 +3104,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.nports != 1 || !rd.interest(type, refs, rq.id == 2869)) {
         out.ret = kIOReturnBadArgument;
         return true;
+      }
+      {
+        static std::mutex td_in_mu;
+        static std::map<std::string, int> td_in_seen;
+        const std::string key = std::to_string(node) + ":" + type;
+        std::lock_guard<std::mutex> lk(td_in_mu);
+        if (td_in_seen[key]++ < 2)
+          logf("touchdbg interest-reg node=%d name=%s type=%s %s", node,
+               (node >= 0 && node < (int)g_nodes.size()) ? g_nodes[node].name.c_str() : "-", type.c_str(),
+               td_who().c_str());
       }
       if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
         battery::Report rep{};
@@ -3691,6 +3712,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           } else {
             g_panel_on->store(on, std::memory_order_release);
             hostlink::power(on);
+            logf("touchdbg disp0 RequestPowerChange on=%d %s", on ? 1 : 0, td_who().c_str());
             if (!on) swaps_blank();
           }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
@@ -3880,6 +3902,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                    conforms(g_nodes[conn->node], "IOHIDSystem")))
         logf("touchdbg extmethod node=%d name=%s sel=%u ret=0x%x written=%u %s", conn->node,
              g_nodes[conn->node].name.c_str(), selector, out.ret, inband_out, td_who().c_str());
+      if (cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim") {
+        static std::mutex td_meth_mu;
+        static std::map<std::string, int> td_meth_seen;
+        std::string k = cls + ":" + std::to_string(selector);
+        std::lock_guard<std::mutex> lk(td_meth_mu);
+        if (td_meth_seen[k]++ < 6) {
+          std::string sc;
+          for (size_t si = 0; si < scalars.size() && si < 4; ++si)
+            sc += (si ? "," : "") + std::to_string(scalars[si]);
+          logf("touchdbg extmethod-pmfb cls=%s node=%d sel=%u scal=[%s] inb=%zu ret=0x%x oscal0=%llu %s",
+               cls.c_str(), cn.node, selector, sc.c_str(), inband.size(), out.ret,
+               scalar_out >= 1 ? (unsigned long long)oscal[0] : 0ull, td_who().c_str());
+        }
+      }
       out.inband(obytes.data(), inband_out);
       out.u32(scalar_out);
       for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);

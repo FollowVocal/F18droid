@@ -2807,6 +2807,26 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     }
     deallocs.run();
     if (send_err) return send_err;
+    // FIX-08.22 temporary diagnostic (1273): trace BackBoard MIG sends (sender pid/comm + raw body).
+    if (a.id >= 0x5b8000u && a.id < 0x5c0000u) {
+      char hex[160] = {};
+      int n = 0;
+      size_t bytes = a.send_size < 96 ? a.send_size : 96;
+      if (bytes > 0x18 && vm::range_in_guest(a.buf, bytes)) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(a.buf);
+        for (size_t o = 0x18; o < bytes && n < (int)sizeof(hex) - 3; o += 4) {
+          uint32_t w = 0;
+          memcpy(&w, p + o, (o + 4 <= bytes) ? 4 : (bytes - o));
+          n += snprintf(hex + n, sizeof(hex) - n, "%02zx:%08x ", o, w);
+        }
+      }
+      char comm[17] = {};
+      const int32_t pid = proc::self_pid();
+      proc::Info pi{};
+      if (proc::info_of_pid(pid, &pi)) memcpy(comm, pi.comm, 16);
+      logf("touchdbg mig-send id=0x%x(%u) size=%u remote=%u pid=%d comm=%s body=%s",
+           a.id, a.id, a.send_size, a.remote, static_cast<int>(pid), comm, hex);
+    }
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
