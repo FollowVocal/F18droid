@@ -686,12 +686,10 @@ public final class MainActivity extends Activity {
         return getSharedPreferences("panel", MODE_PRIVATE).getBoolean(SIDE_KEY, false);
     }
 
-    /** R118.3-KEY: the function key runs the iPhone screenshot chord (side + volume up). */
+    /** R118.3-KEY: the function key sends the HID consumer Screenshot usage to the guest. */
     private void sideKey() {
-        link.key(PanelLink.USAGE_POWER, true);
-        link.key(PanelLink.USAGE_VOLUME_UP, true);
-        link.key(PanelLink.USAGE_POWER, false);
-        link.key(PanelLink.USAGE_VOLUME_UP, false);
+        link.key(PanelLink.USAGE_SCREENSHOT, true);
+        link.key(PanelLink.USAGE_SCREENSHOT, false);
     }
 
     /** Lets go of every HID key this activity may still hold when focus or the foreground ends. */
