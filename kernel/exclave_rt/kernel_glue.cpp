@@ -2,6 +2,7 @@
 #include "kernel_glue.h"
 
 #include "log.h"
+#include "silserver.h"
 #include "trap.h"
 #include "trap88.h"
 
@@ -19,24 +20,22 @@ using namespace idroid::exclave_rt;
 // indicator guarantees and is labelled as software compatibility everywhere.
 Error software_conclave_backend(void*, Handle, bool) { return Error::Ok; }
 
-// Software handler for the statically declared com.apple.backboardd.SILManager
-// service. The service is genuinely reachable (lookup + endpoint_call route
-// here); its Tightbeam / SILServer wire protocol is NOT implemented yet, so the
-// handler records the request bytes as evidence (1268's experiment question) and
-// answers NOT_SUPPORTED instead of faking a reply.
-Error silmanager_diag_handler(void*, std::span<const uint8_t> req, Bytes&) {
-  static uint64_t calls = 0;
-  const uint64_t call = ++calls;
-  idroid::logf("exclave: silmgr request #%llu size=%zu (protocol not implemented; recorded only)",
-       static_cast<unsigned long long>(call), req.size());
-  char line[160];
-  for (size_t off = 0; off < req.size(); off += 32) {
-    size_t j = 0;
-    for (size_t i = off; i < off + 32 && i < req.size(); i++)
-      j += static_cast<size_t>(std::snprintf(line + j, sizeof line - j, "%02x", req[i]));
-    idroid::logf("exclave: silmgr req #%llu +%03zu %s", static_cast<unsigned long long>(call), off, line);
-  }
-  return Error::Unsupported;
+void sil_rpc_log_bridge(void*, const char* msg) {
+  idroid::logf("exclave: silmgr %s", msg);
+}
+
+// Production SILManager Tightbeam software-compatible server. Intentionally
+// leaked like Runtime so fork COW and guest threads never race a static dtor.
+SilServer& silmanager_server() {
+  static SilServer* const s = [] {
+    SilServerConfig cfg;
+    cfg.exclaves_core_present = false;
+    cfg.secure_display_pipe_present = false;
+    cfg.log = &sil_rpc_log_bridge;
+    cfg.log_ctx = nullptr;
+    return new SilServer(cfg);
+  }();
+  return *s;
 }
 
 // Static resource declarations (xnuproxy CONCLAVEMANAGER / SERVICE analogue).
@@ -47,7 +46,7 @@ void register_static_resources(Runtime& rt) {
   auto c = rt.declare_static_conclave("com.apple.backboardd.conclave");
   if (c) {
     rt.declare_static_service("com.apple.backboardd.conclave", "com.apple.backboardd.SILManager",
-                              silmanager_diag_handler, nullptr);
+                              &SilServer::trap_handler, &silmanager_server());
   }
   rt.set_conclave_backend(software_conclave_backend, nullptr);
 }

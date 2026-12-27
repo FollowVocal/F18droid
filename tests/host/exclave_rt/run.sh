@@ -15,10 +15,11 @@ case "$san" in
 esac
 mkdir -p "$build_dir"
 src="$repo/kernel/exclave_rt"
-for t in runtime_test trap88_test; do
+for t in runtime_test trap88_test silserver_test; do
   bin="$build_dir/$t-$san"
   "${CXX:-c++}" "${flags[@]}" -I "$src" "$src"/runtime.cpp "$src"/conclave.cpp "$src"/registry.cpp \
     "$src"/endpoint.cpp "$src"/memory.cpp "$src"/notification.cpp "$src"/trap88.cpp \
+    "$src"/silserver.cpp \
     "$kit/$t.cpp" -o "$bin"
   "$bin"
 done

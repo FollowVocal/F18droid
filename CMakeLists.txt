@@ -56,6 +56,7 @@ add_executable(ikernel
   kernel/exclave_rt/memory.cpp
   kernel/exclave_rt/notification.cpp
   kernel/exclave_rt/trap88.cpp
+  kernel/exclave_rt/silserver.cpp
   kernel/exclave_rt/kernel_glue.cpp
   kernel/battery.cpp
   kernel/bluetooth.cpp
