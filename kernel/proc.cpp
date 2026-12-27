@@ -801,11 +801,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
   // _posix_spawn_args_desc[16]/[17] conclave_id_size / conclave_id. XNU
-  // (kern_exec.c, xnu-11417) copies it only when EXCLAVECORE booted, rejects it
-  // with SETEXEC (EINVAL) and binds the new task via task_add_conclave(). This
-  // kernel has no xnuproxy CONCLAVEMANAGER table, so the id is recorded for
-  // diagnostics only and the task stays conclave-less (trap 88 -> KERN_DENIED).
-  bool have_conclave = false;
+  // (kern_exec.c, xnu-11417) accepts it only when size in (0, 128], copies
+  // MAXCONCLAVENAME bytes, rejects it with SETEXEC (EINVAL) and binds the new
+  // task via task_add_conclave() against the xnuproxy static table. This
+  // kernel has no such table, so the request is recorded for diagnostics only
+  // (BindingState::Requested, never Bound) and the task stays conclave-less
+  // (trap 88 -> KERN_DENIED). Diagnostic states: see ExclaveSpawnDiag.
+  int spawn_conclave_state = a[2] ? kSpawnDiagNoRequest : kSpawnDiagNoAdesc;
+  uint64_t spawn_conclave_size = 0;
   char spawn_conclave[128] = {};  // MAXCONCLAVENAME
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
@@ -854,17 +857,27 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
            persona[2], persona[3]);
     }
-    if (desc[16] > 0 && desc[17]) {
+    if (desc[16] != 0 || desc[17] != 0) {
       // _posix_spawn_args_desc[16] = conclave_id_size, [17] = conclave_id.
-      uint64_t n = desc[16];
-      if (n > sizeof(spawn_conclave) - 1) n = sizeof(spawn_conclave) - 1;
-      if (vm::range_in_guest(desc[17], n)) {
-        memcpy(spawn_conclave, reinterpret_cast<const void*>(desc[17]), static_cast<size_t>(n));
-        spawn_conclave[n] = 0;
-        have_conclave = true;
+      // XNU condition: size > 0 && size <= MAXCONCLAVENAME (128).
+      spawn_conclave_size = desc[16];
+      if (desc[16] == 0 || desc[16] > sizeof(spawn_conclave)) {
+        spawn_conclave_state = kSpawnDiagInvalidSize;
+      } else if (!desc[17]) {
+        spawn_conclave_state = kSpawnDiagNullPtr;
+      } else if (vm::range_in_guest(desc[17], sizeof(spawn_conclave))) {
+        // Native copyin(MAXCONCLAVENAME) and force-terminate [127] = 0.
+        memcpy(spawn_conclave, reinterpret_cast<const void*>(desc[17]), sizeof(spawn_conclave));
+        spawn_conclave[sizeof(spawn_conclave) - 1] = 0;
+        spawn_conclave_state = kSpawnDiagRequest;
+      } else if (vm::range_in_guest(desc[17], desc[16])) {
+        // Only the declared bytes are readable; still a usable diagnostic.
+        memcpy(spawn_conclave, reinterpret_cast<const void*>(desc[17]), static_cast<size_t>(desc[16]));
+        spawn_conclave[desc[16]] = 0;
+        spawn_conclave_state = kSpawnDiagRequest;
+      } else {
+        spawn_conclave_state = kSpawnDiagUnreadable;
       }
-      ILOG(kLoad, "posix_spawn %s: conclave_id size %llu name \"%s\"", gpath,
-           static_cast<unsigned long long>(desc[16]), have_conclave ? spawn_conclave : "(unreadable)");
     }
     if (attr) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
@@ -1033,7 +1046,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
-    if (have_conclave) exclave_note_spawn_conclave(pid, spawn_conclave);
+    // Report the conclave_id request once, from the parent, for the final guest
+    // pid (SETEXEC is reported from the child/exec side below, same pid).
+    exclave_note_spawn(gpath, pid, spawn_conclave_state == kSpawnDiagRequest && setexec ? kSpawnDiagSetexec
+                                                                                       : spawn_conclave_state,
+                       spawn_conclave_size, spawn_conclave);
     return finish(trap::Sys::ok());
   }
 
@@ -1055,7 +1072,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   }
-  if (have_conclave) exclave_note_spawn_conclave(pid, spawn_conclave);
+  if (setexec) {
+    // SETEXEC runs in place (same guest pid): native rejects conclave_id with
+    // EINVAL; diagnostics only here (no semantic change).
+    exclave_note_spawn(gpath, pid,
+                       spawn_conclave_state == kSpawnDiagRequest ? kSpawnDiagSetexec : spawn_conclave_state,
+                       spawn_conclave_size, spawn_conclave);
+  }
   // File actions.
   bool keep[1025] = {};
   if (fa) {

@@ -31,10 +31,12 @@ struct Service {
   Handle id;
   Handle owner;       // task handle
   Handle conclave;
+  uint64_t resource_id{};  // SERVICE resource id (0..191), stable for this registration
   std::string name;
   Handler handler{};
   void* handler_ctx{};
   bool active{true};
+  bool static_service{};   // registered from the static resource table at conclave start
   std::deque<std::shared_ptr<Pending>> queue;
   size_t pending{};
   size_t references{};
@@ -90,19 +92,43 @@ struct Conclave {
   Handle owner;
   ConclaveState state{ConclaveState::Created};
   Error last_error{Error::Ok};
-  std::set<uint64_t> services;
+  std::set<uint64_t> services;  // dynamic handles of services registered by this conclave
+  // Static resource name when the conclave was created from the static table
+  // (empty for dynamically created conclaves).
+  std::string static_name;
+  // Static service name -> SERVICE resource id. Assigned on first start and
+  // reused on later restarts of the same conclave object (stable id).
+  std::map<std::string, uint32_t> static_service_slots;
 };
 
 struct Domain {
   uint64_t gen{};
   uint64_t next_id{1};
+  // Monotonic allocator for SERVICE resource ids. The native interface
+  // (endpoint_call) bounds the id by CONCLAVE_SERVICE_MAX=192; ids are never
+  // reused inside one domain generation, so a revoked service's id can never
+  // alias a later registration.
+  uint32_t next_service_resource_id{1};
   std::set<uint64_t> tasks;
   std::map<uint64_t, Conclave> conclaves;
   std::map<uint64_t, std::shared_ptr<Service>> services;
+  std::map<uint32_t, std::shared_ptr<Service>> service_slots;  // resource id -> service
   std::map<uint64_t, ServiceRef> service_refs;
   std::map<uint64_t, std::shared_ptr<Endpoint>> endpoints;
   std::map<uint64_t, BufferRef> buffers;
   std::map<uint64_t, NotificationRef> notifications;
+};
+
+struct StaticServiceDecl {
+  std::string name;
+  Handler handler{};
+  void* ctx{};
+};
+
+struct StaticConclaveDecl {
+  uint64_t resource_id{};
+  std::string name;
+  std::vector<StaticServiceDecl> services;
 };
 
 struct Runtime::Impl {
@@ -114,6 +140,10 @@ struct Runtime::Impl {
   std::condition_variable cv;
   std::map<uint64_t, std::shared_ptr<Domain>> domains;  // keyed by domain handle id
   mutable Stats counters{};                             // cumulative counters
+
+  // Static resource table (xnuproxy model). Empty in production.
+  std::map<std::string, StaticConclaveDecl> static_conclaves;
+  uint64_t next_static_resource_id{1};
 
   uint64_t next_domain{1};
   Handle next_id(Domain& d);
@@ -133,6 +163,13 @@ struct Runtime::Impl {
   std::shared_ptr<Endpoint> endpoint(const Domain& d, Handle h) const;
   BufferRef* buffer_ref(Domain& d, Handle h) const;
   NotificationRef* notification_ref(Domain& d, Handle h) const;
+
+  // Allocates a SERVICE resource id in [1, kServiceResourceIdMax-1]; 0 when
+  // the domain has exhausted its resource id space.
+  uint32_t alloc_service_resource_id(Domain& d);
+  // Registers the static services declared for c.static_name. Called with mu
+  // held when the conclave transitions to Running.
+  Error register_static_services_locked(Domain& d, const Handle& conclave_handle, Conclave& c);
 
   // Effects that must run with mu held.
   void complete_locked(const std::shared_ptr<Pending>& p);

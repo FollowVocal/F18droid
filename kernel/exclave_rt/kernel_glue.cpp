@@ -5,6 +5,7 @@
 #include "trap.h"
 #include "trap88.h"
 
+#include <cstring>
 #include <ctime>
 #include <cstdio>
 
@@ -60,11 +61,80 @@ void exclave_pid_exit(int32_t pid) {
   dispatcher().pid_exit(static_cast<uint32_t>(pid));
 }
 
-void exclave_note_spawn_conclave(int32_t pid, const char* conclave_id) {
+const char* exclave_spawn_diag_name(int state) {
+  switch (state) {
+    case kSpawnDiagNoAdesc: return "no_adesc";
+    case kSpawnDiagNoRequest: return "no_request";
+    case kSpawnDiagRequest: return "request";
+    case kSpawnDiagInvalidSize: return "invalid_size";
+    case kSpawnDiagNullPtr: return "null_ptr";
+    case kSpawnDiagUnreadable: return "unreadable";
+    case kSpawnDiagSetexec: return "setexec";
+  }
+  return "unknown";
+}
+
+namespace {
+struct SpawnCounters {
+  uint64_t spawns{};
+  uint64_t with_adesc{};
+  uint64_t no_request{};
+  uint64_t requests{};
+  uint64_t invalid{};
+  uint64_t unreadable{};
+  uint64_t setexec{};
+};
+SpawnCounters& spawn_counters() {
+  static SpawnCounters* c = new SpawnCounters();
+  return *c;
+}
+bool interesting_spawn_path(const char* p) {
+  if (!p) return false;
+  return std::strstr(p, "backboardd") || std::strstr(p, "SpringBoard") || std::strstr(p, "launchd") ||
+         std::strstr(p, "runningboardd") || std::strstr(p, "BoardServices");
+}
+}  // namespace
+
+void exclave_note_spawn(const char* path, int32_t pid, int state, uint64_t id_size, const char* conclave_id) {
   const char* id = conclave_id ? conclave_id : "";
-  dispatcher().note_spawn_conclave(static_cast<uint32_t>(pid), id);
-  logf("exclave: posix_spawn pid=%d requested conclave_id=\"%s\" (no xnuproxy CONCLAVEMANAGER table: task not bound)",
-       pid, id);
+  auto& c = spawn_counters();
+  c.spawns++;
+  if (state != kSpawnDiagNoAdesc) c.with_adesc++;
+  switch (state) {
+    case kSpawnDiagNoRequest: c.no_request++; break;
+    case kSpawnDiagRequest:
+      c.requests++;
+      dispatcher().note_spawn_conclave(static_cast<uint32_t>(pid), id);
+      break;
+    case kSpawnDiagInvalidSize:
+    case kSpawnDiagNullPtr:
+      c.invalid++;
+      dispatcher().note_spawn_invalid(static_cast<uint32_t>(pid), "");
+      break;
+    case kSpawnDiagUnreadable:
+      c.unreadable++;
+      dispatcher().note_spawn_invalid(static_cast<uint32_t>(pid), "");
+      break;
+    case kSpawnDiagSetexec:
+      c.setexec++;
+      dispatcher().note_spawn_invalid(static_cast<uint32_t>(pid), id);
+      break;
+    default: break;
+  }
+  const bool nonempty = state != kSpawnDiagNoAdesc && state != kSpawnDiagNoRequest;
+  if (nonempty || interesting_spawn_path(path)) {
+    logf("exclave: spawn diag pid=%d state=%s size=%llu id=\"%s\" path=%s (recorded only; not a bind)",
+         pid, exclave_spawn_diag_name(state), static_cast<unsigned long long>(id_size), id,
+         path ? path : "?");
+  }
+  if ((c.spawns % 64) == 0) {
+    logf("exclave: spawn summary spawns=%llu with_adesc=%llu no_request=%llu requests=%llu invalid=%llu "
+         "unreadable=%llu setexec=%llu (xnuproxy static table: empty -> no binds)",
+         static_cast<unsigned long long>(c.spawns), static_cast<unsigned long long>(c.with_adesc),
+         static_cast<unsigned long long>(c.no_request), static_cast<unsigned long long>(c.requests),
+         static_cast<unsigned long long>(c.invalid), static_cast<unsigned long long>(c.unreadable),
+         static_cast<unsigned long long>(c.setexec));
+  }
 }
 
 }  // namespace idroid

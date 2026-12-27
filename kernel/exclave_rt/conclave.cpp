@@ -3,6 +3,21 @@
 
 namespace idroid::exclave_rt {
 
+Result<Handle> Runtime::conclave_create_from_static(Actor actor, std::string_view name) {
+  auto& r = *impl_;
+  std::lock_guard lock(r.mu);
+  auto d = r.access(actor);
+  if (!d) return {d.error};
+  if (!r.static_conclaves.contains(std::string(name))) return {Error::NotFound};
+  auto id = r.next_id(*d.value);
+  if (!id) return {Error::Exhausted};
+  Conclave c;
+  c.owner = actor.task;
+  c.static_name = std::string(name);
+  d.value->conclaves.emplace(id.id, std::move(c));
+  return {Error::Ok, id};
+}
+
 Result<Handle> Runtime::conclave_create(Actor actor) {
   auto& r = *impl_;
   std::lock_guard lock(r.mu);
@@ -51,13 +66,19 @@ Error Runtime::conclave_start(Actor actor, Handle handle) {
     backend = r.backend;
     backend_ctx = r.backend_ctx;
   }
-  const Error rc = backend ? backend(backend_ctx, handle, true) : Error::Unsupported;
+  Error rc = backend ? backend(backend_ctx, handle, true) : Error::Unsupported;
   {
     std::lock_guard lock(r.mu);
     auto d = r.domain(actor.domain);
     if (d) {
       auto it = d->conclaves.find(handle.id);
       if (it != d->conclaves.end() && handle.gen == d->gen && it->second.owner == actor.task) {
+        if (rc == Error::Ok) {
+          // A started conclave brings up its statically declared services: they
+          // become discoverable and callable only from this point on.
+          const Error sreg = r.register_static_services_locked(*d, handle, it->second);
+          if (sreg != Error::Ok) rc = sreg;
+        }
         it->second.state = rc == Error::Ok ? ConclaveState::Running : ConclaveState::Failed;
         it->second.last_error = rc;
       }
@@ -83,11 +104,21 @@ Error Runtime::conclave_stop(Actor actor, Handle handle) {
     return Error::InvalidState;
   c.state = ConclaveState::Stopping;
   // Services registered by this Conclave are revoked; callers waiting on them
-  // wake with Error::Exited.
+  // wake with Error::Exited. Static services are removed entirely so a lookup
+  // while stopped reports "not ready" (not found), and are re-registered with
+  // their recorded resource ids if the conclave is started again.
   for (const auto sid : c.services) {
     auto sit = dom.services.find(sid);
-    if (sit != dom.services.end()) r.revoke_service(dom, *sit->second);
+    if (sit == dom.services.end()) continue;
+    r.revoke_service(dom, *sit->second);
+    if (sit->second->static_service) {
+      if (auto slot = dom.service_slots.find(static_cast<uint32_t>(sit->second->resource_id));
+          slot != dom.service_slots.end() && slot->second == sit->second)
+        dom.service_slots.erase(slot);
+      dom.services.erase(sit);
+    }
   }
+  std::erase_if(c.services, [&](uint64_t sid) { return !dom.services.contains(sid); });
   c.state = ConclaveState::Stopped;
   r.cv.notify_all();
   return Error::Ok;

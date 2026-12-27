@@ -12,9 +12,28 @@ namespace idroid {
 uint64_t exclave_ctl_trap(const uint64_t* a, int32_t pid);
 // Guest process exit: releases every runtime object owned by that pid.
 void exclave_pid_exit(int32_t pid);
-// posix_spawn carried _posix_spawn_args_desc[16]/[17] (conclave_id_size /
-// conclave_id). Recorded for diagnostics: this kernel has no xnuproxy
-// CONCLAVEMANAGER table, so the task cannot be bound and stays conclave-less.
-void exclave_note_spawn_conclave(int32_t pid, const char* conclave_id);
+// States reported by proc.cpp posix_spawn for every evaluated spawn.
+//   NoAdesc      : posix_spawn called without a _posix_spawn_args_desc
+//   NoRequest    : args desc present, desc[16]/[17] empty (no conclave_id)
+//   Request      : valid conclave_id recorded (BindingState::Requested only)
+//   InvalidSize  : conclave_id_size == 0 with non-null pointer, or > 128
+//   NullPtr      : conclave_id_size > 0, conclave_id pointer NULL
+//   Unreadable   : conclave_id pointer not readable in the guest address space
+//   Setexec      : conclave_id with POSIX_SPAWN_SETEXEC (native: EINVAL)
+enum ExclaveSpawnDiag : int {
+  kSpawnDiagNoAdesc = 0,
+  kSpawnDiagNoRequest = 1,
+  kSpawnDiagRequest = 2,
+  kSpawnDiagInvalidSize = 3,
+  kSpawnDiagNullPtr = 4,
+  kSpawnDiagUnreadable = 5,
+  kSpawnDiagSetexec = 6,
+};
+const char* exclave_spawn_diag_name(int state);
+// Called exactly once per posix_spawn (parent side for a new child, child side
+// for SETEXEC). Records the request state for the final guest pid and emits
+// positive diagnostics: interesting image paths and every non-empty request
+// are logged, plus a periodic spawn summary counter.
+void exclave_note_spawn(const char* path, int32_t pid, int state, uint64_t id_size, const char* conclave_id);
 
 }  // namespace idroid

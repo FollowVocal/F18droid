@@ -95,9 +95,10 @@ struct ConclaveInfo {
   size_t services{};
 };
 struct ServiceInfo {
-  Handle id;
+  Handle id;            // dynamic runtime handle of the registration
   Handle owner;
   Handle conclave;
+  uint64_t resource_id{};  // exclaves SERVICE resource id (trap 88 r_id / endpoint_call id)
   size_t references{};
   size_t pending{};
   bool active{};
@@ -111,6 +112,9 @@ struct Reply {
   Error status{Error::Ok};  // application status from the handler
   Bytes payload;
 };
+// Maximum value of a SERVICE resource id (osfmk/kern/exclaves_resource.h
+// CONCLAVE_SERVICE_MAX = 192; valid resource ids are 0..191).
+constexpr uint64_t kServiceResourceIdMax = 192;
 struct Stats {
   uint64_t domains{}, tasks{}, conclaves{}, running_conclaves{};
   uint64_t services{}, active_services{}, service_refs{};
@@ -166,6 +170,21 @@ class Runtime {
   Error conclave_destroy(Actor actor, Handle conclave);
   Result<ConclaveInfo> conclave_info(Actor actor, Handle conclave);
 
+  // --- static resource table (model of xnuproxy's boot-time resource list) --
+  // Production installs NO entries: the contents of the D93 xnuproxy table are
+  // not known from local evidence, so none may be invented. Tests declare
+  // their own non-production names ("test.*") to exercise the full
+  // declaration -> task binding -> launch -> service ready -> lookup -> destroy
+  // path. A static CONCLAVE resource is attached to a task by trap 88's
+  // resolve_spawn_binding(); starting that conclave registers its declared
+  // static services (resource ids < kServiceResourceIdMax).
+  Result<uint64_t> declare_static_conclave(std::string_view name);
+  Error declare_static_service(std::string_view conclave_name, std::string_view service_name,
+                               Handler handler, void* ctx = nullptr);
+  bool has_static_conclave(std::string_view name) const;
+  // Creates a task-owned Conclave bound to a declared static resource.
+  Result<Handle> conclave_create_from_static(Actor actor, std::string_view name);
+
   // --- service registry -----------------------------------------------------
   Result<Handle> service_register(Actor actor, Handle conclave, std::string_view name, Handler handler,
                                   void* ctx = nullptr);
@@ -173,6 +192,18 @@ class Runtime {
   Error service_unregister(Actor actor, Handle service_ref);
   Error service_release(Actor actor, Handle service_ref);
   Result<ServiceInfo> service_info(Actor actor, Handle service_ref);
+  // Trap 88 lookup: find a registered service by name and return its resource
+  // id (no lookup reference handle is created). Returns the first matching
+  // service (active or not; check ServiceInfo::active).
+  Result<ServiceInfo> service_find_by_name(Actor actor, std::string_view name) const;
+  // Trap 88 lookup/endpoint_call: find an ACTIVE service of `conclave` by its
+  // SERVICE resource id (< kServiceResourceIdMax).
+  Result<ServiceInfo> service_find_by_resource_id(Actor actor, Handle conclave, uint64_t resource_id) const;
+  // Trap 88 endpoint_call software transport: runs the service's handler
+  // without the runtime lock. Fails with Error::Exited when the service was
+  // revoked before or during the call.
+  Result<Reply> service_dispatch(Actor actor, Handle conclave, uint64_t resource_id,
+                                 std::span<const uint8_t> request);
   // Server side: dequeue and run one request (if any) before timeout. Returns
   // Error::Ok when one request was served (whatever the handler returned),
   // Error::Timeout when nothing arrived, Error::Exited when the service is gone.

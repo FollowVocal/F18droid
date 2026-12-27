@@ -47,6 +47,46 @@ Handle Runtime::Impl::next_id(Domain& d) {
   return {d.next_id++, d.gen};
 }
 
+uint32_t Runtime::Impl::alloc_service_resource_id(Domain& d) {
+  // SERVICE resource ids are bounded by the native endpoint_call interface
+  // (CONCLAVE_SERVICE_MAX = 192). 0 is never issued so an unset id cannot be
+  // mistaken for a valid one. Ids are monotonic per domain generation: a
+  // revoked service id is never handed to a later registration.
+  if (d.next_service_resource_id == 0 || d.next_service_resource_id >= kServiceResourceIdMax) return 0;
+  return d.next_service_resource_id++;
+}
+
+Error Runtime::Impl::register_static_services_locked(Domain& d, const Handle& conclave_handle,
+                                                      Conclave& c) {
+  auto it = static_conclaves.find(c.static_name);
+  if (c.static_name.empty() || it == static_conclaves.end()) return Error::Ok;
+  for (const auto& decl : it->second.services) {
+    uint32_t rid = 0;
+    if (auto slot = c.static_service_slots.find(decl.name); slot != c.static_service_slots.end()) {
+      rid = slot->second;  // restart of the same conclave object: keep the stable id
+    } else {
+      rid = alloc_service_resource_id(d);
+      if (!rid) return Error::Exhausted;
+      c.static_service_slots.emplace(decl.name, rid);
+    }
+    auto id = next_id(d);
+    if (!id) return Error::Exhausted;
+    auto svc = std::make_shared<Service>();
+    svc->id = id;
+    svc->owner = c.owner;
+    svc->conclave = conclave_handle;
+    svc->resource_id = rid;
+    svc->name = decl.name;
+    svc->handler = decl.handler;
+    svc->handler_ctx = decl.ctx;
+    svc->static_service = true;
+    d.services.emplace(id.id, svc);
+    d.service_slots.emplace(rid, svc);
+    c.services.insert(id.id);
+  }
+  return Error::Ok;
+}
+
 std::shared_ptr<Domain> Runtime::Impl::domain(Handle h) const {
   if (!h) return nullptr;
   auto it = domains.find(h.id);
@@ -158,6 +198,9 @@ void Runtime::Impl::discard_task(Domain& d, uint64_t task_id) {
   std::erase_if(d.services, [&](auto& item) {
     if (item.second->owner.id != task_id) return false;
     revoke_service(d, *item.second);
+    if (auto slot = d.service_slots.find(static_cast<uint32_t>(item.second->resource_id));
+        slot != d.service_slots.end() && slot->second == item.second)
+      d.service_slots.erase(slot);
     counters.objects_destroyed++;
     return true;
   });
@@ -182,6 +225,13 @@ void Runtime::Impl::discard_task(Domain& d, uint64_t task_id) {
     }
     for (auto& [sid, svc] : d.services)
       if (svc->conclave.id == it->first) revoke_service(d, *svc);
+    std::erase_if(d.services, [&](auto& item) {
+      if (item.second->conclave.id != it->first) return false;
+      if (auto slot = d.service_slots.find(static_cast<uint32_t>(item.second->resource_id));
+          slot != d.service_slots.end() && slot->second == item.second)
+        d.service_slots.erase(slot);
+      return true;
+    });
     counters.objects_destroyed++;
     it = d.conclaves.erase(it);
   }
@@ -320,6 +370,9 @@ Error Runtime::close_handle(Actor actor, Handle handle) {
     auto svc = it->second;
     if (auto cit = dom.conclaves.find(svc->conclave.id); cit != dom.conclaves.end())
       cit->second.services.erase(svc->id.id);
+    if (auto slot = dom.service_slots.find(static_cast<uint32_t>(svc->resource_id));
+        slot != dom.service_slots.end() && slot->second == svc)
+      dom.service_slots.erase(slot);
     dom.services.erase(it);
     r.revoke_service(dom, *svc);
     r.counters.objects_destroyed++;
