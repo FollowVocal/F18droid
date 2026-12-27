@@ -1173,10 +1173,31 @@ void read_battery(Value& props) {
 
 const Value& node_properties(int node, Value& snapshot) {
   const Value& props = g_nodes[node].props;
-  if (node != g_battery) return props;
-  snapshot = props;
-  read_battery(snapshot);
-  return snapshot;
+  if (node == g_battery) {
+    snapshot = props;
+    read_battery(snapshot);
+    return snapshot;
+  }
+  // CoreBrightness BLControl's integrated-display initialisation reads "DisplayOn" and, when
+  // it is an NSNumber/CFBoolean, sets its initial DisplayMode to Active On (3) for true or
+  // Off (0) for false instead of leaving it Invalid (5). Publish it on the built-in panel's
+  // framebuffer service (not the unattached external head), always reflecting the panel's
+  // actual power state (g_panel_on, updated by RequestPowerChange) rather than a constant.
+  if (node >= 0 && static_cast<size_t>(node) < g_nodes.size() &&
+      g_nodes[node].cls == "IOMobileFramebufferShim" && !is_external_display(node) && g_panel_on) {
+    snapshot = props;
+    Value* v = nullptr;
+    for (auto& kv : snapshot.dict)
+      if (kv.first == "DisplayOn") { v = &kv.second; break; }
+    if (!v) {
+      snapshot.dict.emplace_back("DisplayOn", Value());
+      v = &snapshot.dict.back().second;
+    }
+    v->t = Value::kBool;
+    v->b = g_panel_on->load(std::memory_order_acquire);
+    return snapshot;
+  }
+  return props;
 }
 
 bool conforms(const Node& n, const std::string& cls) {
@@ -3213,6 +3234,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t cap = rd.u32();
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
+      if (g_nodes[node].cls == "IOMobileFramebufferShim")
+        logf("touchdbg pmfb-prop node=%d nm=%s hit=%d t=%d via=bytes %s", node, nm.c_str(), v ? 1 : 0, v ? (int)v->t : -1, td_who().c_str());
       if (g_nodes[node].name == "touchscreen")
         logf("touchdbg prop-get-bytes nm=%s hit=%d %s", nm.c_str(), v ? 1 : 0, td_who().c_str());
       if (!v) { out.ret = kIOReturnNoResources; return true; }
@@ -3261,6 +3284,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (log_on(Log::kMissing) &&
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
         logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");
+      if (g_nodes[node].cls == "IOMobileFramebufferShim")
+        logf("touchdbg pmfb-prop node=%d nm=%s hit=%d t=%d via=%u %s", node, nm.c_str(), v ? 1 : 0, v ? (int)v->t : -1, rq.id, td_who().c_str());
       if (g_nodes[node].name == "touchscreen")
         logf("touchdbg prop-get nm=%s hit=%d rq=%u %s", nm.c_str(), v ? 1 : 0, rq.id, td_who().c_str());
       if (!v) { out.ret = kIOReturnNotFound; return true; }
