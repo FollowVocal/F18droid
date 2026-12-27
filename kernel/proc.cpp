@@ -37,6 +37,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "exclave_rt/kernel_glue.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -532,6 +533,8 @@ void on_exit(int status) {
   shm::wake_all(&g->events);
   torch::on_process_exit();
   ipc::task_destroy(self().task, self().pid);
+  // Release every Exclave compatibility runtime object owned by the dead pid.
+  exclave_pid_exit(self().pid);
   shm::Hold h(g->lock);
   self().task_gone = true;
 }

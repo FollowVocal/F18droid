@@ -49,6 +49,14 @@ add_executable(ikernel
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
+  kernel/exclave_rt/runtime.cpp
+  kernel/exclave_rt/conclave.cpp
+  kernel/exclave_rt/registry.cpp
+  kernel/exclave_rt/endpoint.cpp
+  kernel/exclave_rt/memory.cpp
+  kernel/exclave_rt/notification.cpp
+  kernel/exclave_rt/trap88.cpp
+  kernel/exclave_rt/kernel_glue.cpp
   kernel/battery.cpp
   kernel/bluetooth.cpp
   kernel/torch.cpp

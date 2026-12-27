@@ -13,6 +13,7 @@
 #include "commpage.h"
 #include "mig.h"
 #include "iokit.h"
+#include "exclave_rt/kernel_glue.h"
 #include "ipc.h"
 #include "proc.h"
 #include "log.h"
@@ -348,6 +349,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return KERN_SUCCESS;
     case M_macx_triggers: return KERN_SUCCESS;
     case M_iokit_user_client_trap: return iokit::user_client_trap(a);
+    case M__exclaves_ctl_trap: return exclave_ctl_trap(a, proc::self_pid());
     default:
       ILOG(kMissing, "mach %s (%d)", mach_name(n), n);
       return KERN_NOT_SUPPORTED;
