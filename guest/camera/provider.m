@@ -1185,6 +1185,26 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
   return camera_diag_create_exit(err);
 }
 
+/* D93's dyld shared cache already contains a real /System/Library/MediaCapture/H16ISP.mediacapture.
+   CMCapture dlopen()s that path before dlsym()ing H16ISPCaptureDeviceCreate, so the cache image
+   shadows the provider prepared in the guest root and tries to boot real ISP hardware through
+   AppleH16CamIn. Redirect that one dlopen to this preloaded provider. */
+typedef void *(*idroid_dlopen_fn)(const char *, int);
+static void *idroid_dlopen(const char *path, int mode) {
+  static idroid_dlopen_fn real;
+  if (!real) real = (idroid_dlopen_fn)dlsym(RTLD_NEXT, "dlopen");
+  if (path && strstr(path, "H16ISP.mediacapture")) {
+    fprintf(stderr, "camera-diag: redirect dlopen %s -> /usr/libexec/idroid-h13isp.dylib\n", path);
+    void *h = real ? real("/usr/libexec/idroid-h13isp.dylib", mode) : NULL;
+    if (h) return h;
+  }
+  return real ? real(path, mode) : NULL;
+}
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+  const void *replacement;
+  const void *replacee;
+} idroidDlopenInterpose = {(const void *)&idroid_dlopen, (const void *)&dlopen};
+
 /* 22G100 CMCapture's _sCameraDriverInfo[AppleH13CamIn] dlsym()s this exact name from
    /System/Library/MediaCapture/H13ISP.mediacapture. Keep ISPCaptureDeviceCreate above
    as the original entry and forward with the same (allocator, deviceID, out) ABI. */
