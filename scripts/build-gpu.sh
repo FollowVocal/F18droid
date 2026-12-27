@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [driver | shim]     (default: lib bundle host)
+#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [driver | shim]
+#   (default: lib bundle host driver; includes the bundled Turnip driver)
 #
 #   lib     reims-vgpu's host library for Android arm64, laid out as `cargo xtask dist` lays
 #           one out on Linux: build/gpu/dist/lib/libreims_vgpu.so, bin/reims-vgpu-compile (the
@@ -294,7 +295,8 @@ CROSS
     "$NDK_BIN/llvm-strip" -o "$1/libvulkan_freedreno.so" "$M/build/src/freedreno/vulkan/libvulkan_freedreno.so"
 }
 
-[ $# -gt 0 ] || set -- lib bundle host
+# F18droid local build: bundle the Turnip driver as part of the default build instead of a separate manual command.
+[ $# -gt 0 ] || set -- lib bundle host driver
 for part in "$@"; do
     case "$part" in
         lib) build_lib ;;
