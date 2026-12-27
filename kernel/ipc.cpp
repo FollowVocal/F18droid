@@ -2739,6 +2739,140 @@ bool iokit_watch_send(uint64_t key, uint32_t msg_id, uint64_t service_node) {
   return true;
 }
 
+namespace {
+
+// libsystem_notify wire facts (verified from factory-cache libsystem_notify.dylib):
+//   notify_get_state = MIG 1018, 36-byte simple request; uint32 slot at offset 32.
+//   notify_set_state = MIG 1019, 52-byte simple one-way message:
+//     header(24) + NDR(8) + slot(u32 @32, padded to 8) + value(uint64 @40) + flags(u32 @48).
+// powerd's displayOff byte is driven by notify state of "com.apple.iokit.hid.displayStatus"
+// (powerd binary: notify_register_dispatch("com.apple.iokit.hid.displayStatus") -> callback
+// does notify_get_state and sets displayOff = (state == 0)). On real hardware the kernel
+// HID subsystem publishes that state. Our virtual panel publishes its real power state here.
+constexpr uint32_t kMigNotifyGetState = 1018;
+constexpr uint32_t kMigNotifySetState = 1019;
+const char kHidDisplayStatusName[] = "com.apple.iokit.hid.displayStatus";
+
+pthread_mutex_t g_ds_mu = PTHREAD_MUTEX_INITIALIZER;
+bool g_ds_bound = false;
+uint32_t g_ds_slot = 0;
+uint32_t g_ds_port_id = 0;
+int g_ds_reg_task = -1;
+int64_t g_ds_reg_deadline_ns = 0;
+std::atomic<int> g_ds_desired_on{-1};
+std::atomic<int> g_ds_last_sent{-1};
+
+int64_t ds_now_ns() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+void send_notify_set_state_locked(uint32_t port_id, uint32_t slot, uint64_t value) {
+  IpcHold h;
+  if (port_id == 0 || port_id >= kMaxPorts) return;
+  Port& p = g->ports[port_id];
+  if (!p.used || !p.alive) return;
+  uint8_t raw[52] = {};
+  uint32_t bits = 0x13;  // remote = MACH_MSG_TYPE_COPY_SEND, local = 0
+  uint32_t size = sizeof(raw);
+  uint32_t mid = kMigNotifySetState;
+  memcpy(raw + 0, &bits, 4);
+  memcpy(raw + 4, &size, 4);
+  memcpy(raw + 20, &mid, 4);
+  raw[28] = 1;  // NDR_record (byte order tag)
+  memcpy(raw + 32, &slot, 4);
+  memcpy(raw + 40, &value, 8);
+  Msg* m = nullptr;
+  uint64_t kr = copyin_msg(raw, sizeof(raw), bits, 0, mid, &m);
+  if (kr) {
+    logf("hid-ds: copyin_msg failed kr=%#llx", static_cast<unsigned long long>(kr));
+    return;
+  }
+  m->dest_right = R_SEND;
+  enqueue(port_id, m);
+  logf("hid-ds: notify_set_state slot=%u value=%llu sent", slot,
+       static_cast<unsigned long long>(value));
+}
+
+void note_hid_display_status_send(const MsgArgs& a) {
+  if (!vm::range_in_guest(a.buf, a.send_size)) return;
+  const uint8_t* buf = reinterpret_cast<const uint8_t*>(a.buf);
+  bool reg_seen = false;
+  if (a.id >= 1000 && a.id < 1100 && a.id != kMigNotifyGetState && a.id != kMigNotifySetState) {
+    const size_t nlen = sizeof(kHidDisplayStatusName) - 1;
+    const uint8_t* begin = buf + 24;
+    const size_t blen = a.send_size - 24;
+    for (size_t i = 0; i + nlen <= blen; ++i) {
+      if (memcmp(begin + i, kHidDisplayStatusName, nlen) == 0) {
+        reg_seen = true;
+        break;
+      }
+    }
+  }
+  uint32_t cand_port_id = 0;
+  if (a.id == kMigNotifyGetState && a.send_size >= 36) {
+    IpcHold h;
+    Entry* re = entry(a.remote);
+    if (re && !re->dead_urefs && re->port != kDead) cand_port_id = re->port;
+  }
+  bool flush_after_bind = false;
+  uint32_t slot_to_log = 0, port_to_log = 0;
+  pthread_mutex_lock(&g_ds_mu);
+  if (reg_seen) {
+    g_ds_reg_task = g_task;
+    g_ds_reg_deadline_ns = ds_now_ns() + 5000000000LL;  // 5 s window to observe its get_state
+  } else if (a.id == kMigNotifyGetState && g_ds_reg_task == g_task &&
+             ds_now_ns() < g_ds_reg_deadline_ns && cand_port_id != 0) {
+    uint32_t slot = 0;
+    memcpy(&slot, buf + 32, 4);
+    const uint32_t port_id = cand_port_id;
+    g_ds_bound = true;
+      g_ds_slot = slot;
+      g_ds_port_id = port_id;
+      g_ds_reg_task = -1;
+      g_ds_last_sent.store(-1, std::memory_order_release);
+    flush_after_bind = true;
+    slot_to_log = slot;
+    port_to_log = port_id;
+  }
+  pthread_mutex_unlock(&g_ds_mu);
+  if (flush_after_bind) {
+    logf("hid-ds: bound slot=%u port=%u task=%d pid=%d", slot_to_log, port_to_log, g_task,
+         static_cast<int>(proc::self_pid()));
+    int desired = g_ds_desired_on.load(std::memory_order_acquire);
+    if (desired < 0) desired = 1;  // panel is rendered on at boot before explicit power RPC
+    int expected = -1;
+    if (g_ds_last_sent.compare_exchange_strong(expected, desired, std::memory_order_acq_rel)) {
+      uint32_t pid_port = 0, slot = 0;
+      pthread_mutex_lock(&g_ds_mu);
+      pid_port = g_ds_port_id;
+      slot = g_ds_slot;
+      pthread_mutex_unlock(&g_ds_mu);
+      send_notify_set_state_locked(pid_port, slot, static_cast<uint64_t>(desired));
+    }
+  }
+}
+
+}  // namespace
+
+void publish_hid_display_power(bool on) {
+  g_ds_desired_on.store(on ? 1 : 0, std::memory_order_release);
+  int last = g_ds_last_sent.load(std::memory_order_acquire);
+  if (last == (on ? 1 : 0)) return;
+  uint32_t port_id = 0, slot = 0;
+  pthread_mutex_lock(&g_ds_mu);
+  const bool bound = g_ds_bound;
+  port_id = g_ds_port_id;
+  slot = g_ds_slot;
+  pthread_mutex_unlock(&g_ds_mu);
+  if (!bound) return;
+  int expected = last;
+  if (g_ds_last_sent.compare_exchange_strong(expected, on ? 1 : 0, std::memory_order_acq_rel)) {
+    send_notify_set_state_locked(port_id, slot, on ? 1ull : 0ull);
+  }
+}
+
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
                      uint64_t reply_notifier) {
   IpcHold h;
@@ -2808,6 +2942,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     }
     deallocs.run();
     if (send_err) return send_err;
+    if (a.id >= 1000 && a.id < 1100 && a.send_size >= 24 && a.send_size <= 1024) {
+      note_hid_display_status_send(a);
+    }
     // FIX-08.22 temporary diagnostic (1273): trace BackBoard MIG sends (sender pid/comm + raw body).
     if (a.id >= 0x5b8000u && a.id < 0x5c0000u) {
       char hex[160] = {};

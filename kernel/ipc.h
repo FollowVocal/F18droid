@@ -154,6 +154,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
                      uint64_t reply_notifier = 0);
 
+// Virtual built-in display power mirrored to the HID/display Darwin notification
+// ("com.apple.iokit.hid.displayStatus") through Guest notifyd's real MIG state API.
+void publish_hid_display_power(bool on);
+
 // Create the initial notifier right in the kernel. kernel_send transfers it with
 // the registration reply. The watcher holds a weak key.
 uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node);

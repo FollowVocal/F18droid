@@ -3712,6 +3712,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           } else {
             g_panel_on->store(on, std::memory_order_release);
             hostlink::power(on);
+            ipc::publish_hid_display_power(on);
             logf("touchdbg disp0 RequestPowerChange on=%d %s", on ? 1 : 0, td_who().c_str());
             if (!on) swaps_blank();
           }
