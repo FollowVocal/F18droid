@@ -3089,8 +3089,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       const int32_t pid = proc::self_pid();
       proc::Info pi{};
       if (proc::info_of_pid(pid, &pi)) memcpy(comm, pi.comm, 16);
-      logf("touchdbg mig-send id=0x%x(%u) size=%u remote=%u pid=%d comm=%s body=%s",
-           a.id, a.id, a.send_size, a.remote, static_cast<int>(pid), comm, hex);
+      (void)0;
       ucontext_t* uc = c.uc;
       if (uc) {
         char stk[600];
@@ -3111,7 +3110,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           if (sn >= static_cast<int>(sizeof stk) - 24 || f[0] <= fp) break;
           fp = f[0];
         }
-        logf("touchdbg mig-stack id=0x%x pid=%d comm=%s%s", a.id, static_cast<int>(pid), comm, stk);
+        (void)0;
       }
     }
     if (kind != mig::Kobj::kNone) {

@@ -105,7 +105,7 @@ void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   uint64_t td_pkts = 0, td_touch = 0;
-  logf("ikernel: touchdbg touch-main-start fd=%d hostpid=%d guestpid=%d", fd, (int)getpid(), (int)proc::self_pid());
+  (void)0;
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
@@ -166,21 +166,18 @@ void* touch_main(void* arg) {
       pthread_mutex_unlock(&g_lock);
       continue;
     } else {
-      logf("ikernel: touchdbg unknown-magic-break fd=%d magic=0x%x hostpid=%d", fd, magic, (int)getpid());
+      (void)0;
       break;
     }
     ++td_pkts;
     if (in.kind == Input::kTouch || in.kind == Input::kKey) {
       if (in.kind == Input::kTouch) ++td_touch;
       if (in.kind == Input::kKey || in.b != 1 || (td_touch % 25) == 1)
-        logf("ikernel: touchdbg socket-in pkt=%llu touch=%llu kind=%d f=%u ph=%u x=%.4f y=%.4f at=%llu fd=%d sink=%d hostpid=%d guestpid=%d",
-             (unsigned long long)td_pkts, (unsigned long long)td_touch, static_cast<int>(in.kind), in.a, in.b, in.x, in.y,
-             (unsigned long long)in.time_ns, fd, g_sink.load() ? 1 : 0, (int)getpid(), (int)proc::self_pid());
+        (void)0;
     }
     if (InputSink sink = g_sink.load()) sink(in);
   }
-  logf("ikernel: touchdbg touch-main-end fd=%d pkts=%llu touch=%llu hostpid=%d", fd, (unsigned long long)td_pkts,
-       (unsigned long long)td_touch, (int)getpid());
+  (void)0;
   Input ended{};
   ended.kind = Input::kDisconnected;
   ended.source = fd;
@@ -368,12 +365,12 @@ void* listen_main(void*) {
   if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
     // Another process has the panel (a second framebuffer client), or no network.
     logf("ikernel: panel link: cannot listen on %s:%d: errno %d", bind_label, g_port, errno);
-    logf("ikernel: touchdbg listen-fail port=%d errno=%d hostpid=%d guestpid=%d", g_port, errno, (int)getpid(), (int)proc::self_pid());
+    (void)0;
     if (ls >= 0) close(ls);
     return nullptr;
   }
   logf("ikernel: panel link on %s:%d", bind_label, g_port);
-  logf("ikernel: touchdbg listen-ok port=%d hostpid=%d guestpid=%d", g_port, (int)getpid(), (int)proc::self_pid());
+  (void)0;
   while (true) {
     int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
@@ -1481,7 +1478,7 @@ void torch_after_fork(bool child) {
   g_torch_fds_lock.unlock();
 }
 
-void set_input_sink(InputSink sink) { logf("ikernel: touchdbg set_input_sink prev=%p new=%p guestpid=%d hostpid=%d", (void*)g_sink.load(), (void*)sink, (int)proc::self_pid(), (int)getpid()); g_sink.store(sink); }
+void set_input_sink(InputSink sink) { (void)0; g_sink.store(sink); }
 
 void power(bool on) {
   pthread_mutex_lock(&g_lock);

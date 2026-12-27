@@ -2327,7 +2327,7 @@ bool hid_enqueue(HidService& d, const void* data, uint32_t size) {
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     uint64_t kr = ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
     if (d.usage_page == kUsagePageDigitizer && kr != 0)
-      logf("touchdbg hid-notify-fail node=%d port=%u kr=%llu", d.node, d.notify_port, (unsigned long long)kr);
+      (void)0;
   }
   return true;
 }
@@ -2412,7 +2412,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // edge swipes (Home, Control Center, back) are only recognized for touches that began
   // that way. The state keeps the flag for every report of that contact, to its lift.
   if (!hidfmt::touch_state_update(g_touch_state, finger, phase, x, y, kRimX, kRimY)) {
-    logf("touchdbg state-update-reject f=%u ph=%u x=%.4f y=%.4f", finger, phase, x, y);
+    (void)0;
     return;
   }
   const bool trace_move = phase == 1 && log_on(Log::kFrames);
@@ -2429,8 +2429,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   bool enq = size ? hid_enqueue(d, entry, static_cast<uint32_t>(size)) : false;
   static uint64_t s_td_enq_log = 0;
   if (phase != 1 || (++s_td_enq_log % 25) == 1)
-    logf("touchdbg touch-enq f=%u ph=%u size=%zu enq=%d sender=%llu t_ns=%llu %s", finger, phase, size, enq ? 1 : 0,
-         (unsigned long long)sender, (unsigned long long)timestamp, td_who().c_str());
+    (void)0;
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -2641,8 +2640,7 @@ void td_touch_set_props(int node, const Request& rq) {
     if (td_sp_seen[dedup] >= 4) return;
     td_sp_seen[dedup]++;
   }
-  logf("touchdbg set-props node=%d name=%s rq=%u keys=[%s] m=%.280s %s", node, g_nodes[node].name.c_str(), rq.id,
-       keys.c_str(), (parsed ? describe(v).c_str() : "-"), td_who().c_str());
+  (void)0;
 }
 
 // Properties the HID event system sets on a service (io_registry_entry_set_properties or
@@ -2758,12 +2756,10 @@ void input_from_host(const hostlink::Input& in) {
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
     if (in.b != 1 || (in_seq % 25) == 1 || !d || !d->queue || !d->notify_port)
-      logf("touchdbg input-from-host n=%llu kind=%d f=%u ph=%u x=%.4f y=%.4f t=%llu src=%d has_d=%d q=%d np=%u %s sum=%s",
-           (unsigned long long)in_seq, static_cast<int>(in.kind), in.a, in.b, in.x, in.y, (unsigned long long)in.time_ns,
-           in.source, d ? 1 : 0, (d && d->queue) ? 1 : 0, d ? d->notify_port : 0, td_who().c_str(), td_hid_summary_locked().c_str());
+      (void)0;
     if (d) {
       if (!d->queue || !d->notify_port || in.a >= 5) {
-        logf("touchdbg drop-no-queue-or-port-or-finger f=%u q=%d np=%u", in.a, d->queue ? 1 : 0, d->notify_port);
+        (void)0;
         return;
       }
       const auto& f = g_touch_state[in.a];
@@ -2772,7 +2768,7 @@ void input_from_host(const hostlink::Input& in) {
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
         g_finger_source[in.a] = in.source;
       } else if (g_finger_source[in.a] != in.source) {
-        logf("touchdbg drop-source-mismatch f=%u src=%d owner=%d", in.a, in.source, g_finger_source[in.a]);
+        (void)0;
         return;
       }
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
@@ -2782,7 +2778,7 @@ void input_from_host(const hostlink::Input& in) {
         // Otherwise a down can reach the trackpad and its up be lost to the touchscreen.
         static const int touchscreen = hid_node_of(kUsagePageDigitizer, kUsageTouchScreen);
         if (touchscreen >= 0) {
-          logf("touchdbg drop-no-hid-client-for-touchscreen node=%d sum=%s", touchscreen, td_hid_summary_locked().c_str());
+          (void)0;
           return;
         }
       }
@@ -3156,8 +3152,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       bool mres = matches(node, m);
       if (mres || ms.find("HID") != std::string::npos || ms.find("Usage") != std::string::npos)
-        logf("touchdbg match-prop node=%d name=%s match=%d %s m=%.180s", node, g_nodes[node].name.c_str(), mres ? 1 : 0,
-             td_who().c_str(), describe(m).c_str());
+        (void)0;
       out.u32(mres ? 1 : 0);
       return true;
     }
@@ -3169,8 +3164,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<int> found = match_all(m);
       {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        logf("touchdbg match-svc req=%u found=%zu ids=[%s] %s m=%.180s", rq.id, found.size(), td_ids_locked(found).c_str(),
-             td_who().c_str(), describe(m).c_str());
+        (void)0;
       }
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
@@ -3199,8 +3193,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // iterator is still the snapshot it always was.
       {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        logf("touchdbg notify-reg type=%s found=%zu ids=[%s] nports=%u port0=%u %s m=%.180s", type.c_str(), found.size(),
-             td_ids_locked(found).c_str(), rq.nports, rq.nports ? rq.ports[0] : 0, td_who().c_str(), describe(m).c_str());
+        (void)0;
       }
       if (parsed && kind != iokitwatch::kNone && rq.nports >= 1 && rq.ports[0]) {
         const uint64_t wake = ipc::iokit_watch_port(rq.ports[0]);
@@ -3225,9 +3218,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const std::string key = std::to_string(node) + ":" + type;
         std::lock_guard<std::mutex> lk(td_in_mu);
         if (td_in_seen[key]++ < 2)
-          logf("touchdbg interest-reg node=%d name=%s type=%s %s", node,
-               (node >= 0 && node < (int)g_nodes.size()) ? g_nodes[node].name.c_str() : "-", type.c_str(),
-               td_who().c_str());
+          (void)0;
       }
       if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
         battery::Report rep{};
@@ -3328,9 +3319,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
       if (g_nodes[node].cls == "IOMobileFramebufferShim")
-        logf("touchdbg pmfb-prop node=%d nm=%s hit=%d t=%d via=bytes %s", node, nm.c_str(), v ? 1 : 0, v ? (int)v->t : -1, td_who().c_str());
+        (void)0;
       if (g_nodes[node].name == "touchscreen")
-        logf("touchdbg prop-get-bytes nm=%s hit=%d %s", nm.c_str(), v ? 1 : 0, td_who().c_str());
+        (void)0;
       if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
       if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
@@ -3378,9 +3369,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
         logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");
       if (g_nodes[node].cls == "IOMobileFramebufferShim")
-        logf("touchdbg pmfb-prop node=%d nm=%s hit=%d t=%d via=%u %s", node, nm.c_str(), v ? 1 : 0, v ? (int)v->t : -1, rq.id, td_who().c_str());
+        (void)0;
       if (g_nodes[node].name == "touchscreen")
-        logf("touchdbg prop-get nm=%s hit=%d rq=%u %s", nm.c_str(), v ? 1 : 0, rq.id, td_who().c_str());
+        (void)0;
       if (!v) { out.ret = kIOReturnNotFound; return true; }
       std::vector<uint8_t> bytes;
       if (rq.id == 2805 || rq.id == 2855) {
@@ -3510,8 +3501,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         h->queue = reinterpret_cast<uint32_t*>(addr);
         h->queue[0] = kHidQueueSize;
       }
-      logf("touchdbg map-hid-queue node=%d name=%s qsize=%u np=%u %s", c.node, n.name.c_str(), h->queue[0],
-           h->notify_port, td_who().c_str());
+      (void)0;
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
       return true;
@@ -3523,9 +3513,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
         hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
-        logf("touchdbg set-notify-port node=%d name=%s nports=%u port=%u type=%u %s sum=%s", conn->node,
-             g_nodes[conn->node].name.c_str(), rq.nports, rq.nports ? rq.ports[0] : 0, rq.nports > 1 ? rq.ports[1] : 0,
-             td_who().c_str(), td_hid_summary_locked().c_str());
+        (void)0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -3541,7 +3529,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         release_fast_path(*conn);
       }
       if (rq.id == 2816 && conn && g_nodes[conn->node].name == "touchscreen")
-        logf("touchdbg close-service node=%d %s", conn->node, td_who().c_str());
+        (void)0;
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
         td_touch_set_props(n, rq);
@@ -3564,8 +3552,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool is_hid_open = conforms(g_nodes[node], "IOHIDEventService") || g_nodes[node].cls == "IOHIDResource" ||
                                conforms(g_nodes[node], "IOHIDSystem");
       if (is_hid_open)
-        logf("touchdbg iosvc-open node=%d name=%s cls=%s type=0x%x(%u) %s", node, g_nodes[node].name.c_str(),
-             g_nodes[node].cls.c_str(), type, type, td_who().c_str());
+        (void)0;
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.
@@ -3595,12 +3582,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) {
-          logf("touchdbg open-deny-fastpath node=%d name=%s %s", node, g_nodes[node].name.c_str(), td_who().c_str());
+          (void)0;
           out.ret = kIOReturnUnsupported; return true;
         }
       } else if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) {
-          logf("touchdbg open-deny-type node=%d name=%s type=0x%x %s", node, g_nodes[node].name.c_str(), type, td_who().c_str());
+          (void)0;
           out.ret = kIOReturnUnsupported; return true;
         }
         std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -3617,8 +3604,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (is_hid_open) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        logf("touchdbg iosvc-open-ok node=%d name=%s type=0x%x %s sum=%s", node, g_nodes[node].name.c_str(), type,
-             td_who().c_str(), td_hid_summary_locked().c_str());
+        (void)0;
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result
@@ -3831,7 +3817,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_panel_on->store(on, std::memory_order_release);
             hostlink::power(on);
             ipc::publish_hid_display_power(on);
-            logf("touchdbg disp0 RequestPowerChange on=%d %s", on ? 1 : 0, td_who().c_str());
+            (void)0;
             if (!on) swaps_blank();
           }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
@@ -4008,8 +3994,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             memcpy(obytes.data(), &q, sizeof q);
           }
         } else if (selector > 1) {
-          logf("touchdbg extmethod-hid-unsupported node=%d name=%s sel=%u scal=%zu inb=%zu ool_out=%llu %s",
-               cn.node, g_nodes[cn.node].name.c_str(), selector, scalars.size(), inband.size(), (unsigned long long)ool_out, td_who().c_str());
+          (void)0;
           out.ret = kIOReturnUnsupported;
           return true;
         }
@@ -4019,8 +4004,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (conn && (conforms(g_nodes[conn->node], "IOHIDEventService") || g_nodes[conn->node].cls == "IOHIDResource" ||
                    conforms(g_nodes[conn->node], "IOHIDSystem")))
-        logf("touchdbg extmethod node=%d name=%s sel=%u ret=0x%x written=%u %s", conn->node,
-             g_nodes[conn->node].name.c_str(), selector, out.ret, inband_out, td_who().c_str());
+        (void)0;
       if (cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim") {
         static std::mutex td_meth_mu;
         static std::map<std::string, int> td_meth_seen;
@@ -4030,9 +4014,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           std::string sc;
           for (size_t si = 0; si < scalars.size() && si < 4; ++si)
             sc += (si ? "," : "") + std::to_string(scalars[si]);
-          logf("touchdbg extmethod-pmfb cls=%s node=%d sel=%u scal=[%s] inb=%zu ret=0x%x oscal0=%llu %s",
-               cls.c_str(), cn.node, selector, sc.c_str(), inband.size(), out.ret,
-               scalar_out >= 1 ? (unsigned long long)oscal[0] : 0ull, td_who().c_str());
+          (void)0;
         }
       }
       out.inband(obytes.data(), inband_out);
