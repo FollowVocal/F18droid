@@ -42,6 +42,8 @@ void cellular_state_init(cellular_state_t *out) {
     snprintf(out->internet, sizeof(out->internet), "unavailable");
     snprintf(out->sim_selection, sizeof(out->sim_selection), "unavailable");
     snprintf(out->sim_slots, sizeof(out->sim_slots), "unavailable");
+    snprintf(out->updated_ms, sizeof(out->updated_ms), "unavailable");
+    snprintf(out->sequence, sizeof(out->sequence), "unavailable");
 }
 
 static int set_field(cellular_state_t *out, const char *key, const char *val, size_t len) {
@@ -58,6 +60,8 @@ static int set_field(cellular_state_t *out, const char *key, const char *val, si
     else if (strcmp(key, "internet") == 0) copy_value(out->internet, sizeof(out->internet), val, len);
     else if (strcmp(key, "sim_selection") == 0) copy_value(out->sim_selection, sizeof(out->sim_selection), val, len);
     else if (strcmp(key, "sim_slots") == 0) copy_value(out->sim_slots, sizeof(out->sim_slots), val, len);
+    else if (strcmp(key, "updated_ms") == 0) copy_value(out->updated_ms, sizeof(out->updated_ms), val, len);
+    else if (strcmp(key, "sequence") == 0) copy_value(out->sequence, sizeof(out->sequence), val, len);
     else return 0;  // forward-compatible: unknown keys are ignored, not guessed
     return 1;
 }

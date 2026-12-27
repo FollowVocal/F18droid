@@ -288,6 +288,8 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_ASSIST:
             case KeyEvent.KEYCODE_VOICE_ASSIST:
             case KeyEvent.KEYCODE_F1:
+                android.util.Log.i("iDroidKey", "function key code=" + e.getKeyCode()
+                        + " action=" + e.getAction() + " enabled=" + sideKeyEnabled());
                 if (sideKeyEnabled() && panel != null && hasWindowFocus() && panel.showsIos()) {
                     if (e.getRepeatCount() == 0 && e.getAction() == KeyEvent.ACTION_DOWN) sideKey();
                     return true;
@@ -688,6 +690,7 @@ public final class MainActivity extends Activity {
 
     /** R118.3-KEY: the function key sends the HID consumer Screenshot usage to the guest. */
     private void sideKey() {
+        android.util.Log.i("iDroidKey", "function key -> HID consumer 0x65");
         link.key(PanelLink.USAGE_SCREENSHOT, true);
         link.key(PanelLink.USAGE_SCREENSHOT, false);
     }

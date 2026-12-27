@@ -45,6 +45,9 @@ final class CellularLink {
     private final File guestFile;
     private final Object lock = new Object();
     private TelephonyCallback callback;
+    private SubscriptionManager subscriptionManager;
+    private SubscriptionManager.OnSubscriptionsChangedListener subscriptions;
+    private long sequence;
     private ServiceState serviceState;
     private SignalStrength signalStrength;
     private TelephonyDisplayInfo displayInfo;
@@ -93,6 +96,17 @@ final class CellularLink {
     }
 
     synchronized void stop() {
+        unregisterCallback();
+        if (subscriptions != null && subscriptionManager != null) {
+            try { subscriptionManager.removeOnSubscriptionsChangedListener(subscriptions); }
+            catch (RuntimeException ignored) { }
+        }
+        subscriptions = null;
+        subscriptionManager = null;
+    }
+
+    /** Unregisters the current TelephonyCallback and clears all state owned by that registration. */
+    private void unregisterCallback() {
         TelephonyCallback cb = callback;
         callback = null;
         TelephonyManager registered = callbackTm;
@@ -100,6 +114,26 @@ final class CellularLink {
         if (cb != null && registered != null) {
             try { registered.unregisterTelephonyCallback(cb); } catch (RuntimeException ignored) { }
         }
+        synchronized (lock) {
+            serviceState = null;
+            signalStrength = null;
+            displayInfo = null;
+        }
+        simOperator = "";
+        networkOperator = "";
+    }
+
+    /** R119: subscription add/remove/default-data change re-selects and clears old snapshots. */
+    private synchronized void subscriptionsChanged() {
+        if (!permissionGranted) {
+            write(CellularStatus.stamp(CellularStatus.unavailable("denied"),
+                    System.currentTimeMillis(), ++sequence));
+            return;
+        }
+        unregisterCallback();
+        selectSubscription();
+        registerCallback();
+        publish();
     }
 
     private void selectSubscription() {
@@ -155,25 +189,42 @@ final class CellularLink {
             return;
         }
         selectSubscription();
-        if (tm != null) {
-            try {
-                serviceState = tm.getServiceState();
-            } catch (RuntimeException e) {
-                serviceState = null;
+        registerCallback();
+        try {
+            subscriptionManager = app.getSystemService(SubscriptionManager.class);
+            if (subscriptionManager != null) {
+                subscriptions = new SubscriptionManager.OnSubscriptionsChangedListener() {
+                    @Override public void onSubscriptionsChanged() { subscriptionsChanged(); }
+                };
+                subscriptionManager.addOnSubscriptionsChangedListener(app.getMainExecutor(), subscriptions);
             }
-            try { simOperator = tm.getSimOperatorName(); } catch (RuntimeException ignored) { }
-            try { networkOperator = tm.getNetworkOperatorName(); } catch (RuntimeException ignored) { }
-            callback = new Callback();
-            try {
-                tm.registerTelephonyCallback(app.getMainExecutor(), callback);
-                callbackTm = tm;
-            } catch (RuntimeException e) {
-                callback = null;
-                callbackTm = null;
-                Log.w(TAG, "Telephony callback unavailable", e);
-            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Subscription listener unavailable", e);
+            subscriptions = null;
         }
         publish();
+    }
+
+    /** Registers callbacks with the currently selected subscription's TelephonyManager. */
+    private void registerCallback() {
+        TelephonyManager chosen = tm;
+        if (chosen == null) return;
+        try {
+            serviceState = chosen.getServiceState();
+        } catch (RuntimeException e) {
+            serviceState = null;
+        }
+        try { simOperator = chosen.getSimOperatorName(); } catch (RuntimeException ignored) { }
+        try { networkOperator = chosen.getNetworkOperatorName(); } catch (RuntimeException ignored) { }
+        callback = new Callback();
+        try {
+            chosen.registerTelephonyCallback(app.getMainExecutor(), callback);
+            callbackTm = chosen;
+        } catch (RuntimeException e) {
+            callback = null;
+            callbackTm = null;
+            Log.w(TAG, "Telephony callback unavailable", e);
+        }
     }
 
     private final class Callback extends TelephonyCallback implements
@@ -181,16 +232,19 @@ final class CellularLink {
             TelephonyCallback.SignalStrengthsListener,
             TelephonyCallback.DisplayInfoListener {
         @Override public void onServiceStateChanged(ServiceState state) {
+            if (callback != this) return;  // stale callback from an older subscription selection
             synchronized (lock) { serviceState = state; }
             publish();
         }
 
         @Override public void onSignalStrengthsChanged(SignalStrength strength) {
+            if (callback != this) return;
             synchronized (lock) { signalStrength = strength; }
             publish();
         }
 
         @Override public void onDisplayInfoChanged(TelephonyDisplayInfo info) {
+            if (callback != this) return;
             synchronized (lock) { displayInfo = info; }
             publish();
         }
@@ -253,6 +307,8 @@ final class CellularLink {
     }
 
     private void write(String text) {
+        if (!text.contains("updated_ms="))
+            text = CellularStatus.stamp(text, System.currentTimeMillis(), ++sequence);
         if (!writeAtomically(file, text)) {
             Log.w(TAG, "Cannot publish cellular-state");
             return;

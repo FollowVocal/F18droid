@@ -48,5 +48,7 @@ int main(int argc, char **argv) {
     printf("internet=%s\n", parsed == 0 ? state.internet : "unavailable");
     printf("sim_selection=%s\n", parsed == 0 ? state.sim_selection : "unavailable");
     printf("sim_slots=%s\n", parsed == 0 ? state.sim_slots : "unavailable");
+    printf("updated_ms=%s\n", parsed == 0 ? state.updated_ms : "unavailable");
+    printf("sequence=%s\n", parsed == 0 ? state.sequence : "unavailable");
     return parsed == 0 && strcmp(state.available, "true") == 0 ? 0 : 1;
 }
