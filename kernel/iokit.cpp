@@ -3030,6 +3030,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
   Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
   Iterator* const iter = kind == Kobj::kIoIterator ? g_iters.at(rq.kobj_data) : nullptr;
+  const bool cam_node = node >= 0 &&
+                        (g_nodes[node].cls.find("CamIn") != std::string::npos ||
+                         g_nodes[node].cls.find("Scaler") != std::string::npos);
+  if (cam_node && rq.id != 2801 && rq.id != 2802 && !said_before(0xCA000000ull | rq.id))
+    logf("ikernel: camnode rpc=%u cls=%s", rq.id, g_nodes[node].cls.c_str());
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }
     return true;
@@ -3068,6 +3073,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const size_t i = iter->pos.fetch_add(1, std::memory_order_relaxed);
         if (i < iter->items.size()) item = iter->items[i];
       }
+      if (item >= 0 && (g_nodes[item].cls.find("CamIn") != std::string::npos ||
+                        g_nodes[item].cls.find("Scaler") != std::string::npos))
+        logf("ikernel: camiter item=%d cls=%s", item, g_nodes[item].cls.c_str());
       out.ports.push_back(object_port(item));
       return true;
     }
@@ -3279,6 +3287,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
         v = node_properties(c, snapshot).get(nm.c_str());
+      if (cam_node && !said_before(0xCA200000ull | (std::hash<std::string>()(nm) & 0xfffff)))
+        logf("ikernel: camprop node=%s name=%s found=%d", g_nodes[node].cls.c_str(), nm.c_str(), v ? 1 : 0);
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -3455,6 +3465,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
       uint32_t type = rd.u32();
+      if (cam_node) logf("ikernel: camopen cls=%s type=%u", g_nodes[node].cls.c_str(), type);
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
       const bool is_hid_open = conforms(g_nodes[node], "IOHIDEventService") || g_nodes[node].cls == "IOHIDResource" ||
                                conforms(g_nodes[node], "IOHIDSystem");
@@ -3546,6 +3557,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
       }
       uint32_t selector = rd.u32();
+      const bool cam_conn = conn && (g_nodes[conn->node].cls.find("CamIn") != std::string::npos ||
+                                     g_nodes[conn->node].cls.find("Scaler") != std::string::npos);
+      if (cam_conn) logf("ikernel: cammethod cls=%s type=%u sel=%u", g_nodes[conn->node].cls.c_str(),
+                         conn->type, selector);
       std::vector<uint64_t> scalars = rd.scalars();
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();

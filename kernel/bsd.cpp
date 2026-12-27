@@ -320,7 +320,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+  if (int e = at_path(dirfd, p, follow, host_path)) {
+    if (gpth && strstr(gpth, "MediaCapture")) logf("ikernel: open-cam %s -> err %d", gpth, e);
+    return Sys::fail(e);
+  }
+  if (gpth && strstr(gpth, "MediaCapture"))
+    logf("ikernel: open-cam %s -> %s flags=%#x", gpth, host_path, dflags);
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
