@@ -492,8 +492,16 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (!state->properties)
     state->properties = [[NSMutableDictionary alloc] init];
   const bool outputProperty = is_output_dictionary_property(k);
-  if (outputProperty)
+  if (outputProperty) {
     state->outputsChanged = true;
+  } else if (v && CFGetTypeID(v) != CFNumberGetTypeID() && CFGetTypeID(v) != CFBooleanGetTypeID()) {
+    fprintf(stderr, "camera-diag: set prop=%s type=%s\n", name.UTF8String,
+            CFGetTypeID(v) == CFDictionaryGetTypeID() ? "dict" :
+            CFGetTypeID(v) == CFArrayGetTypeID() ? "array" : "other");
+  } else {
+    fprintf(stderr, "camera-diag: set prop=%s scalar=%s\n", name.UTF8String,
+            v ? "yes" : "no");
+  }
   old = state->properties[name];
   if (v && outputProperty && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
     NSDictionary *incoming = (NSDictionary *)v;
