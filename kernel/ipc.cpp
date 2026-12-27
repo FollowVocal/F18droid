@@ -2742,15 +2742,16 @@ bool iokit_watch_send(uint64_t key, uint32_t msg_id, uint64_t service_node) {
 namespace {
 
 // libsystem_notify wire facts (verified from factory-cache libsystem_notify.dylib):
-//   notify_get_state = MIG 1018, 36-byte simple request; uint32 slot at offset 32.
-//   notify_set_state = MIG 1019, 52-byte simple one-way message:
-//     header(24) + NDR(8) + slot(u32 @32, padded to 8) + value(uint64 @40) + flags(u32 @48).
-// powerd's displayOff byte is driven by notify state of "com.apple.iokit.hid.displayStatus"
-// (powerd binary: notify_register_dispatch("com.apple.iokit.hid.displayStatus") -> callback
-// does notify_get_state and sets displayOff = (state == 0)). On real hardware the kernel
-// HID subsystem publishes that state. Our virtual panel publishes its real power state here.
+//   notify_register_dispatch -> MIG 1026 (0x402), one-way: NDR(24..31), len(36), name C-string at +40.
+//   notify_get_state         -> MIG 1018 (0x3fa), 36-byte request: uint32 slot (ctx+0x30) at offset 32.
+//   notify_set_state (slot)  -> MIG 1020 (0x3fc), 48-byte request, reply MIG 1120 (0x460):
+//     header(24) + NDR(8) + slot(u32 @32) + value(uint64 @36, unaligned) + flags(u32 @44).
+// powerd sets displayOff = (notify_state("com.apple.iokit.hid.displayStatus") == 0). On real
+// hardware the kernel HID subsystem publishes that state; our virtual built-in panel publishes
+// its real power state to Guest notifyd using the real slot learned from its registration/query.
 constexpr uint32_t kMigNotifyGetState = 1018;
-constexpr uint32_t kMigNotifySetState = 1019;
+constexpr uint32_t kMigNotifyRegister = 1026;
+constexpr uint32_t kMigNotifySetState = 1020;
 const char kHidDisplayStatusName[] = "com.apple.iokit.hid.displayStatus";
 
 pthread_mutex_t g_ds_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2758,9 +2759,13 @@ bool g_ds_bound = false;
 uint32_t g_ds_slot = 0;
 uint32_t g_ds_port_id = 0;
 int g_ds_reg_task = -1;
+pthread_t g_ds_reg_thread = 0;
 int64_t g_ds_reg_deadline_ns = 0;
 std::atomic<int> g_ds_desired_on{-1};
 std::atomic<int> g_ds_last_sent{-1};
+uint32_t g_ds_reply_port = 0;
+int g_ds_reply_task = -1;
+uint32_t g_ds_reply_name = 0;
 
 int64_t ds_now_ns() {
   struct timespec ts{};
@@ -2768,30 +2773,53 @@ int64_t ds_now_ns() {
   return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
+// Caller must hold IpcHold. Drains MIG 1120 replies from our kernel-only reply port.
+void drain_ds_replies_locked() {
+  if (!g_ds_reply_port || g_ds_reply_port >= kMaxPorts) return;
+  Port& rp = g->ports[g_ds_reply_port];
+  while (rp.head) {
+    Msg* m = rp.head;
+    rp.head = m->next;
+    if (rp.count) --rp.count;
+    if (!rp.head) rp.tail = nullptr;
+    uint32_t ret = 0xffffffffu;
+    if (m->body && m->body_len >= 12) memcpy(&ret, m->body + 8, 4);
+    logf("hid-ds: notifyd set_state reply id=%u size_body=%u ret=%u", m->id, m->body_len, ret);
+    destroy_msg(m);
+  }
+}
+
 void send_notify_set_state_locked(uint32_t port_id, uint32_t slot, uint64_t value) {
   IpcHold h;
+  drain_ds_replies_locked();
   if (port_id == 0 || port_id >= kMaxPorts) return;
   Port& p = g->ports[port_id];
   if (!p.used || !p.alive) return;
-  uint8_t raw[52] = {};
-  uint32_t bits = 0x13;  // remote = MACH_MSG_TYPE_COPY_SEND, local = 0
+  if (!g_ds_reply_port) g_ds_reply_port = alloc_port(Kind::kNormal);
+  if (g_ds_reply_task != g_task || !entry(g_ds_reply_name) ||
+      entry(g_ds_reply_name)->port != g_ds_reply_port) {
+    g_ds_reply_name = insert(g_ds_reply_port, R_SEND);
+    g_ds_reply_task = g_task;
+  }
+  uint8_t raw[48] = {};
+  uint32_t bits = 0x1313;  // remote = COPY_SEND(19), local = COPY_SEND(19)
   uint32_t size = sizeof(raw);
   uint32_t mid = kMigNotifySetState;
   memcpy(raw + 0, &bits, 4);
   memcpy(raw + 4, &size, 4);
   memcpy(raw + 20, &mid, 4);
-  raw[28] = 1;  // NDR_record (byte order tag)
+  raw[28] = 1;  // NDR_record byte-order field
   memcpy(raw + 32, &slot, 4);
-  memcpy(raw + 40, &value, 8);
+  memcpy(raw + 36, &value, 8);
   Msg* m = nullptr;
-  uint64_t kr = copyin_msg(raw, sizeof(raw), bits, 0, mid, &m);
+  uint64_t kr = copyin_msg(raw, sizeof(raw), bits, g_ds_reply_name, mid, &m);
   if (kr) {
-    logf("hid-ds: copyin_msg failed kr=%#llx", static_cast<unsigned long long>(kr));
+    logf("hid-ds: copyin_msg 1020 failed kr=%#llx", static_cast<unsigned long long>(kr));
     return;
   }
   m->dest_right = R_SEND;
   enqueue(port_id, m);
-  logf("hid-ds: notify_set_state slot=%u value=%llu sent", slot,
+  logf("hid-ds: notify_set_state(1020) slot=%u value=%llu sent", slot,
        static_cast<unsigned long long>(value));
 }
 
@@ -2799,15 +2827,10 @@ void note_hid_display_status_send(const MsgArgs& a) {
   if (!vm::range_in_guest(a.buf, a.send_size)) return;
   const uint8_t* buf = reinterpret_cast<const uint8_t*>(a.buf);
   bool reg_seen = false;
-  if (a.id >= 1000 && a.id < 1100 && a.id != kMigNotifyGetState && a.id != kMigNotifySetState) {
-    const size_t nlen = sizeof(kHidDisplayStatusName) - 1;
-    const uint8_t* begin = buf + 24;
-    const size_t blen = a.send_size - 24;
-    for (size_t i = 0; i + nlen <= blen; ++i) {
-      if (memcmp(begin + i, kHidDisplayStatusName, nlen) == 0) {
-        reg_seen = true;
-        break;
-      }
+  const size_t nlen = sizeof(kHidDisplayStatusName);  // includes trailing NUL
+  if (a.id == kMigNotifyRegister && a.send_size >= 40 + nlen) {
+    if (strncmp(reinterpret_cast<const char*>(buf + 40), kHidDisplayStatusName, nlen) == 0) {
+      reg_seen = true;
     }
   }
   uint32_t cand_port_id = 0;
@@ -2821,20 +2844,21 @@ void note_hid_display_status_send(const MsgArgs& a) {
   pthread_mutex_lock(&g_ds_mu);
   if (reg_seen) {
     g_ds_reg_task = g_task;
-    g_ds_reg_deadline_ns = ds_now_ns() + 5000000000LL;  // 5 s window to observe its get_state
-  } else if (a.id == kMigNotifyGetState && g_ds_reg_task == g_task &&
-             ds_now_ns() < g_ds_reg_deadline_ns && cand_port_id != 0) {
+    g_ds_reg_thread = pthread_self();
+    g_ds_reg_deadline_ns = ds_now_ns() + 3000000000LL;  // 3 s window on the SAME thread
+  } else if (!g_ds_bound && a.id == kMigNotifyGetState && g_ds_reg_task == g_task &&
+             g_ds_reg_thread == pthread_self() && ds_now_ns() < g_ds_reg_deadline_ns &&
+             cand_port_id != 0) {
     uint32_t slot = 0;
     memcpy(&slot, buf + 32, 4);
-    const uint32_t port_id = cand_port_id;
     g_ds_bound = true;
-      g_ds_slot = slot;
-      g_ds_port_id = port_id;
-      g_ds_reg_task = -1;
-      g_ds_last_sent.store(-1, std::memory_order_release);
+    g_ds_slot = slot;
+    g_ds_port_id = cand_port_id;
+    g_ds_reg_task = -1;
+    g_ds_last_sent.store(-1, std::memory_order_release);
     flush_after_bind = true;
     slot_to_log = slot;
-    port_to_log = port_id;
+    port_to_log = cand_port_id;
   }
   pthread_mutex_unlock(&g_ds_mu);
   if (flush_after_bind) {
@@ -2844,13 +2868,11 @@ void note_hid_display_status_send(const MsgArgs& a) {
     if (desired < 0) desired = 1;  // panel is rendered on at boot before explicit power RPC
     int expected = -1;
     if (g_ds_last_sent.compare_exchange_strong(expected, desired, std::memory_order_acq_rel)) {
-      uint32_t pid_port = 0, slot = 0;
-      pthread_mutex_lock(&g_ds_mu);
-      pid_port = g_ds_port_id;
-      slot = g_ds_slot;
-      pthread_mutex_unlock(&g_ds_mu);
-      send_notify_set_state_locked(pid_port, slot, static_cast<uint64_t>(desired));
+      send_notify_set_state_locked(port_to_log, slot_to_log, static_cast<uint64_t>(desired));
     }
+  } else if (g_ds_bound && a.id == kMigNotifyGetState) {
+    IpcHold h;
+    drain_ds_replies_locked();
   }
 }
 
