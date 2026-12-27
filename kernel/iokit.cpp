@@ -613,7 +613,46 @@ void add_virtual_services() {
         idp.dict.push_back(part.dict[0]);
       }
       put("IODisplayParameters", std::move(idp));
-      logf("backlight-compat: published in-memory AppleARMBacklight node idx=%zu id=%llu under AppleARMPE",
+
+      // CoreBrightness BLControl curve init reads two properties directly from the backlight
+      // io_service_t via IORegistryEntryCreateCFProperty / IORegistryEntrySearchCFProperty:
+      // (1) "backlight-calibration-parameters" (CFDictionary): when present with matching
+      // CFTypeID, CoreBrightness branches past the pre-curve-table interpolation calls
+      // (0x1ba6eb0ec -> 0x1ba6eb19c) that otherwise dereference NULL [obj+0x48].
+      // All ten fields are read via CFNumberGetValue and divided by 65536.0 (16.16 fixed point).
+      Value calib; calib.t = Value::kDict;
+      const std::vector<std::pair<const char*, uint64_t>> cal_entries = {
+          {"current-for-max-backlight", 20ULL * 65536ULL},
+          {"current-for-mid-backlight", 8ULL * 65536ULL},
+          {"hardware-max-current-limit", 30ULL * 65536ULL},
+          {"lMaxProduct", 800ULL * 65536ULL},
+          {"lMidProduct", 150ULL * 65536ULL},
+          {"lMinProduct", 2ULL * 65536ULL},
+          {"lMaxPanel", 800ULL * 65536ULL},
+          {"lMidPanel", 150ULL * 65536ULL},
+          {"lMinPanel", 2ULL * 65536ULL},
+          {"milliAmps2NitsScaleFactor", 40ULL * 65536ULL},
+      };
+      for (const auto& e : cal_entries) calib.dict.emplace_back(e.first, nval(e.second));
+      put("backlight-calibration-parameters", std::move(calib));
+
+      // (2) "backlight-marketing-table" (CFData): array of little-endian int32 16.16 nits
+      // values; CoreBrightness divides each by 65536.0 into the [obj+0x48] float curve table.
+      // Provide 65 monotonically increasing points from 2.0 nits to 800.0 nits (min/max match
+      // lMinPanel / lMaxPanel above and the BrightnessMilliNits range).
+      Value mtable; mtable.t = Value::kData;
+      for (int i = 0; i <= 64; ++i) {
+        double nits = 2.0 + (800.0 - 2.0) * (static_cast<double>(i) / 64.0);
+        int64_t fixed = static_cast<int64_t>(nits * 65536.0 + 0.5);
+        uint32_t u = static_cast<uint32_t>(fixed);
+        mtable.s.push_back(static_cast<char>(u & 0xff));
+        mtable.s.push_back(static_cast<char>((u >> 8) & 0xff));
+        mtable.s.push_back(static_cast<char>((u >> 16) & 0xff));
+        mtable.s.push_back(static_cast<char>((u >> 24) & 0xff));
+      }
+      put("backlight-marketing-table", std::move(mtable));
+
+      logf("backlight-compat: published in-memory AppleARMBacklight node idx=%zu id=%llu under AppleARMPE (with calib+marketing-table)",
            g_nodes.size() - 1, (unsigned long long)g_nodes.back().id);
     }
   }
