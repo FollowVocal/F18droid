@@ -280,6 +280,19 @@ public final class MainActivity extends Activity {
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKey(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP, e.getAction() == KeyEvent.ACTION_DOWN);
                 return true;
+            // R118.3-KEY: opt-in mapping of this phone's independent function key (reported by
+            // uinput_nav as KEY_CAMERA/KEY_SEARCH; vendor may use ASSIST/F1) to an iPhone action.
+            // Off by default, so Android keeps the key's own behaviour.
+            case KeyEvent.KEYCODE_CAMERA:
+            case KeyEvent.KEYCODE_SEARCH:
+            case KeyEvent.KEYCODE_ASSIST:
+            case KeyEvent.KEYCODE_VOICE_ASSIST:
+            case KeyEvent.KEYCODE_F1:
+                if (sideKeyEnabled() && panel != null && hasWindowFocus() && panel.showsIos()) {
+                    if (e.getRepeatCount() == 0 && e.getAction() == KeyEvent.ACTION_DOWN) sideKey();
+                    return true;
+                }
+                return super.dispatchKeyEvent(e);
             // A headset's or keyboard's media keys: the consumer page's, as an iPhone's accessories send them.
             case KeyEvent.KEYCODE_HEADSETHOOK:
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: usage = PanelLink.USAGE_PLAY_PAUSE; break;
@@ -290,8 +303,12 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
             default: return super.dispatchKeyEvent(e);
         }
-        if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
-            link.key(usage, e.getAction() == KeyEvent.ACTION_DOWN);
+        if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP)) {
+            boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+            if (down) heldUsage = usage;
+            else if (heldUsage == usage) heldUsage = 0;
+            link.key(usage, down);
+        }
         return true;
     }
 
@@ -647,6 +664,7 @@ public final class MainActivity extends Activity {
         if (mic != null) mic.focus(false);
         if (panel != null) panel.cancelTouches();
         returnKey.cancel();
+        releaseKeys();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
@@ -661,6 +679,32 @@ public final class MainActivity extends Activity {
     // be the emergency slider) and the side button pressed; as either comes up, the side button
     // and volume up are let go, and nothing more is sent until both are up.
     private boolean volUpHeld, volDownHeld, chord, iosVolUp, iosVolDown;
+    private int heldUsage;
+    private static final String SIDE_KEY = "side_key_action";
+
+    private boolean sideKeyEnabled() {
+        return getSharedPreferences("panel", MODE_PRIVATE).getBoolean(SIDE_KEY, false);
+    }
+
+    /** R118.3-KEY: the function key runs the iPhone screenshot chord (side + volume up). */
+    private void sideKey() {
+        link.key(PanelLink.USAGE_POWER, true);
+        link.key(PanelLink.USAGE_VOLUME_UP, true);
+        link.key(PanelLink.USAGE_POWER, false);
+        link.key(PanelLink.USAGE_VOLUME_UP, false);
+    }
+
+    /** Lets go of every HID key this activity may still hold when focus or the foreground ends. */
+    private void releaseKeys() {
+        if (iosVolDown) link.key(PanelLink.USAGE_VOLUME_DOWN, false);
+        if (iosVolDown || iosVolUp || chord) {
+            link.key(PanelLink.USAGE_POWER, false);
+            if (iosVolUp) link.key(PanelLink.USAGE_VOLUME_UP, false);
+        }
+        if (heldUsage != 0) link.key(heldUsage, false);
+        volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;
+        heldUsage = 0;
+    }
 
     private void volumeKey(boolean up, boolean down) {
         if (up) volUpHeld = down; else volDownHeld = down;
@@ -702,6 +746,7 @@ public final class MainActivity extends Activity {
         } else {
             if (panel != null) panel.cancelTouches();
             returnKey.cancel();
+            releaseKeys();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
         bluetooth.focus(resumed && hasFocus && !isInPictureInPictureMode());

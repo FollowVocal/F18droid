@@ -41,6 +41,7 @@ final class PanelLink {
     /** The Home button. */
     static final int USAGE_HOME = 0x40;
     // Media keys of the consumer page (HID Usage Tables, 15).
+    static final int USAGE_SCREENSHOT = 0x65;
     static final int USAGE_PLAY = 0xB0, USAGE_PAUSE = 0xB1, USAGE_NEXT = 0xB5, USAGE_PREVIOUS = 0xB6,
             USAGE_PLAY_PAUSE = 0xCD, USAGE_MUTE = 0xE2;
 

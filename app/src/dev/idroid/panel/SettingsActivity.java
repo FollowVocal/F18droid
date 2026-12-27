@@ -377,6 +377,11 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
+            if (current == Device.IPHONE16PRO) {
+                ui.switchRow(guest, getString(R.string.side_key), getString(R.string.side_key_detail),
+                        prefs.getBoolean("side_key_action", false),
+                        (button, checked) -> prefs.edit().putBoolean("side_key_action", checked).apply());
+            }
             boolean cameraOn = prefs.getBoolean(CameraLink.ENABLED, true);
             ui.switchRow(guest, getString(R.string.settings_camera),
                     getString(R.string.settings_camera_detail) + "\n" + getString(CameraControl.state(this)),

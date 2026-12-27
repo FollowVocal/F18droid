@@ -21,4 +21,6 @@
     <string name="nav_confirm_restart">Restart the current iOS guest?</string>
     <string name="nav_back">Back</string>
     <string name="nav_switcher">App Switcher</string>
+    <string name="side_key">Function key as iPhone screenshot</string>
+    <string name="side_key_detail">iPhone 16 Pro only. When on, this phone’s independent function key sends the iPhone side + volume up screenshot shortcut while F18 is in front. Off keeps Android’s own behaviour.</string>
 </resources>
