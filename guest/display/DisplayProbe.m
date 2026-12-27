@@ -1,6 +1,6 @@
-// FIX-08.23 temporary CoreBrightness server-state probe v3 (injected ONLY into backboardd).
-// Read-only diagnostics: swizzles preserve original behavior; writes logs to stderr (ikernel.log).
+// FIX-08.23 temporary CoreBrightness server-state probe v4 (injected ONLY into backboardd).
 #include <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <mach-o/dyld.h>
@@ -11,13 +11,20 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <mach/kern_return.h>
 
 extern void *IOHIDServiceClientCopyProperty(void *service, void *key);
 extern void *IORegistryEntryCreateCFProperty(unsigned int entry, void *key, void *allocator, unsigned int options);
-extern void *IORegistryEntrySearchCFProperty(unsigned int entry, const char *plane, void *key, void *allocator, unsigned int options);
+extern kern_return_t IOConnectCallMethod(unsigned int conn, uint32_t selector, const uint64_t *in, uint32_t inCnt,
+                                         const void *inStruct, size_t inStructCnt, uint64_t *out, uint32_t *outCnt,
+                                         void *outStruct, size_t *outStructCnt);
+extern kern_return_t IOConnectCallScalarMethod(unsigned int conn, uint32_t selector, const uint64_t *in, uint32_t inCnt,
+                                               uint64_t *out, uint32_t *outCnt);
+extern kern_return_t IOConnectCallStructMethod(unsigned int conn, uint32_t selector, const void *inStruct,
+                                               size_t inStructCnt, void *outStruct, size_t *outStructCnt);
 
 static void plog(const char *fmt, ...) {
-    char buf[1200];
+    char buf[1300];
     va_list ap; va_start(ap, fmt);
     int n = snprintf(buf, sizeof(buf), "CBPROBE ");
     n += vsnprintf(buf + n, sizeof(buf) - n - 2, fmt, ap);
@@ -30,361 +37,257 @@ static void plog(const char *fmt, ...) {
 static int looks_objc_ptr(uintptr_t p) {
     return (p >= 0x100000000ULL && (p & 0x7) == 0) || ((p >> 56) >= 0x80);
 }
-static const char *safe_cls(uintptr_t p) {
-    if (!p) return "nil";
-    if (!looks_objc_ptr(p)) return "raw-nonptr";
-    const char *n = object_getClassName((id)p);
-    return n ? n : "?";
-}
 static NSString *safe_desc(id o) {
     if (!o) return @"(nil)";
     NSString *s = nil;
     @try { s = [o description]; } @catch (...) { s = @"<desc-exc>"; }
     if (!s) return @"(null-desc)";
-    if (s.length > 140) s = [s substringToIndex:140];
+    if (s.length > 200) s = [s substringToIndex:200];
     return s;
 }
-static uint32_t raw_u32_ivar(id self, const char *name, uint32_t defv) {
-    if (!self) return defv;
-    Ivar iv = class_getInstanceVariable(object_getClass(self), name);
-    if (!iv) return defv;
-    ptrdiff_t off = ivar_getOffset(iv);
-    if (off < 8 || off > 4096) return defv;
-    return *(uint32_t *)((char *)(void *)self + off);
+
+// ---- Dedup helpers ----
+static NSString *g_seen_keys[600]; static int g_seen_n = 0;
+static int seen_once_key(NSString *s) {
+    if (!s) return 0;
+    for (int i = 0; i < g_seen_n; i++) if ([g_seen_keys[i] isEqualToString:s]) return 0;
+    if (g_seen_n < 600) g_seen_keys[g_seen_n++] = s;
+    return 1;
 }
-static int raw_i64_ivar(id self, const char *name, int defv) {
-    if (!self) return defv;
-    Ivar iv = class_getInstanceVariable(object_getClass(self), name);
-    if (!iv) return defv;
-    ptrdiff_t off = ivar_getOffset(iv);
-    if (off < 8 || off > 4096) return defv;
-    return (int)(*(long long *)((char *)(void *)self + off));
-}
-static id get_obj_ivar(id self, const char *nm) {
-    if (!self) return nil;
-    Ivar iv = class_getInstanceVariable(object_getClass(self), nm);
-    if (!iv) return nil;
-    const char *te = ivar_getTypeEncoding(iv);
-    if (!te || te[0] != '@') return nil;
-    ptrdiff_t off = ivar_getOffset(iv);
-    if (off < 8 || off > 4096) return nil;
-    id v = *(id *)((char *)(void *)self + off);
-    return looks_objc_ptr((uintptr_t)v) ? v : nil;
+static uint64_t g_io_keys[600]; static int g_io_n = 0;
+static int seen_once_u64(uint64_t k) {
+    for (int i = 0; i < g_io_n; i++) if (g_io_keys[i] == k) return 0;
+    if (g_io_n < 600) g_io_keys[g_io_n++] = k;
+    return 1;
 }
 
-// ---- C interpose ----
-static int key_interesting(NSString *ks) {
-    if (!ks) return 0;
-    return ([ks rangeOfString:@"Display"].location != NSNotFound || [ks rangeOfString:@"Power"].location != NSNotFound
-        || [ks rangeOfString:@"Brightness"].location != NSNotFound || [ks rangeOfString:@"AOT"].location != NSNotFound
-        || [ks rangeOfString:@"AOD"].location != NSNotFound || [ks rangeOfString:@"AlwaysOn"].location != NSNotFound
-        || [ks rangeOfString:@"factor"].location != NSNotFound);
-}
 static void *my_hid_copy(void *c, void *k) {
     void *r = IOHIDServiceClientCopyProperty(c, k);
     NSString *ks = k ? [(NSString *)k description] : nil;
-    if (key_interesting(ks))
-        plog("IOHIDCopyProp key=%s -> cls=%s val=%s", ks.UTF8String, safe_cls((uintptr_t)r),
-             (r && looks_objc_ptr((uintptr_t)r)) ? safe_desc((id)r).UTF8String : "raw");
+    BOOL interesting = ks && ([ks rangeOfString:@"Brightness" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                              [ks rangeOfString:@"Power" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                              [ks rangeOfString:@"Display" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                              [ks rangeOfString:@"Capab" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    if (interesting || (!r && ks && seen_once_key([NSString stringWithFormat:@"HIDNIL:%@", ks]))) {
+        if (interesting || seen_once_u64((uint64_t)(uintptr_t)0)) { (void)seen_once_u64; }
+        static int last_nil_logged[1] = {0}; (void)last_nil_logged;
+        // For nil: already deduped by seen_once_key above. For interesting non-nil: dedupe by (svc, key, valdesc).
+        if (!interesting || seen_once_key([NSString stringWithFormat:@"HIDV:%p:%@:%@", c, ks, safe_desc((id)r)]))
+            plog("IOHIDProp svc=%p key=%s -> %s %s", c, ks.UTF8String, r ? object_getClassName(r) : "nil",
+                 r ? safe_desc((id)r).UTF8String : "");
+    }
     return r;
 }
 static void *my_ioreg_create(unsigned int e, void *k, void *al, unsigned int opt) {
     void *r = IORegistryEntryCreateCFProperty(e, k, al, opt);
     NSString *ks = k ? [(NSString *)k description] : nil;
-    if (key_interesting(ks))
-        plog("IORegCreateProp entry=%u key=%s -> cls=%s val=%s", e, ks.UTF8String, safe_cls((uintptr_t)r),
-             (r && looks_objc_ptr((uintptr_t)r)) ? safe_desc((id)r).UTF8String : "raw");
+    BOOL reg_int = ks && ([ks rangeOfString:@"Brightness" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                          [ks rangeOfString:@"Power" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                          [ks rangeOfString:@"Display" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                          [ks rangeOfString:@"Capab" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                          [ks rangeOfString:@"Backlight" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    if ((r && reg_int) || (r && seen_once_key([NSString stringWithFormat:@"REGV:%u:%@", e, ks])) ||
+        (!r && ks && seen_once_key([NSString stringWithFormat:@"REG:%u:%@", e, ks]))) {
+        if (r && !reg_int && !seen_once_key([NSString stringWithFormat:@"REGDONE:%u:%@", e, ks])) return r;
+        // Log all non-nil properties on request and all nil keys once per (entry,key)
+        plog("IORegProp entry=%u key=%s -> %s %s", e, ks.UTF8String, r ? object_getClassName(r) : "nil",
+             r ? safe_desc((id)r).UTF8String : "");
+    }
     return r;
 }
-static void *my_ioreg_search(unsigned int e, const char *pl, void *k, void *al, unsigned int opt) {
-    void *r = IORegistryEntrySearchCFProperty(e, pl, k, al, opt);
-    NSString *ks = k ? [(NSString *)k description] : nil;
-    if (key_interesting(ks))
-        plog("IORegSearchProp entry=%u key=%s -> cls=%s val=%s", e, ks.UTF8String, safe_cls((uintptr_t)r),
-             (r && looks_objc_ptr((uintptr_t)r)) ? safe_desc((id)r).UTF8String : "raw");
-    return r;
+static kern_return_t my_io_conn_method(unsigned int conn, uint32_t sel, const uint64_t *in, uint32_t inCnt,
+                                        const void *inS, size_t inSCnt, uint64_t *out, uint32_t *outCnt,
+                                        void *outS, size_t *outSCnt) {
+    uint32_t oc = outCnt ? *outCnt : 0;
+    size_t osc = outSCnt ? *outSCnt : 0;
+    kern_return_t kr = IOConnectCallMethod(conn, sel, in, inCnt, inS, inSCnt, out, outCnt, outS, outSCnt);
+    if (kr != 0) {
+        uint64_t k = ((uint64_t)conn << 32) ^ ((uint64_t)sel << 8) ^ (uint64_t)(uint32_t)kr;
+        if (seen_once_u64(k ^ 0xA000000000000000ULL))
+            plog("IOConnMethod conn=0x%x sel=%u inCnt=%u kr=0x%x", conn, sel, inCnt, (unsigned)kr);
+    } else if (out && oc >= 1 && out[0] != 0) {
+        uint64_t k = ((uint64_t)conn << 32) ^ ((uint64_t)sel << 8) ^ (out[0] & 0xffffULL);
+        if (seen_once_u64(k ^ 0xB000000000000000ULL))
+            plog("IOConnMethodNZ conn=0x%x sel=%u in0=%llu out0=%llu", conn, sel,
+                 (unsigned long long)(inCnt ? in[0] : 0), (unsigned long long)out[0]);
+    }
+    (void)osc;
+    return kr;
+}
+static kern_return_t my_io_conn_scalar(unsigned int conn, uint32_t sel, const uint64_t *in, uint32_t inCnt,
+                                       uint64_t *out, uint32_t *outCnt) {
+    kern_return_t kr = IOConnectCallScalarMethod(conn, sel, in, inCnt, out, outCnt);
+    uint64_t v = (out && outCnt && *outCnt) ? out[0] : 0;
+    if (kr != 0 || v != 0) {
+        uint64_t k = ((uint64_t)conn << 32) ^ ((uint64_t)sel << 8) ^ (v & 0xffffULL) ^ (uint32_t)kr;
+        if (seen_once_u64(k ^ 0xC000000000000000ULL))
+            plog("IOConnScalar conn=0x%x sel=%u in0=%llu kr=0x%x out0=%llu", conn, sel,
+                 (unsigned long long)(inCnt ? in[0] : 0), (unsigned)kr, (unsigned long long)v);
+    }
+    return kr;
+}
+static kern_return_t my_io_conn_struct(unsigned int conn, uint32_t sel, const void *inS, size_t inSCnt,
+                                      void *outS, size_t *outSCnt) {
+    size_t osc = outSCnt ? *outSCnt : 0;
+    kern_return_t kr = IOConnectCallStructMethod(conn, sel, inS, inSCnt, outS, outSCnt);
+    if (kr != 0) {
+        uint64_t k = ((uint64_t)conn << 32) ^ ((uint64_t)sel << 8) ^ (uint64_t)(uint32_t)kr;
+        if (seen_once_u64(k ^ 0xD000000000000000ULL))
+            plog("IOConnStruct conn=0x%x sel=%u kr=0x%x inSC=%zu", conn, sel, (unsigned)kr, inSCnt);
+    }
+    (void)osc;
+    return kr;
 }
 struct cb_ip_s { const void *repl; const void *orig; };
 __attribute__((used)) static const struct cb_ip_s cb_ip_list[] __attribute__((section("__DATA,__interpose"))) = {
     {(const void *)my_hid_copy, (const void *)&IOHIDServiceClientCopyProperty},
     {(const void *)my_ioreg_create, (const void *)&IORegistryEntryCreateCFProperty},
-    {(const void *)my_ioreg_search, (const void *)&IORegistryEntrySearchCFProperty},
+    {(const void *)my_io_conn_method, (const void *)&IOConnectCallMethod},
+    {(const void *)my_io_conn_scalar, (const void *)&IOConnectCallScalarMethod},
+    {(const void *)my_io_conn_struct, (const void *)&IOConnectCallStructMethod},
 };
+
+static id call_noarg_safe(id target, const char *selname) {
+    if (!target) return nil;
+    SEL s = sel_registerName(selname);
+    if (![target respondsToSelector:s]) return nil;
+    @try { return ((id (*)(id, SEL))objc_msgSend)(target, s); }
+    @catch (...) { return nil; }
+}
+static id raw_obj_ivar(id self, const char *nm) {
+    if (!self) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(self), nm);
+    if (!iv) return nil;
+    const char *te = ivar_getTypeEncoding(iv);
+    if (!te || te[0] != '@') return nil;
+    id v = *(id *)((char *)(void *)self + ivar_getOffset(iv));
+    return looks_objc_ptr((uintptr_t)v) ? v : nil;
+}
+static void inspect_brt(id bt, id cont) {
+    static int done = 0;
+    if (done || !bt) return;
+    done = 1;
+    plog("BRTCTL inspect bt=%p cls=%s", bt, object_getClassName(bt));
+    // Print exact IMP & owner class of getBrightnessCapabilities
+    SEL gs = sel_registerName("getBrightnessCapabilities");
+    Class bc = object_getClass(bt);
+    for (int depth = 0; bc && depth < 6; depth++) {
+        unsigned int n = 0; Method *ml = class_copyMethodList(bc, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *sn = sel_getName(method_getName(ml[i]));
+            if (strstr(sn, "Capabilities") || strstr(sn, "capabilit") || strstr(sn, "forwarding") || strstr(sn, "Property")) {
+                plog("BRT_METHOD cls=%s sel=%s imp=%p enc=%s", class_getName(bc), sn, (void *)method_getImplementation(ml[i]), method_getTypeEncoding(ml[i]));
+            }
+        }
+        if (ml) free(ml);
+        bc = class_getSuperclass(bc);
+    }
+    id cap1 = call_noarg_safe(bt, "getBrightnessCapabilities");
+    plog("BRTCTL getBrightnessCapabilities -> %s desc=%s", cap1 ? object_getClassName(cap1) : "nil", safe_desc(cap1).UTF8String);
+    id cap2 = call_noarg_safe(bt, "brightnessCapabilities");
+    plog("BRTCTL brightnessCapabilities -> %s desc=%s", cap2 ? object_getClassName(cap2) : "nil", safe_desc(cap2).UTF8String);
+    // Underlying device at offset 0x10 (from init disasm [self+0x10])
+    id dev = *(id *)((char *)(void *)bt + 0x10);
+    plog("BRTCTL dev@0x10=%p cls=%s desc=%s", dev, dev && looks_objc_ptr((uintptr_t)dev) ? object_getClassName(dev) : "badptr", dev && looks_objc_ptr((uintptr_t)dev) ? safe_desc(dev).UTF8String : "");
+    if (dev && looks_objc_ptr((uintptr_t)dev)) {
+        id dcap1 = call_noarg_safe(dev, "getBrightnessCapabilities");
+        plog("DEV getBrightnessCapabilities -> %s desc=%s", dcap1 ? object_getClassName(dcap1) : "nil", safe_desc(dcap1).UTF8String);
+        id dcap2 = call_noarg_safe(dev, "brightnessCapabilities");
+        plog("DEV brightnessCapabilities -> %s desc=%s", dcap2 ? object_getClassName(dcap2) : "nil", safe_desc(dcap2).UTF8String);
+        // dump dev ivars (up to 4 superclasses)
+        Class dc = object_getClass(dev);
+        for (int dp2 = 0; dc && dp2 < 4; dp2++) {
+            unsigned int in = 0; Ivar *il = class_copyIvarList(dc, &in);
+            for (unsigned int j = 0; j < in && j < 40; j++) {
+                const char *tn = ivar_getTypeEncoding(il[j]);
+                ptrdiff_t off = ivar_getOffset(il[j]);
+                if (off >= 8 && off < 1024) {
+                    if (tn && tn[0] == '@') {
+                        id v = *(id *)((char *)(void *)dev + off);
+                        if (v && looks_objc_ptr((uintptr_t)v))
+                            plog("DEV_IV %s obj=%p cls=%s desc=%s", ivar_getName(il[j]), v, object_getClassName(v), safe_desc(v).UTF8String);
+                        else
+                            plog("DEV_IV %s rawobj=0x%lx", ivar_getName(il[j]), (unsigned long)(uintptr_t)v);
+                    } else {
+                        uint64_t u = *(uint64_t *)((char *)(void *)dev + (off & ~7UL));
+                        plog("DEV_IV %s (%s) raw=%llx", ivar_getName(il[j]), tn, (unsigned long long)u);
+                    }
+                }
+            }
+            if (il) free(il);
+            dc = class_getSuperclass(dc);
+        }
+        // Also call common property queries on dev for DisplayOn
+        id don = ((id (*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("valueForKey:"), @"DisplayOn");
+        plog("DEV valueForKey DisplayOn -> %s %s", don ? object_getClassName(don) : "nil", safe_desc(don).UTF8String);
+    }
+    (void)cont;
+}
 
 typedef uintptr_t (*imp6_t)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-
-// ---- Generic slot wrappers for initWithBacklight* & setup* ----
-#define NSLOTS 24
-static IMP orig_slots[NSLOTS];
-static const char *tag_slots[NSLOTS];
-static int nslots = 0;
-
-static uintptr_t slot_dispatch(int slot, uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
-    const char *tag = (slot < nslots) ? tag_slots[slot] : "unk";
-    id obj = (id)self;
-    NSString *tagNs = [NSString stringWithUTF8String:tag];
-    if ([tagNs hasPrefix:@"init"]) {
-        uint32_t backlight = (uint32_t)(a2 & 0xffffffffu);
-        plog("MODINIT %s enter self=%p cls=%s backlightPort=0x%x(%u) a3=0x%lx(%s) a4=%p(%s) extra_ivar_ctrl=%p",
-             tag, (void *)self, safe_cls(self), backlight, backlight,
-             (unsigned long)a3, safe_cls(a3), (void *)a4, safe_cls(a4), NULL);
-        uintptr_t r = ((imp6_t)orig_slots[slot])(self, cmd, a2, a3, a4, a5);
-        plog("MODINIT %s exit ret=%p cls=%s desc=%s", tag, (void *)r, r ? safe_cls(r) : "nil",
-             r ? safe_desc((id)r).UTF8String : "nil");
-        return r;
-    } else {
-        plog("CONTSETUP %s enter self=%p _brtCtl=%s _dispSvc=0x%x _armBl=0x%x _dispCtrlMod=%s _harmony=%s _displayMode(blc unknown)",
-             tag, (void *)self, safe_cls((uintptr_t)get_obj_ivar(obj, "_brtCtl")),
-             raw_u32_ivar(obj, "_displayService", 0xdead), raw_u32_ivar(obj, "_armBacklightDisplayService", 0xdead),
-             safe_cls((uintptr_t)get_obj_ivar(obj, "_displayControlModule")),
-             safe_cls((uintptr_t)get_obj_ivar(obj, "_harmonyContainer")));
-        uintptr_t r = ((imp6_t)orig_slots[slot])(self, cmd, a2, a3, a4, a5);
-        plog("CONTSETUP %s exit ret=%p(%s) _dispCtrlMod=%p(%s) _harmony=%p(%s) _brtCtl=%p(%s)",
-             tag, (void *)r, safe_cls(r),
-             get_obj_ivar(obj, "_displayControlModule"), safe_cls((uintptr_t)get_obj_ivar(obj, "_displayControlModule")),
-             get_obj_ivar(obj, "_harmonyContainer"), safe_cls((uintptr_t)get_obj_ivar(obj, "_harmonyContainer")),
-             get_obj_ivar(obj, "_brtCtl"), safe_cls((uintptr_t)get_obj_ivar(obj, "_brtCtl")));
-        return r;
-    }
-}
-
-static uintptr_t s0(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(0,a,b,c,d,e,f);}
-static uintptr_t s1(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(1,a,b,c,d,e,f);}
-static uintptr_t s2(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(2,a,b,c,d,e,f);}
-static uintptr_t s3(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(3,a,b,c,d,e,f);}
-static uintptr_t s4(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(4,a,b,c,d,e,f);}
-static uintptr_t s5(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(5,a,b,c,d,e,f);}
-static uintptr_t s6(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(6,a,b,c,d,e,f);}
-static uintptr_t s7(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(7,a,b,c,d,e,f);}
-static uintptr_t s8(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(8,a,b,c,d,e,f);}
-static uintptr_t s9(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(9,a,b,c,d,e,f);}
-static uintptr_t s10(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(10,a,b,c,d,e,f);}
-static uintptr_t s11(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(11,a,b,c,d,e,f);}
-static uintptr_t s12(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(12,a,b,c,d,e,f);}
-static uintptr_t s13(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(13,a,b,c,d,e,f);}
-static uintptr_t s14(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(14,a,b,c,d,e,f);}
-static uintptr_t s15(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(15,a,b,c,d,e,f);}
-static uintptr_t s16(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(16,a,b,c,d,e,f);}
-static uintptr_t s17(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(17,a,b,c,d,e,f);}
-static uintptr_t s18(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(18,a,b,c,d,e,f);}
-static uintptr_t s19(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(19,a,b,c,d,e,f);}
-static uintptr_t s20(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(20,a,b,c,d,e,f);}
-static uintptr_t s21(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(21,a,b,c,d,e,f);}
-static uintptr_t s22(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(22,a,b,c,d,e,f);}
-static uintptr_t s23(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f){return slot_dispatch(23,a,b,c,d,e,f);}
-static IMP repl_fns[NSLOTS] = {
-    (IMP)s0,(IMP)s1,(IMP)s2,(IMP)s3,(IMP)s4,(IMP)s5,(IMP)s6,(IMP)s7,
-    (IMP)s8,(IMP)s9,(IMP)s10,(IMP)s11,(IMP)s12,(IMP)s13,(IMP)s14,(IMP)s15,
-    (IMP)s16,(IMP)s17,(IMP)s18,(IMP)s19,(IMP)s20,(IMP)s21,(IMP)s22,(IMP)s23
-};
-static void hook_slot(Class cls, SEL sel, const char *tag) {
-    if (!cls || nslots >= NSLOTS) return;
-    // Only hook if method is directly owned by this class (avoid clobbering shared superclass method twice with different expectations)
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { plog("hook miss sel=%s on %s", sel_getName(sel), class_getName(cls)); return; }
-    // Walk class's own list to check ownership
-    unsigned int n = 0; Method *ml = class_copyMethodList(cls, &n);
-    Method own = NULL;
-    for (unsigned int i = 0; i < n; i++) if (method_getName(ml[i]) == sel) { own = ml[i]; break; }
-    if (ml) free(ml);
-    if (!own) { plog("hook inherited skip sel=%s cls=%s (handled by superclass)", sel_getName(sel), class_getName(cls)); return; }
-    IMP cur = method_getImplementation(own);
-    for (int i = 0; i < nslots; i++) if (orig_slots[i] == cur) return; // already hooked same IMP
-    tag_slots[nslots] = tag;
-    orig_slots[nslots] = cur;
-    method_setImplementation(own, repl_fns[nslots]);
-    nslots++;
-}
-
-static void list_methods_matching(Class cls, const char *tag) {
-    unsigned int n = 0;
-    Method *ml = class_copyMethodList(cls, &n);
-    for (unsigned int i = 0; i < n; i++) {
-        const char *sn = sel_getName(method_getName(ml[i]));
-        if (strstr(sn, "init") || strstr(sn, "Property") || strstr(sn, "Power") || strstr(sn, "setup") ||
-            strstr(sn, "Display") || strstr(sn, "AOD") || strstr(sn, "start") || strstr(sn, "Brightness")) {
-            plog("METHOD %s sel=%s enc=%s imp=%p", tag, sn, method_getTypeEncoding(ml[i]), (void *)method_getImplementation(ml[i]));
-        }
-    }
-    if (ml) free(ml);
-}
-
-static id msg_copyProp(id target, NSString *key) {
-    if (!target) return nil;
-    SEL sel = sel_registerName("copyPropertyForKey:");
-    if (![target respondsToSelector:sel]) return nil;
-    @try {
-        return ((id (*)(id, SEL, id))objc_msgSend)(target, sel, key);
-    } @catch (...) { return nil; }
-}
-
-static void dump_container_full(id cont) {
-    plog("DUMP container self=%p cls=%s", cont, safe_cls((uintptr_t)cont));
-    unsigned int n = 0;
-    Ivar *il = class_copyIvarList(object_getClass(cont), &n);
-    for (unsigned int i = 0; i < n && i < 80; i++) {
-        const char *nm = ivar_getName(il[i]);
-        const char *te = ivar_getTypeEncoding(il[i]);
-        ptrdiff_t off = ivar_getOffset(il[i]);
-        if (te && te[0] == '@') {
-            id v = get_obj_ivar(cont, nm);
-            plog("C-IVAR %s (%s off=%td) obj=%p cls=%s desc=%s", nm, te, off, v, v ? object_getClassName(v) : "nil", v ? safe_desc(v).UTF8String : "nil");
-        } else {
-            uint32_t u = *(uint32_t *)((char *)(void *)cont + off);
-            plog("C-IVAR %s (%s off=%td) raw32=0x%x (%u) byte0=%u", nm, te, off, u, u, u & 0xff);
-        }
-    }
-    if (il) free(il);
-    id mods = get_obj_ivar(cont, "_modules");
-    if (mods) {
-        NSUInteger cnt = [mods count];
-        plog("MODS count=%lu", (unsigned long)cnt);
-        for (NSUInteger i = 0; i < cnt && i < 32; i++) {
-            id m = [mods objectAtIndex:i];
-            id vOn = msg_copyProp(m, @"DisplayOn");
-            id vMode = msg_copyProp(m, @"DisplayMode");
-            id vBrt = msg_copyProp(m, @"DisplayBrightness");
-            plog("MOD[%lu] cls=%s DisplayOn=%s(%s) DisplayMode=%s(%s) DisplayBrightness=%s(%s)",
-                 (unsigned long)i, safe_cls((uintptr_t)m),
-                 vOn ? safe_cls((uintptr_t)vOn) : "nil", vOn ? safe_desc(vOn).UTF8String : "nil",
-                 vMode ? safe_cls((uintptr_t)vMode) : "nil", vMode ? safe_desc(vMode).UTF8String : "nil",
-                 vBrt ? safe_cls((uintptr_t)vBrt) : "nil", vBrt ? safe_desc(vBrt).UTF8String : "nil");
-        }
-    }
-    id dm = get_obj_ivar(cont, "_displayControlModule");
-    if (dm) {
-        id vOn = msg_copyProp(dm, @"DisplayOn");
-        plog("DISPCTRLMOD direct cls=%s DisplayOn=%s(%s)", safe_cls((uintptr_t)dm), vOn ? safe_cls((uintptr_t)vOn) : "nil", vOn ? safe_desc(vOn).UTF8String : "nil");
-    }
-    id bt = get_obj_ivar(cont, "_brtCtl");
-    if (bt) {
-        list_methods_matching(object_getClass(bt), "BRTCTL_CLASS_METHODS"); // instance methods
-    }
-}
-
-typedef uintptr_t (*setfactor_t)(uintptr_t, uintptr_t, float, float);
-static IMP orig_setfactor = NULL;
-static void repl_setfactor(uintptr_t self, uintptr_t cmd, float factor, float len) {
-    plog("BLControl setDisplayFactor:%.4f transitionLength:%.3f dm=%d", factor, len, raw_i64_ivar((id)self, "_displayMode", -999));
-    ((setfactor_t)orig_setfactor)(self, cmd, factor, len);
-}
-static IMP orig_copyprop = NULL;
-static uintptr_t repl_copyprop(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
-    NSString *k = looks_objc_ptr(a2) ? safe_desc((id)a2) : nil;
-    uintptr_t r = ((imp6_t)orig_copyprop)(self, cmd, a2, a3, a4, a5);
-    if (key_interesting(k))
-        plog("CONT copyPropertyForKey key=%s -> cls=%s val=%s", k.UTF8String, safe_cls(r),
-             (r && looks_objc_ptr(r)) ? safe_desc((id)r).UTF8String : "raw");
-    return r;
-}
 static IMP orig_start = NULL;
-static int g_dump_count = 0;
-static uintptr_t repl_start(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
-    plog("Container start cls=%s self=%p enter", object_getClassName((id)self), (void *)self);
-    uintptr_t r = ((imp6_t)orig_start)(self, cmd, a2, a3, a4, a5);
-    plog("Container start cls=%s exit ret=%p", object_getClassName((id)self), (void *)r);
-    if (g_dump_count < 6) { g_dump_count++; dump_container_full((id)self); }
-    return r;
-}
+static IMP orig_prop = NULL;
 static IMP orig_m22 = NULL;
+static IMP orig_setfactor = NULL;
+static int raw_i64_ivar(id self, const char *nm, int defv) {
+    if (!self) return defv;
+    Ivar iv = class_getInstanceVariable(object_getClass(self), nm);
+    if (!iv) return defv;
+    return (int)(*(long long *)((char *)(void *)self + ivar_getOffset(iv)));
+}
+typedef uintptr_t (*setfactor_t)(uintptr_t, uintptr_t, float, float);
+static void repl_setfactor(uintptr_t self, uintptr_t cmd, float f, float l) {
+    plog("BLControl setDisplayFactor:%.4f len:%.3f dm=%d", f, l, raw_i64_ivar((id)self, "_displayMode", -999));
+    ((setfactor_t)orig_setfactor)(self, cmd, f, l);
+}
 static uintptr_t repl_m22(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
-    int b = raw_i64_ivar((id)self, "_displayMode", -999);
-    plog("BLControl m22 enter a2=%s dm_before=%d", looks_objc_ptr(a2) ? safe_desc((id)a2).UTF8String : "raw", b);
+    plog("BLControl m22 enter dm_before=%d a2=%s", raw_i64_ivar((id)self, "_displayMode", -999), looks_objc_ptr(a2) ? safe_desc((id)a2).UTF8String : "raw");
     uintptr_t r = ((imp6_t)orig_m22)(self, cmd, a2, a3, a4, a5);
     plog("BLControl m22 exit dm_after=%d", raw_i64_ivar((id)self, "_displayMode", -999));
     return r;
 }
-static IMP orig_prop = NULL;
 static uintptr_t repl_prop(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
     uintptr_t r = ((imp6_t)orig_prop)(self, cmd, a2, a3, a4, a5);
     NSString *k = looks_objc_ptr(a2) ? safe_desc((id)a2) : nil;
-    if (key_interesting(k))
-        plog("BLControl prop key=%s -> cls=%s val=%s (dm=%d)", k.UTF8String, safe_cls(r),
-             (r && looks_objc_ptr(r)) ? safe_desc((id)r).UTF8String : "raw", raw_i64_ivar((id)self, "_displayMode", -999));
+    if (k && ([k rangeOfString:@"Display"].location != NSNotFound || [k rangeOfString:@"Brightness"].location != NSNotFound))
+        plog("BLControl prop %s -> %s %s (dm=%d)", k.UTF8String, r ? object_getClassName((id)r) : "nil",
+             r && looks_objc_ptr(r) ? safe_desc((id)r).UTF8String : "", raw_i64_ivar((id)self, "_displayMode", -999));
+    return r;
+}
+static uintptr_t repl_start(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
+    uintptr_t r = ((imp6_t)orig_start)(self, cmd, a2, a3, a4, a5);
+    id bt = raw_obj_ivar((id)self, "_brtCtl");
+    plog("Container start exit self=%p ret=%p _brtCtl=%p inspect...", (void *)self, (void *)r, bt);
+    inspect_brt(bt, (id)self);
     return r;
 }
 
 static int g_installed = 0;
-static void install_on_image(void) {
+static void install_hooks(void) {
     if (g_installed) return;
     Class bl = objc_lookUpClass("BLControl");
     Class cc = objc_lookUpClass("CBDisplayContaineriOS");
-    Class dm = objc_lookUpClass("CBDisplayModuleiOS");
-    Class cm = objc_lookUpClass("CBColorModuleiOS");
     if (!bl || !cc) return;
-
-    if (bl) {
-        unsigned int n = 0; Method *ml = class_copyMethodList(bl, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            const char *sn = sel_getName(method_getName(ml[i]));
-            if (strcmp(sn, "setDisplayFactor:transitionLength:") == 0) {
-                orig_setfactor = method_getImplementation(ml[i]); method_setImplementation(ml[i], (IMP)repl_setfactor);
-            } else if (strcmp(sn, "copyBLControlPropertyWithkey:") == 0) {
-                orig_prop = method_getImplementation(ml[i]); method_setImplementation(ml[i], (IMP)repl_prop);
-            } else if (strcmp(sn, "handleDisplayModeUpdatePropertyHandler:") == 0) {
-                orig_m22 = method_getImplementation(ml[i]); method_setImplementation(ml[i], (IMP)repl_m22);
-            }
-        }
-        if (ml) free(ml);
+    unsigned int n = 0; Method *ml = class_copyMethodList(bl, &n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *sn = sel_getName(method_getName(ml[i]));
+        if (strcmp(sn, "setDisplayFactor:transitionLength:") == 0) { orig_setfactor = method_getImplementation(ml[i]); method_setImplementation(ml[i], (IMP)repl_setfactor); }
+        else if (strcmp(sn, "copyBLControlPropertyWithkey:") == 0) { orig_prop = method_getImplementation(ml[i]); method_setImplementation(ml[i], (IMP)repl_prop); }
+        else if (strcmp(sn, "handleDisplayModeUpdatePropertyHandler:") == 0) { orig_m22 = method_getImplementation(ml[i]); method_setImplementation(ml[i], (IMP)repl_m22); }
     }
-    if (cc) {
-        list_methods_matching(cc, "CONTAINER");
-        hook_slot(cc, sel_registerName("setupInternalBrtCtlModules"), "cont-setupInternalBrtCtlModules");
-        hook_slot(cc, sel_registerName("setupInternalModules"), "cont-setupInternalModules");
-        hook_slot(cc, sel_registerName("handleCBBrtCtlDisplayContainerStart"), "cont-handleCBBrtCtlDisplayContainerStart");
-        hook_slot(cc, sel_registerName("handleCBDisplayContainerStart"), "cont-handleCBDisplayContainerStart");
-        hook_slot(cc, sel_registerName("findBacklight"), "cont-findBacklight");
-        unsigned int n = 0; Method *ml = class_copyMethodList(cc, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            const char *sn = sel_getName(method_getName(ml[i]));
-            if (strcmp(sn, "copyPropertyForKey:") == 0) {
-                orig_copyprop = method_getImplementation(ml[i]); method_setImplementation(ml[i], (IMP)repl_copyprop);
-            } else if (strcmp(sn, "start") == 0) {
-                orig_start = method_getImplementation(ml[i]); method_setImplementation(ml[i], (IMP)repl_start);
-            }
-        }
-        if (ml) free(ml);
-    }
-    if (dm) {
-        list_methods_matching(dm, "DISPMOD");
-        // Hook all instance methods whose selector begins with initWithBacklight
-        unsigned int n = 0; Method *ml = class_copyMethodList(dm, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            SEL s = method_getName(ml[i]); const char *sn = sel_getName(s);
-            if (strncmp(sn, "initWithBacklight", 17) == 0) {
-                char tag[120]; snprintf(tag, sizeof(tag), "DISPMOD.%s", sn);
-                hook_slot(dm, s, tag);
-            }
-        }
-        if (ml) free(ml);
-    }
-    if (cm) {
-        list_methods_matching(cm, "COLMOD");
-        unsigned int n = 0; Method *ml = class_copyMethodList(cm, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            SEL s = method_getName(ml[i]); const char *sn = sel_getName(s);
-            if (strncmp(sn, "initWithBacklight", 17) == 0) {
-                char tag[120]; snprintf(tag, sizeof(tag), "COLMOD.%s", sn);
-                hook_slot(cm, s, tag);
-            }
-        }
-        if (ml) free(ml);
-    }
+    if (ml) free(ml);
+    Method ms = class_getInstanceMethod(cc, sel_registerName("start"));
+    if (ms) { orig_start = method_getImplementation(ms); method_setImplementation(ms, (IMP)repl_start); }
     g_installed = 1;
-    plog("probe v3 installed slots=%d", nslots);
+    plog("probe v4 hooks installed");
 }
-
-static void on_image_added(const struct mach_header *mh, intptr_t slide) {
-    (void)mh; (void)slide;
-    install_on_image();
-}
-
+static void on_image_added(const struct mach_header *mh, intptr_t slide) { (void)mh; (void)slide; install_hooks(); }
 __attribute__((constructor))
 static void cbprobe_init(void) {
-    plog("dylib v3 loaded in pid=%d", getpid());
+    plog("dylib v4 loaded pid=%d", getpid());
     _dyld_register_func_for_add_image(on_image_added);
-    install_on_image();
+    install_hooks();
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        for (int i = 0; i < 20 && !g_installed; i++) { usleep(500000); install_on_image(); }
+        for (int i = 0; i < 20 && !g_installed; i++) { usleep(500000); install_hooks(); }
     });
 }
