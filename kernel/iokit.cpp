@@ -1574,10 +1574,15 @@ bool matches(int i, const Value& m) {
   return true;
 }
 
+std::string describe(const Value& m);
+
 std::vector<int> match_all(const Value& m) {
   std::vector<int> r;
   for (size_t i = 0; i < g_nodes.size(); ++i)
     if (matches(static_cast<int>(i), m)) r.push_back(static_cast<int>(i));
+  std::string d = describe(m);
+  if (d.find("CamIn") != std::string::npos || d.find("Scaler") != std::string::npos)
+    fprintf(stderr, "ikernel: camera-match %s -> %zu\n", d.c_str(), r.size());
   return r;
 }
 
