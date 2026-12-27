@@ -139,6 +139,9 @@ class Runtime {
   explicit Runtime(Limits limits = {});
   ~Runtime();
   void set_conclave_backend(Backend backend, void* ctx);
+  // True when a Conclave execution backend is installed. trap 88 launch uses
+  // this to refuse without mutating the attached conclave's state.
+  bool has_conclave_backend() const;
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;
 

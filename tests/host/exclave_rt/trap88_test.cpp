@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host integration tests for the trap 88 dispatcher (production source) with a
 // fake guest address space standing in for the kernel's copyin/copyout.
+//
+// FIX-08.19: expectations follow XNU xnu-11417.140.69 _exclaves_ctl_trap:
+//   flags != 0 -> 4; BOOT handled first; unbound task -> 53; EXCLAVECORE /
+//   EXCLAVEKIT boot wait -> 46; then per-op switch (launch starts the bound
+//   conclave, lookup returns the service id or 56, default -> 4, ...).
 #include "trap88.h"
 
 #include <atomic>
@@ -24,7 +29,6 @@ static int g_checks = 0;
   } while (0)
 
 namespace {
-
 constexpr uint64_t kBase = 0x100000;
 constexpr size_t kRegion = 0x1000;
 
@@ -48,10 +52,9 @@ bool fake_copy_out(void* ctx, uint64_t dst, const void* src, size_t n) {
 }
 GuestMemory memory_for(FakeGuest& g) { return GuestMemory{&g, fake_copy_in, fake_copy_out}; }
 
-// Writes a NUL-terminated name into the guest region at base+offset.
-void put_name(FakeGuest& g, uint64_t addr, const std::string& name, char fill = 0) {
+void put_name(FakeGuest& g, uint64_t addr, const std::string& name) {
   const size_t off = static_cast<size_t>(addr - kBase);
-  std::memset(g.mem.data() + off, fill, 0x98);
+  std::memset(g.mem.data() + off, 0, 0x98);
   std::memcpy(g.mem.data() + off, name.c_str(), name.size() + 1);
 }
 uint64_t get_u64(const FakeGuest& g, uint64_t addr) {
@@ -74,181 +77,355 @@ Error echo_handler(void*, std::span<const uint8_t> req, Bytes& reply) {
 struct Call {
   uint64_t a[8]{};
   TrapOutcome run(Trap88& t, uint32_t pid, FakeGuest& g) { return t.ctl(pid, a, memory_for(g)); }
+  Call with(uint64_t sel) const {
+    Call c = *this;
+    c.a[1] = sel;
+    return c;
+  }
 };
-
 }  // namespace
 
 int main() {
-  // --- launch_conclave: honest failure, argument validation ----------------
-  {
-    Runtime rt;
-    Trap88 t(rt);
-    FakeGuest g;
-    Call c;
-    c.a[1] = kSelLaunchConclave;
-    auto out = c.run(t, 77, g);
-    CHECK(out.kr == 5);
-    CHECK(std::strstr(out.note, "no conclave execution backend") != nullptr);
-    // Non-zero reserved arguments are rejected before any object is created.
-    Call bad = c;
-    bad.a[3] = 1;
-    CHECK(bad.run(t, 77, g).kr == 4);
-    auto s = t.stats();
-    CHECK(s.calls == 2 && s.conclave_launch_failed == 1 && s.invalid == 1);
-    auto st = rt.stats();
-    CHECK(st.domains == 1 && st.tasks == 1 && st.conclaves == 0);  // no leaked objects
-    // A backend that claims success still does not turn this into a launch:
-    // the kernel has no thread/context to run in the Conclave.
-    rt.set_conclave_backend(ok_backend, nullptr);
-    auto out2 = c.run(t, 78, g);
-    CHECK(out2.kr == 5);
-    CHECK(std::strstr(out2.note, "execution context") != nullptr);
-    CHECK(rt.stats().conclaves == 0 && rt.stats().running_conclaves == 0);
-  }
-
-  // --- lookup_service: struct contract, not-found, found --------------------
+  // --- A. production shape: no attached conclave, no boot -------------------
   {
     Runtime rt;
     Trap88 t(rt);
     FakeGuest g;
     const uint64_t buf = kBase + 0x100;
-    auto lookup = [&](std::string name, uint64_t a2, uint64_t a3, uint64_t a4, bool writable) {
+    // Flags (low 24 bits of operation_and_flags) are checked before anything.
+    for (uint64_t sel : {kSelLaunchConclave, kSelLookupService, kSelEndpointCall}) {
+      Call c;
+      c.a[1] = sel | 1;
+      CHECK(c.run(t, 50, g).kr == kKernInvalidArgument);
+    }
+    // Unbound task: every non-BOOT op is KERN_DENIED before the op switch,
+    // and nothing is created in the runtime (no lazy per-PID domain).
+    for (uint64_t sel : {kSelLaunchConclave, kSelLookupService, kSelEndpointCall,
+                         0x02000000ull, 0x03000000ull, 0x08000000ull, 0x0a000000ull,
+                         0x0f000000ull, 0x00000000ull}) {
+      Call c;
+      c.a[1] = sel;
+      c.a[3] = buf;
+      c.a[4] = 0x98;
+      put_name(g, buf, "com.apple.backboardd.SILManager");
+      auto out = c.run(t, 50, g);
+      CHECK(out.kr == kKernDenied);
+      CHECK(std::strstr(out.note, "no attached conclave") != nullptr);
+    }
+    // BOOT is handled before the gate: name must be MACH_PORT_NULL (20), then
+    // an honest NOT_SUPPORTED because there is no ExclaveCore/SPTM boot path.
+    {
+      Call c = Call{}.with(kSelBoot);
+      CHECK(c.run(t, 1, g).kr == kKernNotSupported);
+      c.a[0] = 1;
+      CHECK(c.run(t, 1, g).kr == kKernInvalidCapability);
+    }
+    auto s = t.stats();
+    CHECK(s.denied == 9);
+    CHECK(s.invalid == 4);  // 3 flag rejections + non-null boot name
+    CHECK(s.not_supported == 1);
+    CHECK(s.domains_created == 0);
+    CHECK(t.domain_for(50).id == 0 && t.actor_for(50).task.id == 0);
+    auto st = rt.stats();
+    CHECK(st.domains == 0 && st.tasks == 0 && st.conclaves == 0);
+  }
+
+  // --- B. attached conclave: bind rules, boot gates, non-destructive launch --
+  {
+    Runtime rt;
+    Trap88 t(rt);
+    FakeGuest g;
+    const uint32_t pid = 60;
+    Actor actor = t.ensure_actor(pid);
+    CHECK(actor.domain.id != 0 && actor.task.id != 0);
+    auto conc = rt.conclave_create(actor);
+    CHECK(conc);
+    // Other pid cannot bind a conclave it does not own.
+    CHECK(t.attach_conclave(61, conc.value) == kKernInvalidArgument);
+    CHECK(t.attach_conclave(pid, conc.value) == kKernSuccess);
+    CHECK(t.conclave_for(pid) == conc.value);
+    CHECK(t.stats().conclaves_attached == 1);
+    // Binding a second conclave to an already bound pid is rejected.
+    auto conc_extra = rt.conclave_create(actor);
+    CHECK(conc_extra);
+    CHECK(t.attach_conclave(pid, conc_extra.value) == kKernInvalidArgument);
+    // Attach requires Created state: a Failed (unbacked start) conclave is rejected.
+    CHECK(rt.conclave_start(actor, conc_extra.value) == Error::Unsupported);
+    CHECK(rt.conclave_info(actor, conc_extra.value).value.state == ConclaveState::Failed);
+    CHECK(t.attach_conclave(62, conc_extra.value) == kKernInvalidArgument);
+
+    // Bound but not booted: EXCLAVECORE gate -> 46 for launch and lookup.
+    {
+      Call c;
+      c.a[1] = kSelLaunchConclave;
+      auto out = c.run(t, pid, g);
+      CHECK(out.kr == kKernNotSupported);
+      CHECK(std::strstr(out.note, "EXCLAVECORE") != nullptr);
+      c.a[1] = kSelLookupService;
+      c.a[3] = kBase + 0x100;
+      c.a[4] = 0x98;
+      put_name(g, c.a[3], "com.apple.backboardd.SILManager");
+      CHECK(c.run(t, pid, g).kr == kKernNotSupported);
+    }
+    // EXCLAVECORE booted but EXCLAVEKIT not: still 46, different note.
+    t.set_exclave_boot_state(true, false);
+    {
+      Call c;
+      c.a[1] = kSelLookupService;
+      c.a[3] = kBase + 0x100;
+      c.a[4] = 0x98;
+      put_name(g, c.a[3], "com.apple.backboardd.SILManager");
+      auto out = c.run(t, pid, g);
+      CHECK(out.kr == kKernNotSupported);
+      CHECK(std::strstr(out.note, "EXCLAVEKIT") != nullptr);
+    }
+    t.set_exclave_boot_state(true, true);
+    auto s0 = t.stats();
+    CHECK(s0.conclave_launch_failed == 0);  // the boot gate never touches the object
+    CHECK(rt.conclave_info(actor, conc.value).value.state == ConclaveState::Created);
+    // Launch without a backend: NOT_SUPPORTED, binding and Created state kept.
+    {
+      Call c = Call{}.with(kSelLaunchConclave);
+      auto out = c.run(t, pid, g);
+      CHECK(out.kr == kKernNotSupported);
+      CHECK(std::strstr(out.note, "no conclave execution backend") != nullptr);
+    }
+    CHECK(rt.conclave_info(actor, conc.value).value.state == ConclaveState::Created);
+    auto st = rt.stats();
+    CHECK(st.conclaves == 2 && st.running_conclaves == 0);
+    CHECK(t.stats().conclave_launch_failed == 1);
+    // With a backend the same call starts the bound object (state Running).
+    rt.set_conclave_backend(ok_backend, nullptr);
+    {
+      Call c = Call{}.with(kSelLaunchConclave);
+      auto out = c.run(t, pid, g);
+      CHECK(out.kr == kKernSuccess);
+      CHECK(std::strstr(out.note, "conclave started") != nullptr);
+    }
+    CHECK(rt.conclave_info(actor, conc.value).value.state == ConclaveState::Running);
+    CHECK(rt.stats().running_conclaves == 1 && t.stats().conclave_launched == 1);
+    // A second launch of a Running conclave: the runtime state machine rejects it.
+    {
+      Call c = Call{}.with(kSelLaunchConclave);
+      CHECK(c.run(t, pid, g).kr == kKernFailure);
+    }
+    // A stopped conclave can be launched again.
+    CHECK(rt.conclave_stop(actor, conc.value) == Error::Ok);
+    {
+      Call c = Call{}.with(kSelLaunchConclave);
+      CHECK(c.run(t, pid, g).kr == kKernSuccess);
+    }
+    CHECK(rt.stats().running_conclaves == 1);
+    {
+      Call c = Call{}.with(kSelLaunchConclave);
+      c.a[0] = 0x103;  // name must be MACH_PORT_NULL
+      CHECK(c.run(t, pid, g).kr == kKernInvalidCapability);
+    }
+    // Reserved launch arguments (identifier/buffer/size) are not inspected,
+    // as in native task_launch_conclave(name).
+    {
+      Call c = Call{}.with(kSelLaunchConclave);
+      c.a[2] = 0x1122334455667788ull;
+      c.a[3] = 0xdead;
+      c.a[4] = 0xbeef;
+      CHECK(rt.conclave_stop(actor, conc.value) == Error::Ok);
+      CHECK(c.run(t, pid, g).kr == kKernSuccess);
+    }
+    t.pid_exit(pid);
+    t.pid_exit(61);  // state created by the rejected attach attempts
+    t.pid_exit(62);
+    CHECK(t.conclave_for(pid).id == 0);
+    CHECK(rt.stats().domains == 0 && rt.stats().conclaves == 0);
+  }
+
+  // --- C. post-boot contract: lookup, endpoint_call, notification ------------
+  {
+    Runtime rt;
+    rt.set_conclave_backend(ok_backend, nullptr);
+    Trap88 t(rt);
+    t.set_exclave_boot_state(true, true);
+    FakeGuest g;
+    const uint32_t pid = 70;
+    const uint64_t buf = kBase + 0x200;
+    Actor actor = t.ensure_actor(pid);
+    auto conc = rt.conclave_create(actor);
+    CHECK(conc);
+    CHECK(t.attach_conclave(pid, conc.value) == kKernSuccess);
+    CHECK(rt.conclave_start(actor, conc.value) == Error::Ok);
+    auto reg = rt.service_register(actor, conc.value, "com.apple.backboardd.SILManager", echo_handler);
+    CHECK(reg);
+    const uint64_t svc_id = reg.value.id;
+
+    // --- lookup_service ---
+    auto lookup = [&](const std::string& name, uint64_t a0, uint64_t a2, uint64_t a3, uint64_t a4,
+                      uint64_t a5, bool writable) {
       put_name(g, buf, name);
       g.writable = writable;
       Call c;
       c.a[1] = kSelLookupService;
+      c.a[0] = a0;
       c.a[2] = a2;
       c.a[3] = a3;
       c.a[4] = a4;
-      return c.run(t, 10, g);
+      c.a[5] = a5;
+      return c.run(t, pid, g);
     };
-    auto miss = lookup("com.apple.backboardd.SILServer", 0, buf, 0x98, true);
-    CHECK(miss.kr == 5);  // not registered
-    CHECK(miss.detail == "com.apple.backboardd.SILServer");  // R3: kernel log shows the name asked for
-    CHECK(lookup("com.apple.backboardd.SILServer", 0, buf, 0x90, true).kr == 4);  // wrong struct size
-    CHECK(lookup("com.apple.backboardd.SILServer", 1, buf, 0x98, true).kr == 4);  // reserved arg
-    CHECK(lookup("com.apple.backboardd.SILServer", 0, 0, 0x98, true).kr == 4);    // null pointer
-    CHECK(lookup("", 0, buf, 0x98, true).kr == 4);                                // empty name
-    // Unterminated name (all nonzero across the 0x80-byte name field).
-    {
-      std::memset(g.mem.data() + 0x100, 'A', 0x98);
-      Call c;
-      c.a[1] = kSelLookupService;
-      c.a[3] = buf;
-      c.a[4] = 0x98;
-      CHECK(c.run(t, 10, g).kr == 4);
-    }
-    // Pointer outside the guest region.
-    {
-      put_name(g, buf, "com.apple.x");
-      Call c;
-      c.a[1] = kSelLookupService;
-      c.a[3] = kBase + kRegion - 8;  // struct extends past the mapped region
-      c.a[4] = 0x98;
-      CHECK(c.run(t, 10, g).kr == 4);
-    }
-    // Register the service in the pid's own isolation domain and look it up.
-    rt.set_conclave_backend(ok_backend, nullptr);
-    Actor actor = t.actor_for(10);
-    CHECK(actor.domain.id != 0);
-    auto conc = rt.conclave_create(actor);
-    CHECK(conc);
-    CHECK(rt.conclave_start(actor, conc.value) == Error::Ok);
-    auto reg = rt.service_register(actor, conc.value, "com.apple.backboardd.SILServer", echo_handler);
-    CHECK(reg);
-    auto ok = lookup("com.apple.backboardd.SILServer", 0, buf, 0x98, true);
-    CHECK(ok.kr == 0);
-    CHECK(ok.detail == "com.apple.backboardd.SILServer");
-    const uint64_t ref1 = get_u64(g, buf + 0x88);
-    CHECK(ref1 != 0 && ref1 != reg.value.id);  // a fresh lookup reference, not the registration
-    // Lookup again yields another distinct reference handle.
-    auto ok2 = lookup("com.apple.backboardd.SILServer", 0, buf, 0x98, true);
-    CHECK(ok2.kr == 0 && get_u64(g, buf + 0x88) != ref1 && get_u64(g, buf + 0x88) != reg.value.id);
-    // Output buffer not writable: fails and releases the reference it took.
     auto before_refs = rt.stats().service_refs;
-    CHECK(lookup("com.apple.backboardd.SILServer", 0, buf, 0x98, false).kr == 4);
+    auto hit = lookup("com.apple.backboardd.SILManager", 0, 0, buf, 0x98, 0, true);
+    CHECK(hit.kr == kKernSuccess);
+    CHECK(hit.detail == "com.apple.backboardd.SILManager");
+    CHECK(get_u64(g, buf + 0x88) == svc_id);  // service resource id, not a lookup reference
+    CHECK(get_u32(g, buf + 0x90) == 0);       // r_port = MACH_PORT_NULL
     CHECK(rt.stats().service_refs == before_refs);
-    // Another pid's domain does not see pid 10's registry.
+    // identifier / size2 are not inspected by native lookup_services.
+    CHECK(lookup("com.apple.backboardd.SILManager", 0, 7, buf, 0x98, 0, true).kr == kKernSuccess);
+    // Name arguments and struct checks.
+    CHECK(lookup("com.apple.backboardd.SILManager", 1, 0, buf, 0x98, 0, true).kr ==
+          kKernInvalidCapability);  // a0 != NULL
+    CHECK(lookup("com.apple.backboardd.SILManager", 0, 0, buf, 0x90, 0, true).kr ==
+          kKernInvalidArgument);  // wrong size
+    CHECK(lookup("com.apple.backboardd.SILManager", 0, 0, 0, 0x98, 0, true).kr ==
+          kKernInvalidArgument);  // null buffer
+    CHECK(lookup("com.apple.backboardd.SILManager", 0, 0, kBase + kRegion - 8, 0x98, 0, true).kr ==
+          kKernInvalidArgument);  // unreadable buffer
     {
+      std::memset(g.mem.data() + 0x200, 'A', 0x98);
       Call c;
       c.a[1] = kSelLookupService;
-      put_name(g, buf, "com.apple.backboardd.SILServer");
       c.a[3] = buf;
       c.a[4] = 0x98;
-      CHECK(c.run(t, 11, g).kr == 5);
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);  // unterminated name
     }
-    // Revoke: lookups fail honestly again.
-    CHECK(rt.service_unregister(actor, reg.value) == Error::Ok);
-    CHECK(lookup("com.apple.backboardd.SILServer", 0, buf, 0x98, true).kr == 5);
-    CHECK(t.stats().looked_up_found == 2);
-  }
+    auto miss = lookup("com.apple.backboardd.SILServer", 0, 0, buf, 0x98, 0, true);
+    CHECK(miss.kr == kKernNotFound);  // 56, not 5
+    CHECK(miss.detail == "com.apple.backboardd.SILServer");
+    CHECK(lookup("", 0, 0, buf, 0x98, 0, true).kr == kKernNotFound);  // empty -> not found
+    // copyout failure: KERN_INVALID_ADDRESS, no leaked references.
+    CHECK(lookup("com.apple.backboardd.SILManager", 0, 0, buf, 0x98, 0, false).kr ==
+          kKernInvalidAddress);
+    CHECK(rt.stats().service_refs == before_refs);
+    // A service of ANOTHER conclave in the same runtime is not visible.
+    {
+      auto conc2 = rt.conclave_create(actor);
+      CHECK(conc2);
+      CHECK(rt.conclave_start(actor, conc2.value) == Error::Ok);
+      auto reg2 = rt.service_register(actor, conc2.value, "com.apple.other.service", echo_handler);
+      CHECK(reg2);
+      CHECK(lookup("com.apple.other.service", 0, 0, buf, 0x98, 0, true).kr == kKernNotFound);
+      CHECK(rt.service_unregister(actor, reg2.value) == Error::Ok);
+    }
+    // An unbound pid gets DENIED even with boot state set.
+    {
+      Call c = Call{}.with(kSelLookupService);
+      c.a[3] = buf;
+      c.a[4] = 0x98;
+      put_name(g, buf, "com.apple.backboardd.SILManager");
+      CHECK(c.run(t, 71, g).kr == kKernDenied);
+    }
+    // r_type at +0x80 is left untouched by lookup.
+    {
+      std::memset(g.mem.data() + 0x200, 0, 0x98);
+      std::memcpy(g.mem.data() + 0x200, "com.apple.backboardd.SILManager", 32);
+      for (int i = 0x80; i < 0x88; i++) g.mem[0x200 + i] = static_cast<uint8_t>(0xa5);
+      Call c;
+      c.a[1] = kSelLookupService;
+      c.a[3] = buf;
+      c.a[4] = 0x98;
+      CHECK(c.run(t, pid, g).kr == kKernSuccess);
+      bool preserved = true;
+      for (int i = 0x80; i < 0x88; i++)
+        if (g.mem[0x200 + i] != 0xa5) preserved = false;
+      CHECK(preserved);
+    }
 
-  // --- notification_create: object per call, ids at +0x90 ------------------
-  {
-    Runtime rt;
-    Trap88 t(rt);
-    FakeGuest g;
-    const uint64_t buf = kBase + 0x200;
-    auto create = [&](std::string name, uint64_t a3, uint64_t a4, bool writable) {
-      put_name(g, buf, name);
-      g.writable = writable;
+    // --- endpoint_call ---
+    {
+      Call c;
+      c.a[1] = kSelEndpointCall;
+      c.a[3] = buf;
+      c.a[4] = 0x200;
+      c.a[2] = svc_id;
+      CHECK(c.run(t, pid, g).kr == kKernNotSupported);  // passes has_service, no transport
+      CHECK(t.stats().endpoint_calls == 1);
+      c.a[0] = 0x55;
+      CHECK(c.run(t, pid, g).kr == kKernInvalidCapability);
+      c.a[0] = 0;
+      c.a[4] = 0x100;
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);
+      c.a[4] = 0x200;
+      c.a[3] = 0;
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);
+      c.a[3] = buf;
+      c.a[2] = 192;  // CONCLAVE_SERVICE_MAX
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);
+      c.a[2] = 77;  // in range but not a service of this conclave
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);
+      c.a[2] = svc_id;
+      c.a[3] = kBase + kRegion - 16;  // 0x200 buffer not readable
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);
+      CHECK(t.stats().endpoint_calls == 1);
+    }
+
+    // --- notification resource lookup (op 14) ---
+    {
       Call c;
       c.a[1] = kSelNotificationCreate;
-      c.a[3] = a3;
-      c.a[4] = a4;
-      return c.run(t, 20, g);
-    };
-    CHECK(create("com.apple.indicator", buf, 0x98, true).kr == 0);
-    const uint32_t id1 = get_u32(g, buf + 0x90);
-    CHECK(id1 != 0);
-    CHECK(create("com.apple.indicator", buf, 0x98, true).kr == 0);
-    const uint32_t id2 = get_u32(g, buf + 0x90);
-    CHECK(id2 != 0 && id2 != id1);
-    CHECK(create("com.apple.indicator", buf, 0x90, true).kr == 4);  // wrong size
-    CHECK(create("", buf, 0x98, true).kr == 4);
-    CHECK(create("com.apple.indicator", 0, 0x98, true).kr == 4);
-    CHECK(create("com.apple.indicator", buf, 0x98, false).kr == 4);  // copyout failure
-    auto st = rt.stats();
-    CHECK(st.notifications == 2);  // the unwritable call released its object
-    CHECK(t.stats().notifications_created == 2);
-    // The created objects live in the pid's domain and disappear with it.
-    auto dom = t.domain_for(20);
-    CHECK(dom.id != 0);
-    t.pid_exit(20);
-    CHECK(rt.stats(dom).error == Error::CrossDomain);
-    CHECK(rt.stats().notifications == 0 && rt.stats().domains == 0);
+      c.a[3] = buf;
+      c.a[4] = 0x98;
+      put_name(g, buf, "com.apple.indicator");
+      auto out = c.run(t, pid, g);
+      CHECK(out.kr == kKernNotSupported);  // no Mach port creation
+      CHECK(std::strstr(out.note, "Mach port creation") != nullptr);
+      c.a[0] = 0x99;  // native does not inspect a[0] for this op
+      CHECK(c.run(t, pid, g).kr == kKernNotSupported);
+      c.a[0] = 0;
+      c.a[4] = 0x90;
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);
+      c.a[4] = 0x98;
+      c.a[3] = 0;
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);
+      c.a[3] = buf;
+      std::memset(g.mem.data() + 0x200, 'B', 0x98);
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);
+      CHECK(rt.stats().notifications == 0);  // no object created, no bogus success
+    }
+
+    // --- default op ---
+    {
+      Call c;
+      c.a[1] = 0x02000000ull;  // NAMED_BUFFER_CREATE is not implemented
+      CHECK(c.run(t, pid, g).kr == kKernInvalidArgument);  // native default: 4
+    }
+
+    // --- revoke ---
+    CHECK(rt.service_unregister(actor, reg.value) == Error::Ok);
+    CHECK(lookup("com.apple.backboardd.SILManager", 0, 0, buf, 0x98, 0, true).kr == kKernNotFound);
+    CHECK(t.stats().looked_up_found == 3);
+    t.pid_exit(pid);
+    CHECK(rt.stats().domains == 0 && rt.stats().conclaves == 0);
   }
 
-  // --- endpoint_call / boot / unsupported selectors -------------------------
+  // --- D. posix_spawn conclave_id diagnostics -------------------------------
   {
     Runtime rt;
     Trap88 t(rt);
+    CHECK(t.requested_conclave_id(90).empty());
+    t.note_spawn_conclave(90, "com.apple.backboardd");
+    CHECK(t.requested_conclave_id(90) == "com.apple.backboardd");
+    CHECK(t.stats().spawn_conclave_requests == 1);
+    std::string long_id(200, 'x');
+    t.note_spawn_conclave(91, long_id);
+    CHECK(t.requested_conclave_id(91).size() == kMaxConclaveName - 1);
+    // Recording an id does not bind anything: the task still has no conclave.
     FakeGuest g;
-    Call c;
-    c.a[1] = kSelEndpointCall;
-    c.a[4] = 0x200;
-    auto out = c.run(t, 30, g);
-    CHECK(out.kr == 46);
-    CHECK(std::strstr(out.note, "transport not implemented") != nullptr);
-    c.a[4] = 0x100;
-    CHECK(c.run(t, 30, g).kr == 4);
-    c.a[4] = 0x200;
-    c.a[1] = kSelBoot;
-    CHECK(c.run(t, 30, g).kr == 46);
-    for (uint64_t sel : {0x0ull, 0x02000000ull, 0x03000000ull, 0x04000000ull, 0x08000000ull,
-                         0x09000000ull, 0x0a000000ull, 0x0b000000ull, 0x0c000000ull, 0x0d000000ull,
-                         0x0f000000ull}) {
-      Call u;
-      u.a[1] = sel;
-      auto r = u.run(t, 31, g);
-      CHECK(r.kr == 46);
-    }
-    auto s = t.stats();
-    CHECK(s.handled == 0 && s.looked_up_found == 0 && s.notifications_created == 0);
-    CHECK(s.not_supported == 13 && s.invalid == 1);  // 11 unknown + boot + endpoint_call
+    Call c = Call{}.with(kSelLaunchConclave);
+    CHECK(c.run(t, 90, g).kr == kKernDenied);
+    CHECK(t.conclave_for(90).id == 0);
+    t.pid_exit(90);
+    CHECK(t.requested_conclave_id(90).empty());
   }
 
-  // --- concurrency: independent pids on separate threads --------------------
+  // --- E. concurrency: independent pids on separate threads -----------------
   {
     Runtime rt;
     Trap88 t(rt);
@@ -258,21 +435,20 @@ int main() {
     for (int i = 0; i < kThreads; i++) {
       th[i] = std::thread([&, i] {
         FakeGuest g;
-        const uint32_t pid = 100 + static_cast<uint32_t>(i);
+        const uint32_t pid = 200 + static_cast<uint32_t>(i);
         const uint64_t buf = kBase + 0x80;
+        Actor actor = t.ensure_actor(pid);
+        auto conc = rt.conclave_create(actor);
+        if (!conc || t.attach_conclave(pid, conc.value) != kKernSuccess) return;
         for (int n = 0; n < kIters; n++) {
-          put_name(g, buf, "com.apple.concurrent");
-          Call c;
-          c.a[1] = kSelNotificationCreate;
-          c.a[3] = buf;
-          c.a[4] = 0x98;
-          if (c.run(t, pid, g).kr == 0 && get_u32(g, buf + 0x90) != 0) ok++;
+          put_name(g, buf, "svc.does.not.exist");
           Call l;
           l.a[1] = kSelLookupService;
-          put_name(g, buf, "svc.does.not.exist");
           l.a[3] = buf;
           l.a[4] = 0x98;
-          if (l.run(t, pid, g).kr == 5) ok++;
+          if (l.run(t, pid, g).kr == kKernNotSupported) ok++;  // EXCLAVECORE gate (46)
+          t.note_spawn_conclave(pid, "id");
+          if (t.requested_conclave_id(pid) == "id") ok++;
         }
         t.pid_exit(pid);
       });
@@ -280,11 +456,10 @@ int main() {
     for (auto& x : th) x.join();
     CHECK(ok.load() == kThreads * kIters * 2);
     auto s = t.stats();
+    CHECK(s.conclaves_attached == kThreads);
     CHECK(s.domains_created == kThreads && s.domains_destroyed == kThreads);
-    CHECK(s.notifications_created == static_cast<uint64_t>(kThreads * kIters));
     auto st = rt.stats();
-    CHECK(st.domains == 0 && st.notifications == 0 && st.objects_destroyed >=
-                                                          static_cast<uint64_t>(kThreads * kIters));
+    CHECK(st.domains == 0 && st.conclaves == 0);
   }
 
   std::printf("trap88 integration test: %d checks, %d failed\n", g_checks, g_failed);

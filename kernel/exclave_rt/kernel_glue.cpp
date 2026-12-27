@@ -60,4 +60,11 @@ void exclave_pid_exit(int32_t pid) {
   dispatcher().pid_exit(static_cast<uint32_t>(pid));
 }
 
+void exclave_note_spawn_conclave(int32_t pid, const char* conclave_id) {
+  const char* id = conclave_id ? conclave_id : "";
+  dispatcher().note_spawn_conclave(static_cast<uint32_t>(pid), id);
+  logf("exclave: posix_spawn pid=%d requested conclave_id=\"%s\" (no xnuproxy CONCLAVEMANAGER table: task not bound)",
+       pid, id);
+}
+
 }  // namespace idroid

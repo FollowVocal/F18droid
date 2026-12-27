@@ -800,6 +800,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool have_persona = false;
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
+  // _posix_spawn_args_desc[16]/[17] conclave_id_size / conclave_id. XNU
+  // (kern_exec.c, xnu-11417) copies it only when EXCLAVECORE booted, rejects it
+  // with SETEXEC (EINVAL) and binds the new task via task_add_conclave(). This
+  // kernel has no xnuproxy CONCLAVEMANAGER table, so the id is recorded for
+  // diagnostics only and the task stays conclave-less (trap 88 -> KERN_DENIED).
+  bool have_conclave = false;
+  char spawn_conclave[128] = {};  // MAXCONCLAVENAME
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     uint64_t attr = desc[1];
@@ -846,6 +853,18 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       have_persona = true;
       ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
            persona[2], persona[3]);
+    }
+    if (desc[16] > 0 && desc[17]) {
+      // _posix_spawn_args_desc[16] = conclave_id_size, [17] = conclave_id.
+      uint64_t n = desc[16];
+      if (n > sizeof(spawn_conclave) - 1) n = sizeof(spawn_conclave) - 1;
+      if (vm::range_in_guest(desc[17], n)) {
+        memcpy(spawn_conclave, reinterpret_cast<const void*>(desc[17]), static_cast<size_t>(n));
+        spawn_conclave[n] = 0;
+        have_conclave = true;
+      }
+      ILOG(kLoad, "posix_spawn %s: conclave_id size %llu name \"%s\"", gpath,
+           static_cast<unsigned long long>(desc[16]), have_conclave ? spawn_conclave : "(unreadable)");
     }
     if (attr) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
@@ -1014,6 +1033,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
+    if (have_conclave) exclave_note_spawn_conclave(pid, spawn_conclave);
     return finish(trap::Sys::ok());
   }
 
@@ -1035,6 +1055,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   }
+  if (have_conclave) exclave_note_spawn_conclave(pid, spawn_conclave);
   // File actions.
   bool keep[1025] = {};
   if (fa) {

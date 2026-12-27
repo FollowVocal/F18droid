@@ -1065,6 +1065,34 @@ void load() {
   close(fd);
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
+  // FIX-08.19 diagnostic: identify which registry.bin was actually loaded. A
+  // node index (e.g. node 211) is not version evidence because earlier registry
+  // revisions already contained it (FIX-08.16); the byte digest and the
+  // registry.version stamp written by fwprep are.
+  uint64_t fnv = 14695981039346656037ull;
+  for (uint8_t b : buf) {
+    fnv ^= b;
+    fnv *= 1099511628211ull;
+  }
+  char version[32] = "?";
+  {
+    char vp[path::kMax];
+    if (path::resolve("/System/Library/Caches/idroid/registry.version", true, vp) == 0) {
+      int vfd = open(vp, O_RDONLY | O_CLOEXEC);
+      if (vfd >= 0) {
+        char vb[31];
+        ssize_t vn = read(vfd, vb, sizeof vb - 1);
+        close(vfd);
+        if (vn > 0) {
+          while (vn > 0 && (vb[vn - 1] == '\n' || vb[vn - 1] == '\r')) --vn;
+          vb[vn] = 0;
+          for (ssize_t k = 0; k < vn; ++k)
+            if (static_cast<unsigned char>(vb[k]) < 0x20 || vb[k] == ' ') vb[k] = '_';
+          snprintf(version, sizeof version, "%s", vb);
+        }
+      }
+    }
+  }
   add_node(root, -1);
   // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
   if (identity::display_scale() != 3) {
@@ -1085,7 +1113,8 @@ void load() {
   add_bluetooth_services();
   add_smc();
   add_haptics();
-  ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
+  ILOG(kLoad, "IOKit registry: %s %zu bytes fnv1a64=%016llx version=%s nodes=%zu", hp, buf.size(),
+       static_cast<unsigned long long>(fnv), version, g_nodes.size());
 }
 
 // One of the battery's properties a reading changes: registry.go makes every one.

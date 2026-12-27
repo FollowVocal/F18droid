@@ -201,7 +201,11 @@ const Entry kEntries[] = {
     {"kern.monotonicclock_rate_usecs", {0}, [] { return i32(1); }},
     {"kern.tcsm_available", {0}, [] { return i32(0); }},
     {"kern.exclaves_status", {0}, [] { return i32(0xFF); }},  // EXCLAVES_STATUS_NOT_SUPPORTED
-    {"kern.exclaves_relaxed_requirements", {0}, [] { return i32(1); }},
+    // XNU (xnu-11417): kern.exclaves_relaxed_requirements reads
+    // exclaves_relaxed_requirements, a constant 0 on RELEASE kernels; only a
+    // development/debug kernel can relax EXCLAVES_R_CONCLAVE_RESOURCES. FIX-08.19
+    // corrected the previous value 1, which advertised a relaxed kernel.
+    {"kern.exclaves_relaxed_requirements", {0}, [] { return i32(0); }},
     {"kern.initproc_spawned", {0}, [] { return i32(1); }},
     {"kern.minimalboot", {0}, [] { return i32(0); }},
     {"kern.bootargs", {0}, [] { return str(""); }},

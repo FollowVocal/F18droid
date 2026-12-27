@@ -3,10 +3,24 @@
 // Mach trap 88 (`_exclaves_ctl_trap`) dispatcher.
 //
 // The selector numbers and argument tuples are the ones recovered from the
-// D93 libsystem_kernel wrappers (FIX-07 G2 selector matrix). Only selectors
-// whose contract is understood AND whose behaviour can be implemented without
-// a Conclave execution backend are handled here; every other selector returns
-// KERN_NOT_SUPPORTED (46) exactly like an unimplemented trap.
+// D93 libsystem_kernel wrappers (FIX-07 G2 selector matrix). FIX-08.19 aligned
+// the dispatch order and return codes with XNU xnu-11417.140.69
+// (osfmk/kern/exclaves.c `_exclaves_ctl_trap`), which is the kernel version of
+// D93 iOS 18.6.2:
+//
+//   1. flags (operation_and_flags & 0xffffff) != 0        -> KERN_INVALID_ARGUMENT
+//   2. op == BOOT                                         -> operation_boot()
+//   3. no attached conclave (task_get_conclave == NULL)   -> KERN_DENIED (53)
+//   4. exclaves_boot_wait(EXCLAVECORE) unsupported        -> KERN_NOT_SUPPORTED (46)
+//   5. bound task: exclaves_boot_wait(EXCLAVEKIT)         -> KERN_NOT_SUPPORTED (46)
+//   6. per-op switch (launch / lookup / notification / endpoint_call / default)
+//
+// A Conclave is NOT created by LAUNCH_CONCLAVE: native binds the Conclave to a
+// task at exec time (`task_add_conclave` from posix_spawn's conclave_id, with
+// the CONCLAVEMANAGER resource coming from the xnuproxy static table) and
+// LAUNCH_CONCLAVE only starts the already-bound object. attach_conclave() is
+// the model of that bind; this kernel currently has no xnuproxy table, so in
+// production every bound-only operation stops at step 3 (KERN_DENIED).
 //
 // Guest memory is accessed only through the GuestMemory callbacks, which the
 // kernel supplies from its copyin/copyout helpers; every guest pointer is
@@ -28,11 +42,25 @@ struct GuestMemory {
   bool (*copy_out)(void* ctx, uint64_t dst, const void* src, size_t n){};
 };
 
-// kernel_return_t values used here (osfmk/mach/kern_return.h).
+// kernel_return_t values used here (osfmk/mach/kern_return.h, xnu-11417).
 constexpr uint64_t kKernSuccess = 0;
+constexpr uint64_t kKernInvalidAddress = 1;
 constexpr uint64_t kKernInvalidArgument = 4;
 constexpr uint64_t kKernFailure = 5;
+constexpr uint64_t kKernInvalidCapability = 20;
 constexpr uint64_t kKernNotSupported = 46;
+constexpr uint64_t kKernDenied = 53;
+constexpr uint64_t kKernNotFound = 56;
+
+// Sizes from osfmk/kern/exclaves_resource.h, osfmk/mach/mach_param.h,
+// osfmk/mach/exclaves.h and osfmk/mach/exclaves_l4.h (xnu-11417).
+constexpr size_t kMaxConclaveName = 128;      // MAXCONCLAVENAME
+constexpr uint64_t kConclaveServiceMax = 192; // CONCLAVE_SERVICE_MAX
+constexpr size_t kResourceUserSize = 0x98;    // sizeof(struct exclaves_resource_user)
+constexpr size_t kResourceTypeOffset = 0x80;
+constexpr size_t kResourceIdOffset = 0x88;
+constexpr size_t kResourcePortOffset = 0x90;
+constexpr size_t kL4IpcBufferSize = 0x200;    // sizeof(Exclaves_L4_IpcBuffer_t)
 
 // Selector values (trap x1), all high nibble: 0x0N000000.
 constexpr uint64_t kSelEndpointCall = 0x01000000;
@@ -46,10 +74,15 @@ struct TrapStats {
   uint64_t handled{};
   uint64_t invalid{};
   uint64_t failed{};
+  uint64_t denied{};
+  uint64_t not_found{};
   uint64_t not_supported{};
   uint64_t looked_up_found{};
-  uint64_t notifications_created{};
+  uint64_t conclaves_attached{};
+  uint64_t conclave_launched{};
   uint64_t conclave_launch_failed{};
+  uint64_t endpoint_calls{};
+  uint64_t spawn_conclave_requests{};
   uint64_t domains_created{};
   uint64_t domains_destroyed{};
 };
@@ -73,17 +106,45 @@ class Trap88 {
   // Guest process exit: all handles owned by the pid's task are released.
   void pid_exit(uint32_t pid);
 
+  // --- native Task/Conclave binding (FIX-08.19) ---------------------------
+  // Model of exclaves_conclave_attach(): bind an existing, not yet attached
+  // Conclave resource (owned by the pid's task, state Created) to the pid's
+  // task. Must be called when posix_spawn/exec carries a conclave_id, before
+  // the new program can issue trap 88. Returns KERN_SUCCESS or
+  // KERN_INVALID_ARGUMENT (the conclave is already bound, belongs to another
+  // task, or is not in Created state).
+  uint64_t attach_conclave(uint32_t pid, Handle conclave);
+  // Attached Conclave of the pid's task (empty Handle when unbound).
+  Handle conclave_for(uint32_t pid) const;
+
+  // Diagnostics for posix_spawn's _posix_spawn_args_desc[16]/[17]
+  // (conclave_id_size/conclave_id, kern_exec.c task_add_conclave). Native
+  // resolves the id against xnuproxy's CONCLAVEMANAGER table; this kernel has
+  // no such table, so the request is only recorded and logged.
+  void note_spawn_conclave(uint32_t pid, std::string_view id);
+  std::string requested_conclave_id(uint32_t pid) const;
+
+  // Model of the exclaves_boot_wait() gates. Production never calls this:
+  // this kernel reports kern.exclaves_status = 0xFF (NOT_SUPPORTED), which is
+  // why every operation that passes the conclave gate stops with
+  // KERN_NOT_SUPPORTED. Tests use it to exercise the post-boot contract.
+  void set_exclave_boot_state(bool exclavecore_booted, bool exclavekit_booted);
+
   // The pid's isolation domain handle and task (created on first use), for
   // in-process service providers registered by the kernel. Empty if none.
   Handle domain_for(uint32_t pid) const;
   Actor actor_for(uint32_t pid);
+  // The pid's isolation domain/task, created on first use (idempotent).
+  Actor ensure_actor(uint32_t pid);
   TrapStats stats() const;
 
  private:
   struct PidState {
     Handle domain;
     Actor actor;
+    Handle conclave;  // attached Conclave (native task->conclave); zero = unbound
   };
+  PidState* find_locked(uint32_t pid);
   bool ensure_locked(uint32_t pid, PidState*& out, const GuestMemory& mem, uint64_t* kr);
   Trap88(const Trap88&) = delete;
   Trap88& operator=(const Trap88&) = delete;
@@ -91,6 +152,9 @@ class Trap88 {
   Runtime& rt_;
   mutable std::mutex mu_;
   std::map<uint32_t, PidState> pids_;
+  std::map<uint32_t, std::string> spawn_conclave_ids_;
+  bool core_booted_{false};
+  bool kit_booted_{false};
   TrapStats stats_{};
 };
 

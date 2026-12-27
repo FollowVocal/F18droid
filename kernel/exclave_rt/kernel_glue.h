@@ -12,5 +12,9 @@ namespace idroid {
 uint64_t exclave_ctl_trap(const uint64_t* a, int32_t pid);
 // Guest process exit: releases every runtime object owned by that pid.
 void exclave_pid_exit(int32_t pid);
+// posix_spawn carried _posix_spawn_args_desc[16]/[17] (conclave_id_size /
+// conclave_id). Recorded for diagnostics: this kernel has no xnuproxy
+// CONCLAVEMANAGER table, so the task cannot be bound and stays conclave-less.
+void exclave_note_spawn_conclave(int32_t pid, const char* conclave_id);
 
 }  // namespace idroid

@@ -23,6 +23,12 @@ void Runtime::set_conclave_backend(Backend backend, void* ctx) {
   r.backend_ctx = ctx;
 }
 
+bool Runtime::has_conclave_backend() const {
+  auto& r = *impl_;
+  std::lock_guard lock(r.mu);
+  return r.backend != nullptr;
+}
+
 Error Runtime::conclave_start(Actor actor, Handle handle) {
   // A Conclave only runs when an execution backend accepts the transition.
   // This runtime has none by default (no ExclaveCore image, no secure
