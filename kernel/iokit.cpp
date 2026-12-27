@@ -3919,7 +3919,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       } else if (cls == "AppleH16CamIn") {
-        // Experimental: accept H16 camera user client methods with zero outputs.
+        // Experimental: accept H16 camera user client methods with scalar status 1.
+        for (uint32_t k = 0; k < scalar_out; ++k) oscal[k] = 1;
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;
