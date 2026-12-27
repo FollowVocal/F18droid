@@ -1189,16 +1189,21 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
    CMCapture dlopen()s that path before dlsym()ing H16ISPCaptureDeviceCreate, so the cache image
    shadows the provider prepared in the guest root and tries to boot real ISP hardware through
    AppleH16CamIn. Redirect that one dlopen to this preloaded provider. */
-typedef void *(*idroid_dlopen_fn)(const char *, int);
+typedef void *(*idroid_dlopen_from_fn)(const char *, int, void *);
 static void *idroid_dlopen(const char *path, int mode) {
-  static idroid_dlopen_fn real;
-  if (!real) real = (idroid_dlopen_fn)dlsym(RTLD_NEXT, "dlopen");
+  static idroid_dlopen_from_fn real;
+  /* dlsym(..., "dlopen") would resolve back to this interposed function and recurse;
+     dlopen_from is the un-interposed entry point exported by libdyld. */
+  if (!real) real = (idroid_dlopen_from_fn)dlsym(RTLD_DEFAULT, "dlopen_from");
+  void *caller = (void *)__builtin_return_address(0);
   if (path && strstr(path, "H16ISP.mediacapture")) {
-    fprintf(stderr, "camera-diag: redirect dlopen %s -> /usr/libexec/idroid-h13isp.dylib\n", path);
-    void *h = real ? real("/usr/libexec/idroid-h13isp.dylib", mode) : NULL;
-    if (h) return h;
+    fprintf(stderr, "camera-diag: redirect dlopen %s -> /usr/libexec/idroid-h13isp.dylib real=%p\n", path, (void *)real);
+    if (real) {
+      void *h = real("/usr/libexec/idroid-h13isp.dylib", mode, caller);
+      if (h) return h;
+    }
   }
-  return real ? real(path, mode) : NULL;
+  return real ? real(path, mode, caller) : NULL;
 }
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
   const void *replacement;
