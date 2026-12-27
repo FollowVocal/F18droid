@@ -46,11 +46,15 @@ subst app/res/xml/shortcuts_classic.xml "$O/res-src/xml/shortcuts_classic.xml"
 # The production kernel trust anchor is generated from the verified kernel artifact into the
 # build directory (the tracked copy stays fail-closed). Experimental host classes are part of
 # the app's compile source set, as in every preview build since R117.
-GEN_ABH="$O/gen/dev/idroid/panel/ApprovedBuildHashes.java"
+# The generator refuses to write inside the source tree (tracked template stays fail-closed),
+# so generate into a temporary directory outside the repository and clean it up on exit.
+GEN_OUT="$(mktemp -d "${TMPDIR:-/tmp}/f18droid-gen.XXXXXX")"
+trap 'rm -rf "$GEN_OUT"' EXIT
+GEN_ABH="$GEN_OUT/dev/idroid/panel/ApprovedBuildHashes.java"
 mkdir -p "$(dirname "$GEN_ABH")"
 python3 scripts/generate-approved-build-hashes.py --kernel build/android/ikernel \
   --manifest build/kernel-android/kernel-build-config.json --output "$GEN_ABH"
-JAVA_SOURCES=$(find app/src experimental/host/java "$O/gen" -name '*.java' \
+JAVA_SOURCES=$(find app/src experimental/host/java "$GEN_OUT" -name '*.java' \
   ! -path 'experimental/host/java/dev/idroid/panel/ApprovedBuildHashes.java')
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $JAVA_SOURCES
 "$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
