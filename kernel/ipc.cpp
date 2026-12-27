@@ -3072,47 +3072,6 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (a.id >= 1000 && a.id < 1100 && a.send_size >= 24 && a.send_size <= 1024) {
       note_hid_display_status_send(a);
     }
-    // FIX-08.22 temporary diagnostic (1273): trace BackBoard MIG sends (sender pid/comm + raw body).
-    if (a.id >= 0x5b8000u && a.id < 0x5c0000u) {
-      char hex[160] = {};
-      int n = 0;
-      size_t bytes = a.send_size < 96 ? a.send_size : 96;
-      if (bytes > 0x18 && vm::range_in_guest(a.buf, bytes)) {
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(a.buf);
-        for (size_t o = 0x18; o < bytes && n < (int)sizeof(hex) - 3; o += 4) {
-          uint32_t w = 0;
-          memcpy(&w, p + o, (o + 4 <= bytes) ? 4 : (bytes - o));
-          n += snprintf(hex + n, sizeof(hex) - n, "%02zx:%08x ", o, w);
-        }
-      }
-      char comm[17] = {};
-      const int32_t pid = proc::self_pid();
-      proc::Info pi{};
-      if (proc::info_of_pid(pid, &pi)) memcpy(comm, pi.comm, 16);
-      (void)0;
-      ucontext_t* uc = c.uc;
-      if (uc) {
-        char stk[600];
-        int sn = snprintf(stk, sizeof stk, "t=%lld.%03lld",
-                          (long long)(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          std::chrono::steady_clock::now().time_since_epoch()).count() / 1000),
-                          (long long)(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          std::chrono::steady_clock::now().time_since_epoch()).count() % 1000));
-        sn += snprintf(stk + sn, sizeof stk - sn, " pc=%#llx lr=%#llx",
-                       (unsigned long long)(uc->uc_mcontext.pc & 0xffffffffffull),
-                       (unsigned long long)(uc->uc_mcontext.regs[30] & 0xffffffffffull));
-        uint64_t fp = uc->uc_mcontext.regs[29];
-        for (int i = 0; i < 14 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
-          uint64_t f[2];
-          memcpy(f, reinterpret_cast<void*>(fp), 16);
-          if (!f[1]) break;
-          sn += snprintf(stk + sn, sizeof stk - sn, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
-          if (sn >= static_cast<int>(sizeof stk) - 24 || f[0] <= fp) break;
-          fp = f[0];
-        }
-        (void)0;
-      }
-    }
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;

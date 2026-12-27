@@ -104,8 +104,6 @@ bool read_all(int fd, void* p, size_t n) {
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
-  uint64_t td_pkts = 0, td_touch = 0;
-  (void)0;
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
@@ -166,18 +164,10 @@ void* touch_main(void* arg) {
       pthread_mutex_unlock(&g_lock);
       continue;
     } else {
-      (void)0;
       break;
-    }
-    ++td_pkts;
-    if (in.kind == Input::kTouch || in.kind == Input::kKey) {
-      if (in.kind == Input::kTouch) ++td_touch;
-      if (in.kind == Input::kKey || in.b != 1 || (td_touch % 25) == 1)
-        (void)0;
     }
     if (InputSink sink = g_sink.load()) sink(in);
   }
-  (void)0;
   Input ended{};
   ended.kind = Input::kDisconnected;
   ended.source = fd;
@@ -365,12 +355,10 @@ void* listen_main(void*) {
   if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
     // Another process has the panel (a second framebuffer client), or no network.
     logf("ikernel: panel link: cannot listen on %s:%d: errno %d", bind_label, g_port, errno);
-    (void)0;
     if (ls >= 0) close(ls);
     return nullptr;
   }
   logf("ikernel: panel link on %s:%d", bind_label, g_port);
-  (void)0;
   while (true) {
     int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
@@ -1478,7 +1466,7 @@ void torch_after_fork(bool child) {
   g_torch_fds_lock.unlock();
 }
 
-void set_input_sink(InputSink sink) { (void)0; g_sink.store(sink); }
+void set_input_sink(InputSink sink) { g_sink.store(sink); }
 
 void power(bool on) {
   pthread_mutex_lock(&g_lock);

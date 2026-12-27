@@ -2326,49 +2326,10 @@ bool hid_enqueue(HidService& d, const void* data, uint32_t size) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     uint64_t kr = ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
-    if (d.usage_page == kUsagePageDigitizer && kr != 0)
-      (void)0;
   }
   return true;
 }
 
-// FIX-08.22 diagnostic helpers (read-only).
-std::string td_who() {
-  char comm[17] = {};
-  const int32_t pid = proc::self_pid();
-  proc::Info pi{};
-  if (proc::info_of_pid(pid, &pi)) memcpy(comm, pi.comm, 16);
-  char b[96];
-  snprintf(b, sizeof b, "pid=%d comm=%s", static_cast<int>(pid), comm);
-  return b;
-}
-// Call with g_hid_lock held.
-std::string td_hid_summary_locked() {
-  std::string s;
-  char b[200];
-  for (size_t i = 0; i < g_hid.size() && i < 12; ++i) {
-    const auto& h = g_hid[i];
-    uint32_t hd = 0, tl = 0;
-    if (h.queue) {
-      hd = __atomic_load_n(&h.queue[1], __ATOMIC_RELAXED);
-      tl = __atomic_load_n(&h.queue[2], __ATOMIC_RELAXED);
-    }
-    snprintf(b, sizeof b, "[%d %s u=%x:%x q=%d np=%u h=%u t=%u]", h.node, g_nodes[h.node].name.c_str(),
-             h.usage_page, h.usage, h.queue ? 1 : 0, h.notify_port, hd, tl);
-    s += b;
-  }
-  return s;
-}
-// Call with g_hid_lock held (for g_nodes safety).
-std::string td_ids_locked(const std::vector<int>& v) {
-  std::string s;
-  char b[64];
-  for (size_t i = 0; i < v.size() && i < 10; ++i) {
-    snprintf(b, sizeof b, "%d(%s)%s", v[i], g_nodes[v[i]].name.c_str(), i + 1 < v.size() && i < 9 ? "," : "");
-    s += b;
-  }
-  return s;
-}
 
 struct HidEventHeader {
   uint64_t timestamp, sender;
@@ -2412,7 +2373,6 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // edge swipes (Home, Control Center, back) are only recognized for touches that began
   // that way. The state keeps the flag for every report of that contact, to its lift.
   if (!hidfmt::touch_state_update(g_touch_state, finger, phase, x, y, kRimX, kRimY)) {
-    (void)0;
     return;
   }
   const bool trace_move = phase == 1 && log_on(Log::kFrames);
@@ -2427,9 +2387,6 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
                           ? hidfmt::touch_entry18(g_touch_state, finger, phase, timestamp, sender, entry, sizeof entry)
                           : hidfmt::touch_entry27(g_touch_state, finger, phase, timestamp, sender, entry, sizeof entry);
   bool enq = size ? hid_enqueue(d, entry, static_cast<uint32_t>(size)) : false;
-  static uint64_t s_td_enq_log = 0;
-  if (phase != 1 || (++s_td_enq_log % 25) == 1)
-    (void)0;
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -2612,36 +2569,6 @@ const MotionSensor* motion_sensor_of(int node) {
   return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
 }
 
-// FIX-08.22 temporary diagnostic (1272/1273): log top-level keys of set_properties (deduped per node+keys).
-void td_touch_set_props(int node, const Request& rq) {
-  if (node < 0) return;
-  std::string keys;
-  Value v;
-  bool parsed = false;
-  if (rq.size >= 24 + 4 + 16 && rq.body[4 + 11] == 1) {
-    uint64_t addr = 0;
-    uint32_t size = 0;
-    memcpy(&addr, rq.body + 4, 8);
-    memcpy(&size, rq.body + 4 + 12, 4);
-    if (size > 0 && size < 131072 && vm::range_in_guest(addr, size) &&
-        parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v) && v.t == Value::kDict) {
-      parsed = true;
-      for (size_t i = 0; i < v.dict.size() && i < 24; ++i) {
-        if (!keys.empty()) keys += ",";
-        keys += v.dict[i].first;
-      }
-    }
-  }
-  static std::mutex td_sp_mu;
-  static std::map<std::string, int> td_sp_seen;
-  std::string dedup = std::to_string(node) + ":" + std::to_string(rq.id) + ":" + keys;
-  {
-    std::lock_guard<std::mutex> lk(td_sp_mu);
-    if (td_sp_seen[dedup] >= 4) return;
-    td_sp_seen[dedup]++;
-  }
-  (void)0;
-}
 
 // Properties the HID event system sets on a service (io_registry_entry_set_properties or
 // io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
@@ -2751,15 +2678,10 @@ void input_from_host(const hostlink::Input& in) {
     return;
   }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
-    static uint64_t s_td_in = 0;
-    uint64_t in_seq = ++s_td_in;
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
-    if (in.b != 1 || (in_seq % 25) == 1 || !d || !d->queue || !d->notify_port)
-      (void)0;
     if (d) {
       if (!d->queue || !d->notify_port || in.a >= 5) {
-        (void)0;
         return;
       }
       const auto& f = g_touch_state[in.a];
@@ -2768,7 +2690,6 @@ void input_from_host(const hostlink::Input& in) {
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
         g_finger_source[in.a] = in.source;
       } else if (g_finger_source[in.a] != in.source) {
-        (void)0;
         return;
       }
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
@@ -2778,7 +2699,6 @@ void input_from_host(const hostlink::Input& in) {
         // Otherwise a down can reach the trackpad and its up be lost to the touchscreen.
         static const int touchscreen = hid_node_of(kUsagePageDigitizer, kUsageTouchScreen);
         if (touchscreen >= 0) {
-          (void)0;
           return;
         }
       }
@@ -3151,8 +3071,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       bool mres = matches(node, m);
-      if (mres || ms.find("HID") != std::string::npos || ms.find("Usage") != std::string::npos)
-        (void)0;
       out.u32(mres ? 1 : 0);
       return true;
     }
@@ -3162,10 +3080,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<int> found = match_all(m);
-      {
-        std::lock_guard<std::mutex> hold(g_hid_lock);
-        (void)0;
-      }
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
       else out.ports.push_back(iterator_port(found));
@@ -3191,10 +3105,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // The notification port (ports[0]): with a live one the registration also hears of
       // services published or terminated later (R118-D2-FIX-08.17, P1-A). Without one the
       // iterator is still the snapshot it always was.
-      {
-        std::lock_guard<std::mutex> hold(g_hid_lock);
-        (void)0;
-      }
       if (parsed && kind != iokitwatch::kNone && rq.nports >= 1 && rq.ports[0]) {
         const uint64_t wake = ipc::iokit_watch_port(rq.ports[0]);
         if (wake && !g_watches.add(iter_number, kind, ms, wake)) ipc::iokit_watch_drop(wake);
@@ -3211,14 +3121,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.nports != 1 || !rd.interest(type, refs, rq.id == 2869)) {
         out.ret = kIOReturnBadArgument;
         return true;
-      }
-      {
-        static std::mutex td_in_mu;
-        static std::map<std::string, int> td_in_seen;
-        const std::string key = std::to_string(node) + ":" + type;
-        std::lock_guard<std::mutex> lk(td_in_mu);
-        if (td_in_seen[key]++ < 2)
-          (void)0;
       }
       if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
         battery::Report rep{};
@@ -3318,10 +3220,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t cap = rd.u32();
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
-      if (g_nodes[node].cls == "IOMobileFramebufferShim")
-        (void)0;
-      if (g_nodes[node].name == "touchscreen")
-        (void)0;
       if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
       if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
@@ -3368,10 +3266,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (log_on(Log::kMissing) &&
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
         logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");
-      if (g_nodes[node].cls == "IOMobileFramebufferShim")
-        (void)0;
-      if (g_nodes[node].name == "touchscreen")
-        (void)0;
       if (!v) { out.ret = kIOReturnNotFound; return true; }
       std::vector<uint8_t> bytes;
       if (rq.id == 2805 || rq.id == 2855) {
@@ -3501,7 +3395,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         h->queue = reinterpret_cast<uint32_t*>(addr);
         h->queue[0] = kHidQueueSize;
       }
-      (void)0;
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
       return true;
@@ -3513,7 +3406,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
         hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
-        (void)0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -3528,11 +3420,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
         release_fast_path(*conn);
       }
-      if (rq.id == 2816 && conn && g_nodes[conn->node].name == "touchscreen")
-        (void)0;
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
-        td_touch_set_props(n, rq);
         if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
         out.u32(0);  // result
       }
@@ -3551,8 +3440,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
       const bool is_hid_open = conforms(g_nodes[node], "IOHIDEventService") || g_nodes[node].cls == "IOHIDResource" ||
                                conforms(g_nodes[node], "IOHIDSystem");
-      if (is_hid_open)
-        (void)0;
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.
@@ -3582,12 +3469,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) {
-          (void)0;
           out.ret = kIOReturnUnsupported; return true;
         }
       } else if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) {
-          (void)0;
           out.ret = kIOReturnUnsupported; return true;
         }
         std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -3604,7 +3489,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (is_hid_open) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        (void)0;
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result
@@ -3817,7 +3701,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_panel_on->store(on, std::memory_order_release);
             hostlink::power(on);
             ipc::publish_hid_display_power(on);
-            (void)0;
             if (!on) swaps_blank();
           }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
@@ -3994,7 +3877,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             memcpy(obytes.data(), &q, sizeof q);
           }
         } else if (selector > 1) {
-          (void)0;
           out.ret = kIOReturnUnsupported;
           return true;
         }
@@ -4004,19 +3886,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (conn && (conforms(g_nodes[conn->node], "IOHIDEventService") || g_nodes[conn->node].cls == "IOHIDResource" ||
                    conforms(g_nodes[conn->node], "IOHIDSystem")))
-        (void)0;
-      if (cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim") {
-        static std::mutex td_meth_mu;
-        static std::map<std::string, int> td_meth_seen;
-        std::string k = cls + ":" + std::to_string(selector);
-        std::lock_guard<std::mutex> lk(td_meth_mu);
-        if (td_meth_seen[k]++ < 6) {
-          std::string sc;
-          for (size_t si = 0; si < scalars.size() && si < 4; ++si)
-            sc += (si ? "," : "") + std::to_string(scalars[si]);
-          (void)0;
-        }
-      }
       out.inband(obytes.data(), inband_out);
       out.u32(scalar_out);
       for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
