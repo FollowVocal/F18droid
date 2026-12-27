@@ -1202,9 +1202,9 @@ void load() {
   add_virtual_services();
   for (const auto& n : g_nodes) {
     if (n.cls.find("CamIn") != std::string::npos || n.cls.find("Scaler") != std::string::npos) {
-      fprintf(stderr, "ikernel: regcam node=%s cls=%s chain=", n.name.c_str(), n.cls.c_str());
-      for (const auto& c : n.chain) fprintf(stderr, "%s,", c.c_str());
-      fprintf(stderr, "\n");
+      std::string chain;
+      for (const auto& c : n.chain) chain += c + ",";
+      logf("ikernel: regcam node=%s cls=%s chain=%s", n.name.c_str(), n.cls.c_str(), chain.c_str());
     }
   }
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
@@ -1589,7 +1589,7 @@ std::vector<int> match_all(const Value& m) {
     if (matches(static_cast<int>(i), m)) r.push_back(static_cast<int>(i));
   std::string d = describe(m);
   if (d.find("CamIn") != std::string::npos || d.find("Scaler") != std::string::npos)
-    fprintf(stderr, "ikernel: camera-match %s -> %zu\n", d.c_str(), r.size());
+    logf("ikernel: camera-match %s -> %zu", d.c_str(), r.size());
   return r;
 }
 
@@ -3090,8 +3090,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // get_matching_service(s): XML c_string (2873/2804) or binary inband (2880/2881)
       std::string ms = (rq.id == 2873 || rq.id == 2804) ? rd.cstr() : rd.inband();
       if (ms.find("CamIn") != std::string::npos || ms.find("Scaler") != std::string::npos)
-        fprintf(stderr, "ikernel: camera-rawmatch id=%d len=%zu raw=%.240s\n", rq.id, ms.size(),
-                ms.c_str());
+        logf("ikernel: camera-rawmatch id=%d len=%zu raw=%s", rq.id, ms.size(),
+             ms.substr(0, 240).c_str());
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<int> found = match_all(m);
@@ -3104,8 +3104,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string type = rd.cstr();
       std::string ms = (rq.id == 2849 || rq.id == 2868) ? rd.cstr() : rd.inband();
       if (ms.find("CamIn") != std::string::npos || ms.find("Scaler") != std::string::npos)
-        fprintf(stderr, "ikernel: camera-rawnotify id=%d type=%s len=%zu raw=%.240s\n", rq.id,
-                type.c_str(), ms.size(), ms.c_str());
+        logf("ikernel: camera-rawnotify id=%d type=%s len=%zu raw=%s", rq.id, type.c_str(),
+             ms.size(), ms.substr(0, 240).c_str());
       iokitwatch::Kind kind = iokitwatch::kNone;
       if (type == "IOServicePublish") kind = iokitwatch::kPublish;
       else if (type == "IOServiceFirstPublish") kind = iokitwatch::kFirstPublish;
