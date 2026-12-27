@@ -1019,6 +1019,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     free(envp);
     return result;
   };
+  // FIX-08.20 (1269): report the conclave_id request BEFORE fork_guest().
+  // Every guest process is a host fork() (fork_guest) with its own
+  // copy-on-write copy of the Exclave compatibility dispatcher, so state
+  // recorded in the parent after the fork is invisible to the child, and the
+  // child is the process whose dispatcher receives trap 88. Recording the
+  // request here lets the child see it in its own copy and resolve the bind
+  // right before it enters the new image (see below, child/exec path).
+  if (!setexec)
+    exclave_note_spawn(gpath, pid, spawn_conclave_state, spawn_conclave_size, spawn_conclave);
   pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) {
     int e = errno;
@@ -1046,16 +1055,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
-    // Report the conclave_id request once, from the parent, for the final guest
-    // pid (SETEXEC is reported from the child/exec side below, same pid).
-    exclave_note_spawn(gpath, pid, spawn_conclave_state == kSpawnDiagRequest && setexec ? kSpawnDiagSetexec
-                                                                                       : spawn_conclave_state,
-                       spawn_conclave_size, spawn_conclave);
-    // FIX-08.20 (1268): when this spawn carried a conclave_id request, resolve
-    // it against the static resource table (records diagnostics; binds the
-    // task when the declared resource exists; otherwise the task stays as is).
-    if (spawn_conclave_state == kSpawnDiagRequest && !setexec)
-      exclave_resolve_spawn_binding(pid);
     return finish(trap::Sys::ok());
   }
 
@@ -1084,6 +1083,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                        spawn_conclave_state == kSpawnDiagRequest ? kSpawnDiagSetexec : spawn_conclave_state,
                        spawn_conclave_size, spawn_conclave);
   }
+  // FIX-08.20 (1269): resolve the recorded conclave_id request in THIS process
+  // (the one about to enter the new image). Its dispatcher is the copy that
+  // will receive trap 88 calls: for a fresh spawn the request was recorded
+  // before fork_guest(), so the forked child has it; for SETEXEC the request
+  // was recorded by the parent of THIS process before it was forked, so this
+  // process has it too. A binding resolved in another process would not be
+  // visible here (copy-on-write state after fork).
+  exclave_resolve_spawn_binding(pid);
   // File actions.
   bool keep[1025] = {};
   if (fa) {

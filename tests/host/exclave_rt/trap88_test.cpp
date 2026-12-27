@@ -28,7 +28,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace idroid::exclave_rt;
@@ -796,6 +798,43 @@ int main() {
     t.pid_exit(pid);
     CHECK(t.stats().bindings_resolved == 1 && t.stats().conclaves_attached == 1);
     CHECK(rt.stats().domains == 0 && rt.stats().conclaves == 0);
+  }
+
+  // --- J. fork boundary (1269) ----------------------------------------------
+  // Every guest process is a host fork() (fork_guest) with its own
+  // copy-on-write copy of the dispatcher. A binding resolved in the parent's
+  // copy AFTER the fork is invisible in the child's copy, and trap 88 is
+  // answered by the child's copy. proc.cpp therefore records the spawn request
+  // before fork_guest() and resolves it in the child/exec process itself.
+  // Emulated here with a real fork: the child binds its own copy and can
+  // launch, while the parent's copy stays Requested and still denies.
+  {
+    Runtime rt;
+    CHECK(rt.declare_static_conclave("test.conclave.fork"));
+    rt.set_conclave_backend(ok_backend, nullptr);
+    Trap88 t(rt);
+    t.set_exclave_boot_state(true, true);
+    FakeGuest g;
+    const uint32_t pid = 400;
+    t.note_spawn_conclave(pid, "test.conclave.fork");
+    CHECK(t.binding_info(pid).binding == BindingState::Requested);
+    std::fflush(nullptr);
+    pid_t child = ::fork();
+    if (child == 0) {
+      bool ok = t.resolve_spawn_binding(pid) == kKernSuccess &&
+                t.binding_info(pid).binding == BindingState::Bound &&
+                Call{}.with(kSelLaunchConclave).run(t, pid, g).kr == kKernSuccess;
+      ::_exit(ok ? 0 : 1);
+    }
+    CHECK(child > 0);
+    int st = 0;
+    CHECK(::waitpid(child, &st, 0) == child);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    // Parent's copy was never bound: still only Requested, trap88 still denies.
+    CHECK(t.binding_info(pid).binding == BindingState::Requested);
+    CHECK(!t.binding_info(pid).has_conclave);
+    CHECK(Call{}.with(kSelLaunchConclave).run(t, pid, g).kr == kKernDenied);
+    t.pid_exit(pid);
   }
 
   std::printf("trap88 integration test: %d checks, %d failed\n", g_checks, g_failed);

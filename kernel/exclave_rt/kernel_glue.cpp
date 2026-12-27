@@ -63,7 +63,15 @@ Runtime& runtime() {
   return *rt;
 }
 Trap88& dispatcher() {
-  static Trap88* t = new Trap88(runtime());
+  static Trap88* t = [] {
+    Trap88* d = new Trap88(runtime());
+    // Software-only conclave compatibility (no ExclaveCore / ExclaveKit / SPTM
+    // on this host): under a software backend the ExclaveCore/ExclaveKit boot
+    // waits are modelled as satisfied by the software backend itself. Without
+    // a backend the state stays false and bound tasks keep failing honestly.
+    if (runtime().has_conclave_backend()) d->set_exclave_boot_state(true, true);
+    return d;
+  }();
   return *t;
 }
 bool guest_copy_in(void*, void* dst, uint64_t src, size_t n) {
@@ -98,10 +106,22 @@ uint64_t exclave_ctl_trap(const uint64_t* a, int32_t pid) {
   logf("exclave: trap88 t=%lld.%03lld pid=%d selector=%#llx kr=%llu (%s)%s%s%s", static_cast<long long>(ts.tv_sec),
        static_cast<long long>(ts.tv_nsec / 1000000), pid, static_cast<unsigned long long>(a[1]),
        static_cast<unsigned long long>(out.kr), out.note, j ? " name=\"" : "", j ? name : "", j ? "\"" : "");
+  if (out.kr == kKernDenied) {
+    // 1269 diagnostic: which state did the dispatcher of THIS guest process
+    // see? (Each guest process is a host fork() with its own copy of the
+    // dispatcher; a binding made in another process is not visible here.)
+    const auto bi = dispatcher().binding_info(static_cast<uint32_t>(pid));
+    logf("exclave: deny53 pid=%d state=%s conclave=%d requested=\"%s\"", pid, binding_state_name(bi.binding),
+         bi.has_conclave ? 1 : 0, bi.requested_id.c_str());
+  }
   return out.kr;
 }
 
 void exclave_pid_exit(int32_t pid) {
+  const auto bi = dispatcher().binding_info(static_cast<uint32_t>(pid));
+  if (bi.binding != BindingState::None || bi.has_conclave)
+    logf("exclave: pid_exit pid=%d state=%s conclave=%d", pid, binding_state_name(bi.binding),
+         bi.has_conclave ? 1 : 0);
   dispatcher().pid_exit(static_cast<uint32_t>(pid));
 }
 
