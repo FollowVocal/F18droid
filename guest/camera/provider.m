@@ -30,6 +30,24 @@ extern bool cameraEncoderStarting(void);
 #ifndef IDROID_CAMERA_PROFILE_PATH
 #define IDROID_CAMERA_PROFILE_PATH \
   "/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
+#define IDROID_CAMERA_PROFILE_PATH_D93 \
+  "/System/Library/PrivateFrameworks/CMCapture.framework/D93/AVCaptureSession.plist"
+// D27 and D93 ship only their own board's profile. Choose it at runtime so one provider
+// preload serves the single guest that is installed (D27 keeps the historical path).
+static const char *idroidCameraProfilePath(void) {
+  static int checked = 0;
+  static int d93 = 0;
+  if (!checked) {
+    d93 = access(IDROID_CAMERA_PROFILE_PATH_D93, R_OK) == 0;
+    checked = 1;
+  }
+  return d93 ? IDROID_CAMERA_PROFILE_PATH_D93 : IDROID_CAMERA_PROFILE_PATH;
+}
+#else
+// Host tests compile with an explicit profile path.
+static const char *idroidCameraProfilePath(void) {
+  return IDROID_CAMERA_PROFILE_PATH;
+}
 #endif
 
 static int cameraDiagPreloaded = 0;
@@ -1055,7 +1073,7 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
           camera_diag_thread_id(), camera_diag_now_ms());
   fprintf(stderr, "camera-diag: provider entry=ISPCaptureDeviceCreate preload=%s\n",
           cameraDiagPreloaded ? "yes" : "no");
-  const char *profilePathC = IDROID_CAMERA_PROFILE_PATH;
+  const char *profilePathC = idroidCameraProfilePath();
   NSString *profilePath = [NSString stringWithUTF8String:profilePathC];
   BOOL profileExists = [[NSFileManager defaultManager] fileExistsAtPath:profilePath];
   fprintf(stderr, "camera-diag: profile path=%s exists=%s\n",
@@ -1171,6 +1189,11 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
    /System/Library/MediaCapture/H13ISP.mediacapture. Keep ISPCaptureDeviceCreate above
    as the original entry and forward with the same (allocator, deviceID, out) ABI. */
 int H13ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
+                              CFTypeRef *out) {
+  return ISPCaptureDeviceCreate(alloc, deviceID, out);
+}
+/* D93/H16 CMCapture's AppleH16CamIn driver looks up this symbol from H16ISP.mediacapture. */
+int H16ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
                               CFTypeRef *out) {
   return ISPCaptureDeviceCreate(alloc, deviceID, out);
 }

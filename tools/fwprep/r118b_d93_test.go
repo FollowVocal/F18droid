@@ -585,13 +585,16 @@ func TestR118BD93RealDeviceTreeAndRegistry(t *testing.T) {
 		t.Fatal("D93 real install missed D93 device identity")
 	}
 
-	// Build with camera=true as an extra gate check: D93 must still get no H13/H16 services.
+	// R118.3-CAM: D93 camera gets its own AppleH16CamIn driver entry (never H13).
 	reg := buildRegistryForProfile(dt, true, defaultIOKitBuildVersion, id, d93Profile())
-	if findRegClass(reg, "AppleH13CamIn") != nil || findRegClass(reg, "AppleH16CamIn") != nil {
-		t.Fatal("D93 registry injected H13 or fabricated H16 camera service")
+	if findRegClass(reg, "AppleH13CamIn") != nil {
+		t.Fatal("D93 registry injected D27 H13 camera service")
 	}
-	if findRegNode(reg, "iDroidCamera") != nil || findRegNode(reg, "iDroidPreviewScaler") != nil {
-		t.Fatal("D93 registry injected D27 camera/preview services")
+	if findRegClass(reg, "AppleH16CamIn") == nil {
+		t.Fatal("D93 registry missing AppleH16CamIn camera service")
+	}
+	if findRegNode(reg, "iDroidCamera") == nil || findRegNode(reg, "iDroidPreviewScaler") == nil {
+		t.Fatal("D93 registry missing shared camera/preview services")
 	}
 	shim := findRegClass(reg, "IOMobileFramebufferShim")
 	if shim == nil {
@@ -690,16 +693,16 @@ func TestR118BD93RealDeviceTreeAndRegistry(t *testing.T) {
 		}
 	}
 	// The original D93 DeviceTree has one authentic camera-driver property naming
-	// AppleH16CamIn under smc-ext-charger; that hardware property is kept, but no
-	// fabricated AppleH16CamIn service node may be added.
-	if got := strings.Count(string(regBytes), "AppleH16CamIn"); got != 1 {
-		t.Errorf("D93 registry has %d AppleH16CamIn occurrences, want only the original DeviceTree camera-driver property", got)
+	// AppleH16CamIn under smc-ext-charger. R118.3-CAM additionally publishes the
+	// board's AppleH16CamIn provider service so CMCapture driver lookup succeeds.
+	if got := strings.Count(string(regBytes), "AppleH16CamIn"); got < 1 {
+		t.Errorf("D93 registry has %d AppleH16CamIn occurrences, want authentic property + provider service", got)
 	}
 	if auth := regFindByProp(reg, "camera-driver", "AppleH16CamIn"); auth == nil || auth.name != "smc-ext-charger" {
 		t.Error("authentic D93 smc-ext-charger camera-driver property was not preserved")
 	}
-	if findRegNode(reg, "AppleH16CamIn") != nil || findRegClass(reg, "AppleH16CamIn") != nil {
-		t.Error("D93 registry contains a fabricated AppleH16CamIn service node")
+	if findRegNode(reg, "AppleH16CamIn") == nil || findRegClass(reg, "AppleH16CamIn") == nil {
+		t.Error("D93 registry missing AppleH16CamIn provider service")
 	}
 	if len(regBytes) == 0 {
 		t.Fatal("empty registry.bin")

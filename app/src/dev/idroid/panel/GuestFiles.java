@@ -103,14 +103,18 @@ final class GuestFiles {
                 file.failWrite(out);
                 throw e;
             }
-        } else if (!new File(root, "System/Library/MediaCapture/H13ISP.mediacapture").isFile()
-                || !inventory.isFile()) {
+        } else if (!cameraProviderInstalled(root) || !inventory.isFile()) {
             return null;
         }
         ProcessBuilder camera = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
                 provider.getPath(), inventory.getPath());
         if (microphone) camera.command().add("-microphone");
         return camera;
+    }
+
+    private static boolean cameraProviderInstalled(File root) {
+        return new File(root, "System/Library/MediaCapture/H13ISP.mediacapture").isFile()
+                || new File(root, "System/Library/MediaCapture/H16ISP.mediacapture").isFile();
     }
 
     private static void camera(Context c, File root) {

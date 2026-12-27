@@ -19,3 +19,5 @@ xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 \
     -dynamiclib -fno-objc-msgsend-selector-stubs -framework Foundation \
     -install_name /usr/libexec/idroid-camera-zoom.dylib guest/camera/CameraZoom.m -o "$zoom"
 codesign -fs - "$zoom"
+# The preload copy packaged as assets/daemons/idroid-h13isp.dylib is the same provider.
+cp "$out" build/camera/idroid-h13isp.dylib

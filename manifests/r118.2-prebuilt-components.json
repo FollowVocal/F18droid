@@ -53,28 +53,6 @@
       "note": "Guest audio driver; prebuilt from R118.1.1 1298, unchanged in R118.2"
     },
     {
-      "id": "guest-camera-provider",
-      "apk_path": "assets/camera/H13ISP.mediacapture",
-      "stage_path": "build/camera/H13ISP.mediacapture",
-      "sha256": "23bfc8a25bb67fe1525b60937dc6de924788a38940241ad13489159ebc0a299c",
-      "size": 98720,
-      "mode": "644",
-      "origin": "prebuilt-verified",
-      "group": "guest-camera",
-      "note": "Guest camera provider; prebuilt from R118.1.1 1298, unchanged in R118.2"
-    },
-    {
-      "id": "guest-camera-zoom",
-      "apk_path": "assets/daemons/idroid-camera-zoom.dylib",
-      "stage_path": "build/camera/idroid-camera-zoom.dylib",
-      "sha256": "ebb4b253aeccf69a3dc5d2e1785b1cd8e26fb2950ec7f0bbedf8cc98d626ce1e",
-      "size": 91152,
-      "mode": "644",
-      "origin": "prebuilt-verified",
-      "group": "guest-camera",
-      "note": "Guest camera zoom dylib; prebuilt from R118.1.1 1298, unchanged in R118.2"
-    },
-    {
       "id": "guest-dns",
       "apk_path": "assets/daemons/idroid-dns",
       "stage_path": "build/guest-dns/idroid-dns",
@@ -84,17 +62,6 @@
       "origin": "prebuilt-verified",
       "group": "guest-dns",
       "note": "Guest DNS daemon; prebuilt from R118.1.1 1298, unchanged in R118.2"
-    },
-    {
-      "id": "guest-h13isp",
-      "apk_path": "assets/daemons/idroid-h13isp.dylib",
-      "stage_path": "build/camera/idroid-h13isp.dylib",
-      "sha256": "23bfc8a25bb67fe1525b60937dc6de924788a38940241ad13489159ebc0a299c",
-      "size": 98720,
-      "mode": "644",
-      "origin": "prebuilt-verified",
-      "group": "guest-camera",
-      "note": "Guest H13ISP dylib; prebuilt from R118.1.1 1298, unchanged in R118.2"
     },
     {
       "id": "guest-installd",
@@ -283,5 +250,6 @@
       "group": "gpu-host",
       "note": "reims-vgpu shader compile helper; prebuilt from R118.1.1 1298, unchanged in R118.2"
     }
-  ]
+  ],
+  "camera_components_note": "Guest camera provider/preload/zoom are rebuilt from source by scripts/build-camera.sh since R118.3-CAM; not prebuilt."
 }

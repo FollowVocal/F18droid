@@ -247,7 +247,8 @@ final class Gpu {
     }
 
     private static boolean hasCameraProvider(File home) {
-        return new File(home, "root/System/Library/MediaCapture/H13ISP.mediacapture").isFile();
+        return new File(home, "root/System/Library/MediaCapture/H13ISP.mediacapture").isFile()
+                || new File(home, "root/System/Library/MediaCapture/H16ISP.mediacapture").isFile();
     }
 
     static List<String> serviceOptions(Context c, File home, boolean restricted, boolean enableCamera) {

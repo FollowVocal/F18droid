@@ -19,8 +19,24 @@ type cameraLens struct {
 	HasAutoFocus                        *bool
 }
 
-// The phone's capture profile (board D27). The guest provider reads this path on every device.
-const cameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
+// The phone's capture profile. D27 (iPhone 14) and D93 (iPhone 16 Pro) ship different
+// board profiles; the root contains exactly one of them. The guest provider reads the same
+// path at runtime, and the D93 H16 ISP driver loads H16ISP.mediacapture instead of H13's.
+const (
+	cameraProfileD27 = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
+	cameraProfileD93 = "System/Library/PrivateFrameworks/CMCapture.framework/D93/AVCaptureSession.plist"
+	// cameraProfile is kept as the D27 path for the existing tests and callers.
+	cameraProfile = cameraProfileD27
+)
+
+// cameraProfileForRoot chooses the capture profile by the board directory present in the
+// installed root. D27 roots keep the historical profile and provider path unchanged.
+func cameraProfileForRoot(root string) (rel, board string) {
+	if _, err := os.Stat(filepath.Join(root, cameraProfileD93)); err == nil {
+		return cameraProfileD93, "D93"
+	}
+	return cameraProfileD27, "D27"
+}
 
 // CMCapture derives its built-in source list from cameraProfile once and caches the result in
 // this volatile preference. The cache is keyed by build/model, not by the profile, so a new
@@ -78,7 +94,8 @@ func cameraCmd(args []string) error {
 		}
 	}
 	root := args[0]
-	path := filepath.Join(root, cameraProfile)
+	relProfile, board := cameraProfileForRoot(root)
+	path := filepath.Join(root, relProfile)
 	original := path + ".idroid-original"
 	source, err := os.ReadFile(original)
 	if os.IsNotExist(err) {
@@ -101,7 +118,12 @@ func cameraCmd(args []string) error {
 	if len(module) == 0 {
 		return fmt.Errorf("empty camera provider")
 	}
-	target := filepath.Join(root, "System/Library/MediaCapture/H13ISP.mediacapture")
+	providerName := "H13ISP.mediacapture"
+	if board == "D93" {
+		// CMCapture on D93 probes AppleH16CamIn and asks its H16 driver for this bundle.
+		providerName = "H16ISP.mediacapture"
+	}
+	target := filepath.Join(root, "System/Library/MediaCapture", providerName)
 	preload := filepath.Join(root, "usr/libexec/idroid-h13isp.dylib")
 	for _, dest := range []string{target, preload} {
 		if err = os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
@@ -128,7 +150,7 @@ func cameraCmd(args []string) error {
 	if err = defaultCameraEncoding(root); err != nil {
 		return err
 	}
-	return publishCameraServices(filepath.Join(root, registryDir, registryFile))
+	return publishCameraServices(filepath.Join(root, registryDir, registryFile), board)
 }
 
 func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic bool) ([]byte, error) {
@@ -373,7 +395,7 @@ func defaultCameraEncoding(root string) error {
 	return writeFileAtomic(path, out)
 }
 
-func publishCameraServices(path string) error {
+func publishCameraServices(path string, boards ...string) error {
 	tree, err := readRegistry(path)
 	if err != nil {
 		return err
@@ -386,7 +408,11 @@ func publishCameraServices(path string) error {
 			continue
 		}
 		ids := &ids{maxRegistryID(tree) + 1}
-		for _, s := range cameraServices(ids) {
+		board := "D27"
+		if len(boards) != 0 && boards[0] != "" {
+			board = boards[0]
+		}
+		for _, s := range cameraServicesForBoard(ids, board) {
 			idx := -1
 			for i, entry := range services {
 				node, _, _ := registryNodes(entry)

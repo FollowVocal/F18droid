@@ -319,7 +319,15 @@ func volumeUUID(bsd, prefix string) string {
 	return fmt.Sprintf("%s%08X-0000-4000-8000-000000000001", prefix, h.Sum32()%0xFFFFFFFF)
 }
 
-func cameraServices(id *ids) []*regNode {
+func cameraServicesForBoard(id *ids, board string) []*regNode {
+	// 22G100 CMCapture probes only AppleH16/H13/H10/H9/H6CamIn via IOServiceMatching
+	// (_sCameraDriverInfo). Publish the one matching this board's ISP driver: D27/A15 uses
+	// AppleH13CamIn + H13ISP.mediacapture, D93/H16 uses AppleH16CamIn + H16ISP.mediacapture.
+	// The legacy iDroidCamera remains for compatibility with existing consumers and boot paths.
+	driver := "AppleH13CamIn"
+	if board == "D93" {
+		driver = "AppleH16CamIn"
+	}
 	return []*regNode{
 		service("iDroidPreviewScaler", "AppleM2ScalerCSCDriver", base, vDict{
 			{"IOSurfaceAcceleratorCapabilitiesDict", vDict{
@@ -341,14 +349,13 @@ func cameraServices(id *ids) []*regNode {
 			}},
 		}, id),
 		service("iDroidCamera", "AppleCamera", base, vDict{{"FirmwareLoaded", vBool(true)}}, id),
-		// 22G100 CMCapture probes only AppleH16/H13/H10/H9/H6CamIn via IOServiceMatching
-		// (_sCameraDriverInfo). Publish the D27/A15 name alongside the legacy entry so the
-		// system's camera driver service lookup succeeds. The legacy iDroidCamera remains
-		// for compatibility with existing consumers and boot paths.
-		service("AppleH13CamIn", "AppleH13CamIn", base, vDict{
-			{"FirmwareLoaded", vBool(true)},
-		}, id),
+		service(driver, driver, base, vDict{{"FirmwareLoaded", vBool(true)}}, id),
 	}
+}
+
+// cameraServices keeps the D27 list for existing callers and tests.
+func cameraServices(id *ids) []*regNode {
+	return cameraServicesForBoard(id, "D27")
 }
 
 func buildRegistry(dt *dtNode, camera bool) *regNode {
@@ -405,10 +412,10 @@ func buildRegistryForProfile(dt *dtNode, camera bool, ioKitBuildVersion string, 
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
 		service("AppleKeyStore", "AppleKeyStore", base, nil, id),
 	}
-	// D93 has no verified camera implementation: never inject D27's AppleH13CamIn or
-	// fabricate an AppleH16CamIn entry. Minimal D93 boot keeps camera services off.
-	if camera && p.ID == d27DeviceProfile.ID {
-		services = append(services, cameraServices(id)...)
+	// Camera services are board-specific: D27 keeps the verified H13 provider; D93 uses
+	// its own AppleH16CamIn driver entry and H16ISP provider prepared by fwprep camera.
+	if camera && (p.ID == d27DeviceProfile.ID || p.ID == d93DeviceProfile.ID) {
+		services = append(services, cameraServicesForBoard(id, p.ID)...)
 	}
 	services = append(services,
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),

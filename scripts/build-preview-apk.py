@@ -159,6 +159,17 @@ def stage_prebuilt(components_dir: Path, manifest_path: Path, logs_dir: Path) ->
     return staged
 
 
+
+def ensure_guest_camera(env: dict, logs_dir: Path) -> None:
+    """Rebuild the guest camera provider, preload and zoom hook from current source."""
+    log("building guest camera provider from current source")
+    run(["sh", "scripts/build-camera.sh"], env=env, log_path=logs_dir / "build-camera.log")
+    for rel in ("build/camera/H13ISP.mediacapture", "build/camera/idroid-h13isp.dylib",
+                "build/camera/idroid-camera-zoom.dylib"):
+        if not (REPO / rel).is_file():
+            raise SystemExit(f"build-camera.sh did not produce {rel}")
+
+
 def has_ref(repo: Path, ref: str) -> bool:
     return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", ref],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
@@ -311,6 +322,9 @@ def classify_origin(path: str, prebuilt_by_apk: dict) -> str:
         return "generated-go-and-gpu-licenses"
     if path == "assets/LICENSE":
         return "repo-license"
+    if path in ("assets/camera/H13ISP.mediacapture", "assets/daemons/idroid-h13isp.dylib",
+                "assets/daemons/idroid-camera-zoom.dylib"):
+        return "rebuilt-camera-current-source"
     return "unknown"
 
 
@@ -390,6 +404,7 @@ def main() -> int:
     log(f"source {head[:12]} branch {branch}; SDK {sdk}; NDK {ndk}")
     prebuilt_manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     prebuilt = stage_prebuilt(args.components, args.manifest, logs_dir)
+    ensure_guest_camera(env, logs_dir)
 
     gpu_info = ensure_gpu_driver(args, env, logs_dir)
 
