@@ -1084,6 +1084,93 @@ bool probe_hit(ucontext_t* uc) {
   return false;
 }
 
+namespace {
+void dump_deep_fault(ucontext_t* uc) {
+  static std::atomic<int> g_deep_budget{0};
+  int prev = g_deep_budget.fetch_add(1, std::memory_order_relaxed);
+  if (prev >= 2) return;
+  auto& m = uc->uc_mcontext;
+  struct Seg { uint64_t lo, hi, off; char perm[8]; char path[180]; };
+  Seg* segs = static_cast<Seg*>(calloc(16384, sizeof(Seg)));
+  char* buf = static_cast<char*>(malloc(4 * 1024 * 1024));
+  if (!segs || !buf) { if (segs) free(segs); if (buf) free(buf); return; }
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  ssize_t n = 0;
+  if (fd >= 0) {
+    while (n < 4 * 1024 * 1024 - 1) {
+      ssize_t r = read(fd, buf + n, 4 * 1024 * 1024 - 1 - n);
+      if (r <= 0) break;
+      n += r;
+    }
+    close(fd);
+  }
+  int ns = 0;
+  if (n > 0) {
+    buf[n] = 0;
+    char* save = nullptr;
+    for (char* l = strtok_r(buf, "\n", &save); l && ns < 16384; l = strtok_r(nullptr, "\n", &save)) {
+      unsigned long long lo = 0, hi = 0, off = 0;
+      char perm[8] = {0};
+      int consumed = 0;
+      if (sscanf(l, "%llx-%llx %7s %llx %*x:%*x %*u %n", &lo, &hi, perm, &off, &consumed) >= 4) {
+        Seg& s = segs[ns]; s.lo = lo; s.hi = hi; s.off = off;
+        memcpy(s.perm, perm, sizeof(s.perm)); s.perm[7] = 0;
+        const char* p = l + consumed;
+        size_t pl = strlen(p); if (pl > 179) pl = 179;
+        memcpy(s.path, p, pl); s.path[pl] = 0;
+        ns++;
+      }
+    }
+  }
+  auto find_seg = [&](uint64_t v) -> Seg* {
+    for (int i = 0; i < ns; ++i) if (segs[i].lo <= v && v < segs[i].hi) return &segs[i];
+    return nullptr;
+  };
+  auto log_ptr = [&](const char* tag, uint64_t v, int idx, bool exec_only) {
+    Seg* s = find_seg(v);
+    if (!s) return;
+    if (exec_only && !strchr(s->perm, 'x')) return;
+    uint64_t fo = (v - s->lo) + s->off;
+    const char* p = s->path[0] ? s->path : "(anon)";
+    const char* shortp = strlen(p) > 110 ? p + strlen(p) - 110 : p;
+    logf("CS %s[%d] va=%#llx filefo=%#llx perm=%s map=%#llx-%#llx %s", tag, idx, (unsigned long long)v,
+         (unsigned long long)fo, s->perm, (unsigned long long)s->lo, (unsigned long long)s->hi, shortp);
+  };
+  logf("CS BEGIN deep fault dump sp=%#llx x0=%#llx x2=%#llx x8=%#llx", (unsigned long long)m.sp,
+       (unsigned long long)m.regs[0], (unsigned long long)m.regs[2], (unsigned long long)m.regs[8]);
+  log_ptr("reg_lr", m.regs[30], 0, false);
+  for (int r = 0; r < 29; ++r) log_ptr("reg", m.regs[r], r, false);
+  uint64_t stk[160] = {0};
+  if (read_guest(m.sp, stk, sizeof(stk))) {
+    for (int i = 0; i < 160; ++i) log_ptr("stk", stk[i], i, true);
+  }
+  auto hex_dump = [&](const char* tag, uint64_t base, int len) {
+    if (!base) return;
+    logf("CS hex %s base=%#llx len=%d", tag, (unsigned long long)base, len);
+    for (int off = 0; off < len; off += 16) {
+      unsigned char b[16];
+      if (!read_guest(base + off, b, 16)) {
+        logf("CS hex %s +%02x <unmapped>", tag, off);
+        continue;
+      }
+      char asc[17];
+      for (int j = 0; j < 16; ++j) asc[j] = (b[j] >= 32 && b[j] < 127) ? b[j] : '.';
+      asc[16] = 0;
+      logf("CS hex %s +%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x |%s|",
+           tag, off, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+           b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], asc);
+    }
+  };
+  hex_dump("x0", m.regs[0] >= 32 ? m.regs[0] - 32 : m.regs[0], 112);
+  hex_dump("x2", m.regs[2], 80);
+  hex_dump("x8", m.regs[8] >= 64 ? m.regs[8] - 64 : m.regs[8], 160);
+  hex_dump("x20", m.regs[20], 64);
+  logf("CS END deep fault dump");
+  free(buf);
+  free(segs);
+}
+}  // namespace
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1096,6 +1183,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
+  if ((sig == SIGSEGV || sig == SIGBUS) && vm::in_guest(m.pc)) dump_deep_fault(uc);
   log_crash_messages();
 }
 
