@@ -8,14 +8,58 @@
 #include <cstring>
 #include <ctime>
 #include <cstdio>
+#include <span>
 
 namespace {
 using namespace idroid::exclave_rt;
 
+// Software-only conclave execution backend. This platform has no ExclaveCore /
+// ExclaveKit / SPTM; a launched conclave is a software object whose declared
+// static services become active. It grants no hardware isolation or secure
+// indicator guarantees and is labelled as software compatibility everywhere.
+Error software_conclave_backend(void*, Handle, bool) { return Error::Ok; }
+
+// Software handler for the statically declared com.apple.backboardd.SILManager
+// service. The service is genuinely reachable (lookup + endpoint_call route
+// here); its Tightbeam / SILServer wire protocol is NOT implemented yet, so the
+// handler records the request bytes as evidence (1268's experiment question) and
+// answers NOT_SUPPORTED instead of faking a reply.
+Error silmanager_diag_handler(void*, std::span<const uint8_t> req, Bytes&) {
+  static uint64_t calls = 0;
+  const uint64_t call = ++calls;
+  idroid::logf("exclave: silmgr request #%llu size=%zu (protocol not implemented; recorded only)",
+       static_cast<unsigned long long>(call), req.size());
+  char line[160];
+  for (size_t off = 0; off < req.size(); off += 32) {
+    size_t j = 0;
+    for (size_t i = off; i < off + 32 && i < req.size(); i++)
+      j += static_cast<size_t>(std::snprintf(line + j, sizeof line - j, "%02x", req[i]));
+    idroid::logf("exclave: silmgr req #%llu +%03zu %s", static_cast<unsigned long long>(call), off, line);
+  }
+  return Error::Unsupported;
+}
+
+// Static resource declarations (xnuproxy CONCLAVEMANAGER / SERVICE analogue).
+// Names are NOT invented: the conclave name is the DEVICE OBSERVED posix_spawn
+// conclave_id from the 1267 run, the service name is the FIX-08.19
+// BINARY VERIFIED resource name. Only what has evidence is declared.
+void register_static_resources(Runtime& rt) {
+  auto c = rt.declare_static_conclave("com.apple.backboardd.conclave");
+  if (c) {
+    rt.declare_static_service("com.apple.backboardd.conclave", "com.apple.backboardd.SILManager",
+                              silmanager_diag_handler, nullptr);
+  }
+  rt.set_conclave_backend(software_conclave_backend, nullptr);
+}
+
 // Intentionally leaked: the runtime lives for the whole kernel process and
 // must not be destroyed by static destructors while guest threads still run.
 Runtime& runtime() {
-  static Runtime* rt = new Runtime();
+  static Runtime* rt = [] {
+    Runtime* r = new Runtime();
+    register_static_resources(*r);
+    return r;
+  }();
   return *rt;
 }
 Trap88& dispatcher() {
@@ -59,6 +103,17 @@ uint64_t exclave_ctl_trap(const uint64_t* a, int32_t pid) {
 
 void exclave_pid_exit(int32_t pid) {
   dispatcher().pid_exit(static_cast<uint32_t>(pid));
+}
+
+void exclave_resolve_spawn_binding(int32_t pid) {
+  if (pid <= 0) return;
+  const auto before = dispatcher().binding_info(static_cast<uint32_t>(pid));
+  if (before.binding == BindingState::None) return;
+  const uint64_t kr = dispatcher().resolve_spawn_binding(static_cast<uint32_t>(pid));
+  const auto bi = dispatcher().binding_info(static_cast<uint32_t>(pid));
+  logf("exclave: spawn binding pid=%d id=\"%s\" state=%s kr=%llu conclave=%d", pid,
+       bi.requested_id.c_str(), binding_state_name(bi.binding), static_cast<unsigned long long>(kr),
+       bi.has_conclave ? 1 : 0);
 }
 
 const char* exclave_spawn_diag_name(int state) {

@@ -444,7 +444,7 @@ TrapOutcome Trap88::ctl(uint32_t pid, const uint64_t* a, const GuestMemory& mem)
         if (reply.error == Error::Exited)
           return reject(kKernFailure, "endpoint_call: service revoked during call");
         if (reply.error == Error::Unsupported)
-          return reject(kKernNotSupported, "endpoint_call: no software transport for service");
+          return reject(kKernNotSupported, "endpoint_call: service handler NOT_SUPPORTED (protocol not implemented)");
         return reject(kr == kKernSuccess ? kKernFailure : kr, "endpoint_call: software transport failed");
       }
       if (reply.value.status != Error::Ok) {

@@ -104,6 +104,16 @@ Error xor_handler(void*, std::span<const uint8_t> req, Bytes& reply) {
 }
 Error fail_handler(void*, std::span<const uint8_t>, Bytes&) { return Error::PermissionDenied; }
 
+uint64_t g_record_calls = 0;
+size_t g_record_size = 0;
+Bytes g_record_req;
+Error record_unsupported_handler(void*, std::span<const uint8_t> req, Bytes&) {
+  g_record_calls++;
+  g_record_size = req.size();
+  g_record_req.assign(req.begin(), req.end());
+  return Error::Unsupported;
+}
+
 struct Call {
   uint64_t a[8]{};
   TrapOutcome run(Trap88& t, uint32_t pid, FakeGuest& g) { return t.ctl(pid, a, memory_for(g)); }
@@ -751,6 +761,41 @@ int main() {
     CHECK(s.bindings_resolved == kThreads);
     auto st = rt.stats();
     CHECK(st.domains == 0 && st.conclaves == 0 && st.services == 0);
+  }
+
+  // --- I. production-shaped static declarations (same names as kernel_glue) --
+  // Declared conclave -> Bound -> software backend launch -> active static
+  // service -> lookup -> endpoint_call reaches the handler; the handler records
+  // the request and answers NOT_SUPPORTED (no fake reply).
+  {
+    Runtime rt;
+    CHECK(rt.declare_static_conclave("com.apple.backboardd.conclave"));
+    CHECK(rt.declare_static_service("com.apple.backboardd.conclave", "com.apple.backboardd.SILManager",
+                                    record_unsupported_handler, nullptr) == Error::Ok);
+    rt.set_conclave_backend(ok_backend, nullptr);
+    Trap88 t(rt);
+    t.set_exclave_boot_state(true, true);
+    FakeGuest g;
+    const uint64_t name_buf = kBase + 0x100;
+    const uint64_t l4_buf = kBase + 0x400;
+    const uint32_t pid = 300;
+    t.note_spawn_conclave(pid, "com.apple.backboardd.conclave");
+    CHECK(t.resolve_spawn_binding(pid) == kKernSuccess);
+    CHECK(t.binding_info(pid).binding == BindingState::Bound);
+    // A second generation of the same pid (pid reuse) starts clean.
+    CHECK(Call{}.with(kSelLaunchConclave).run(t, pid, g).kr == kKernSuccess);
+    CHECK(t.binding_info(pid).active_services == 1);
+    auto l = lookup(t, pid, g, name_buf, "com.apple.backboardd.SILManager");
+    CHECK(l.ok() && l.id == 1);
+    for (size_t i = 0; i < kL4IpcBufferSize; i++) g.mem[l4_buf - kBase + i] = static_cast<uint8_t>(i);
+    auto out = endpoint_call(t, pid, g, l4_buf, l.id);
+    CHECK(out.kr == kKernNotSupported);
+    CHECK(std::strstr(out.note, "service handler error") != nullptr);
+    CHECK(g_record_calls == 1 && g_record_size == kL4IpcBufferSize);
+    CHECK(g_record_req.size() == kL4IpcBufferSize && g_record_req[5] == 5 && g_record_req[511] == 0xff);
+    t.pid_exit(pid);
+    CHECK(t.stats().bindings_resolved == 1 && t.stats().conclaves_attached == 1);
+    CHECK(rt.stats().domains == 0 && rt.stats().conclaves == 0);
   }
 
   std::printf("trap88 integration test: %d checks, %d failed\n", g_checks, g_failed);

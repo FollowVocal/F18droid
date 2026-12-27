@@ -1051,6 +1051,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     exclave_note_spawn(gpath, pid, spawn_conclave_state == kSpawnDiagRequest && setexec ? kSpawnDiagSetexec
                                                                                        : spawn_conclave_state,
                        spawn_conclave_size, spawn_conclave);
+    // FIX-08.20 (1268): when this spawn carried a conclave_id request, resolve
+    // it against the static resource table (records diagnostics; binds the
+    // task when the declared resource exists; otherwise the task stays as is).
+    if (spawn_conclave_state == kSpawnDiagRequest && !setexec)
+      exclave_resolve_spawn_binding(pid);
     return finish(trap::Sys::ok());
   }
 

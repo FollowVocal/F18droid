@@ -35,5 +35,9 @@ const char* exclave_spawn_diag_name(int state);
 // positive diagnostics: interesting image paths and every non-empty request
 // are logged, plus a periodic spawn summary counter.
 void exclave_note_spawn(const char* path, int32_t pid, int state, uint64_t id_size, const char* conclave_id);
+// FIX-08.20 (1268): after a recorded posix_spawn conclave_id request, resolve it
+// against the static resource table and, when the resource exists, bind the
+// task to the conclave (software model). Logs the outcome for the request only.
+void exclave_resolve_spawn_binding(int32_t pid);
 
 }  // namespace idroid
