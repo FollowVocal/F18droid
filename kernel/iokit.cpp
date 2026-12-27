@@ -1200,6 +1200,13 @@ void load() {
   configure_platform();
   size_disk();
   add_virtual_services();
+  for (const auto& n : g_nodes) {
+    if (n.cls.find("CamIn") != std::string::npos || n.cls.find("Scaler") != std::string::npos) {
+      fprintf(stderr, "ikernel: regcam node=%s cls=%s chain=", n.name.c_str(), n.cls.c_str());
+      for (const auto& c : n.chain) fprintf(stderr, "%s,", c.c_str());
+      fprintf(stderr, "\n");
+    }
+  }
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
@@ -3082,6 +3089,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2873: case 2804: case 2880: case 2881: {
       // get_matching_service(s): XML c_string (2873/2804) or binary inband (2880/2881)
       std::string ms = (rq.id == 2873 || rq.id == 2804) ? rd.cstr() : rd.inband();
+      if (ms.find("CamIn") != std::string::npos || ms.find("Scaler") != std::string::npos)
+        fprintf(stderr, "ikernel: camera-rawmatch id=%d len=%zu raw=%.240s\n", rq.id, ms.size(),
+                ms.c_str());
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<int> found = match_all(m);
@@ -3093,6 +3103,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64)
       std::string type = rd.cstr();
       std::string ms = (rq.id == 2849 || rq.id == 2868) ? rd.cstr() : rd.inband();
+      if (ms.find("CamIn") != std::string::npos || ms.find("Scaler") != std::string::npos)
+        fprintf(stderr, "ikernel: camera-rawnotify id=%d type=%s len=%zu raw=%.240s\n", rq.id,
+                type.c_str(), ms.size(), ms.c_str());
       iokitwatch::Kind kind = iokitwatch::kNone;
       if (type == "IOServicePublish") kind = iokitwatch::kPublish;
       else if (type == "IOServiceFirstPublish") kind = iokitwatch::kFirstPublish;
