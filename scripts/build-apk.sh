@@ -43,7 +43,16 @@ subst app/res/xml/shortcuts_classic.xml "$O/res-src/xml/shortcuts_classic.xml"
 "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$O/AndroidManifest.xml" --java "$O/gen" \
   --rename-manifest-package "$APPLICATION_ID" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
-javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
+# The production kernel trust anchor is generated from the verified kernel artifact into the
+# build directory (the tracked copy stays fail-closed). Experimental host classes are part of
+# the app's compile source set, as in every preview build since R117.
+GEN_ABH="$O/gen/dev/idroid/panel/ApprovedBuildHashes.java"
+mkdir -p "$(dirname "$GEN_ABH")"
+python3 scripts/generate-approved-build-hashes.py --kernel build/android/ikernel \
+  --manifest build/kernel-android/kernel-build-config.json --output "$GEN_ABH"
+JAVA_SOURCES=$(find app/src experimental/host/java "$O/gen" -name '*.java' \
+  ! -path 'experimental/host/java/dev/idroid/panel/ApprovedBuildHashes.java')
+javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $JAVA_SOURCES
 "$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
 (cd "$O/dex" && zip -q -j ../base.apk classes.dex)
 mkdir -p "$O/lib/arm64-v8a"
@@ -135,7 +144,7 @@ else
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/camera/idroid-camera-zoom.dylib; do
+for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/camera/idroid-camera-zoom.dylib build/camera/idroid-h13isp.dylib; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else

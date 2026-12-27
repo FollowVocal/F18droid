@@ -1,333 +1,511 @@
 #!/usr/bin/env python3
-import hashlib, json, os, re, shutil, struct, subprocess, sys, zipfile, argparse
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unified Preview APK build for F18droid R118.2.
+
+This replaces the historical R118.1.1 assembler that started from an old experiment APK,
+hard-coded personal paths, and pinned several native libraries to old bytes.  The build now:
+
+  * reuses the repository's official scripts/build-apk.sh for Java, Manifest, resources,
+    libikernel, libidroidpanel, libidroidrelay and libfwprep (all built from this source);
+  * builds the Vulkan shim, libadrenotools hooks and Mesa Turnip from the pinned sources in
+    work/src when present (otherwise reuses an existing build/gpu/driver with a recorded hash);
+  * stages only unchanged third-party/guest components from a verified component cache whose
+    size and SHA-256 are checked against manifests/r118.2-prebuilt-components.json;
+  * signs with the Preview keystore supplied by environment/CLI and verifies package identity,
+    version, certificate, alignment, resources/shortcuts, DEX markers and bundled Turnip;
+  * writes a component provenance + SHA-256 audit JSON for the resulting APK.
+
+No personal absolute path or historical experiment directory is referenced here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import zipfile
 from pathlib import Path
 
-ap = argparse.ArgumentParser()
-ap.add_argument('--code', type=int, required=True)
-ap.add_argument('--vn', required=True)
-ap.add_argument('--out', required=True)
-ap.add_argument('--tag', required=True)
-args = ap.parse_args()
-
-R = Path("/Users/suiyuan/Documents/deepseek-harness/default-workspace/ios18-audit/r118")
-E16 = R / "evidence-r118d2fix0816"
-E21 = R / "evidence-r118d2fix0821"
-E23 = R / "evidence-r118d2fix0823"
-E24 = Path(os.environ.get("R118_E24", str(R / "evidence-r118.1.1")))
-REPO = Path(os.environ.get("R118_REPO", str(R / "evidence-r118.1" / "source")))
-SDK = Path("/Users/suiyuan/Library/Android/sdk")
-BT = SDK / "build-tools/36.0.0"
-JAR = SDK / "platforms/android-36/android.jar"
-if not JAR.is_file():
-    JAR = sorted((SDK / "platforms").glob("android-*/android.jar"))[-1]
-KEY = Path("/Users/suiyuan/Documents/deepseek-harness/default-workspace/ios18-audit/round72/switcher/r90-network-xr555/r108/keystore/preview-test.jks")
-BASE = E21 / "F18droid-R118D2-FIX0821-1270-tb-rpc.apk"
-KERNEL = REPO / "build/android/ikernel"
-MANIFEST = REPO / "build/kernel-android/kernel-build-config.json"
+REPO = Path(__file__).resolve().parent.parent
 PKG = "org.f18droid.panel.preview"
-OLD_CODE, CODE = 1270, args.code
-OLD_VN, NEW_VN = "0.3.0-fix0821-r1", args.vn
-CERT = "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f"
-OUT = Path(args.out)
-WORK = E24 / "build" / ("apk-" + args.tag) / "work"
-EXTRACTED_MANIFEST_NAME = "AndroidManifest.xml"
-PANEL_BUILT = E16 / "build/panel-1257/libidroidpanel.so"
+EXPECTED_CERT_SHA256 = "f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f"
+DEFAULT_MANIFEST = REPO / "manifests" / "r118.2-prebuilt-components.json"
 
-def run(cmd, cwd=None, env=None, log=None, inp=None):
-    p = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, text=True, input=inp,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if log:
-        os.makedirs(os.path.dirname(log), exist_ok=True)
-        open(log, "w", encoding="utf-8").write("$ " + " ".join(str(c) for c in cmd) + "\n" + (p.stdout or ""))
+
+def log(msg: str) -> None:
+    print(f"[build-preview] {msg}", flush=True)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(cmd: list, *, env: dict | None = None, cwd: Path = REPO, log_path: Path | None = None) -> str:
+    if log_path:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    p = subprocess.run([str(c) for c in cmd], cwd=str(cwd), env=env, text=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if log_path:
+        log_path.write_text("$ " + " ".join(str(c) for c in cmd) + "\n" + (p.stdout or ""), encoding="utf-8")
     if p.returncode != 0:
-        raise RuntimeError(f"{cmd[:2]} rc={p.returncode}\n{(p.stdout or '')[-4000:]}")
+        tail = "\n".join((p.stdout or "").splitlines()[-40:])
+        raise SystemExit(f"command failed (rc={p.returncode}): {' '.join(str(c) for c in cmd)}\n{tail}")
     return p.stdout or ""
 
-def sha(b): return hashlib.sha256(b).hexdigest()
-def shaf(p): return sha(Path(p).read_bytes())
 
-def manifest_version(payload, old, new):
-    data = bytearray(payload)
-    assert struct.unpack_from("<HHI", data) == (3, 8, len(data))
-    mapped = ()
-    hits = []
-    offset = 8
-    while offset < len(data):
-        kind, header, size = struct.unpack_from("<HHI", data, offset)
-        assert 8 <= header <= size <= len(data) - offset
-        if kind == 0x0180:
-            mapped = struct.unpack_from("<" + "I" * ((size - header) // 4), data, offset + header)
-        if kind == 0x0102:
-            ext = offset + header
-            start, width, count = struct.unpack_from("<HHH", data, ext + 8)
-            assert width >= 20 and ext + start + width * count <= offset + size
-            for i in range(count):
-                attr = ext + start + width * i
-                name = struct.unpack_from("<I", data, attr + 4)[0]
-                if name < len(mapped) and mapped[name] == 0x0101021B:
-                    assert struct.unpack_from("<IHBBI", data, attr + 8) == (0xFFFFFFFF, 8, 0, 0x10, old)
-                    hits.append(attr + 16)
-        offset += size
-    assert offset == len(data) and len(hits) == 1
-    struct.pack_into("<I", data, hits[0], new)
-    return data
+def discover_sdk(args) -> Path:
+    candidates = []
+    if args.sdk:
+        candidates.append(args.sdk)
+    for env_name in ("ANDROID_SDK_ROOT", "ANDROID_HOME"):
+        if os.environ.get(env_name):
+            candidates.append(os.environ[env_name])
+    candidates += [Path.home() / "Library/Android/sdk", Path.home() / "Android/Sdk"]
+    for c in candidates:
+        p = Path(c).expanduser()
+        if (p / "build-tools").is_dir() and (p / "platforms").is_dir():
+            return p.resolve()
+    raise SystemExit("Android SDK with build-tools/platforms not found; pass --sdk or set ANDROID_HOME")
 
-def manifest_version_name(axml: bytes, old_name: str, new_name: str) -> bytearray:
-    data = bytearray(axml)
-    sp_off = None
-    off = 8
-    while off < len(data):
-        ctype, hsize, csize = struct.unpack_from("<HHI", data, off)
-        if ctype == 0x0001:
-            sp_off = off
-            break
-        off += csize
-    assert sp_off is not None
-    string_count, style_count, flags, strings_start, styles_start = struct.unpack_from("<IIIII", data, sp_off + 8)
-    assert flags == 0
-    sp_hsize = struct.unpack_from("<H", data, sp_off + 2)[0]
-    offsets = [struct.unpack_from("<I", data, sp_off + sp_hsize + 4 * i)[0] for i in range(string_count)]
-    base = sp_off + strings_start
-    def read_str(idx):
-        pos = base + offsets[idx]
-        u16len = struct.unpack_from("<H", data, pos)[0]
-        raw = bytes(data[pos + 2:pos + 2 + u16len * 2])
-        assert data[pos + 2 + u16len * 2:pos + 4 + u16len * 2] == b"\x00\x00"
-        return raw.decode("utf-16-le"), u16len, pos
-    matches = [i for i in range(string_count) if read_str(i)[0] == old_name]
-    assert len(matches) == 1, matches
-    target_idx = matches[0]
-    text, old_u16len, pos = read_str(target_idx)
-    next_off = offsets[target_idx + 1] if target_idx + 1 < string_count else None
-    if next_off is not None:
-        slot_end = base + next_off
+
+def discover_ndk(args, sdk: Path) -> Path:
+    candidates = []
+    if args.ndk:
+        candidates.append(args.ndk)
+    for env_name in ("ANDROID_NDK_HOME", "ANDROID_NDK"):
+        if os.environ.get(env_name):
+            candidates.append(os.environ[env_name])
+    if (sdk / "ndk").is_dir():
+        versions = sorted((sdk / "ndk").iterdir(), key=lambda p: p.name)
+        candidates += list(reversed(versions))
+    for c in candidates:
+        p = Path(c).expanduser()
+        if (p / "build/cmake/android.toolchain.cmake").is_file():
+            return p.resolve()
+    raise SystemExit("Android NDK not found; pass --ndk or set ANDROID_NDK_HOME")
+
+
+def discover_build_tools(sdk: Path) -> Path:
+    def key(p: Path):
+        return [int(x) if x.isdigit() else x for x in re.split(r"[._-]", p.name)]
+    versions = sorted((sdk / "build-tools").iterdir(), key=key)
+    for p in reversed(versions):
+        if (p / "aapt2").is_file() and (p / "d8").is_file() and (p / "apksigner").is_file():
+            return p
+    raise SystemExit(f"no usable build-tools in {sdk}")
+
+
+def resolve_keystore(args):
+    ks = args.keystore or os.environ.get("F18_PREVIEW_KEYSTORE")
+    if not ks:
+        raise SystemExit("Preview keystore missing: pass --keystore or set F18_PREVIEW_KEYSTORE")
+    ks = Path(ks).expanduser().resolve()
+    if not ks.is_file():
+        raise SystemExit(f"Preview keystore not found: {ks}")
+    alias = args.ks_alias or os.environ.get("F18_PREVIEW_KS_ALIAS") or "preview-test"
+    store_pass = os.environ.get("F18_PREVIEW_KS_PASS")
+    key_pass = os.environ.get("F18_PREVIEW_KEY_PASS")
+    if not store_pass:
+        try:
+            store_pass = subprocess.check_output(
+                ["security", "find-generic-password", "-s", "f18droid-preview-test", "-w"],
+                text=True, stderr=subprocess.DEVNULL).strip()
+        except Exception:
+            raise SystemExit("Preview keystore password missing: set F18_PREVIEW_KS_PASS")
+    key_pass = key_pass or store_pass
+    return ks, alias, store_pass, key_pass
+
+
+def stage_prebuilt(components_dir: Path, manifest_path: Path, logs_dir: Path) -> list:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != "f18droid-prebuilt-components-v1":
+        raise SystemExit(f"unsupported prebuilt manifest schema: {manifest.get('schema')}")
+    staged = []
+    for comp in manifest["components"]:
+        stage_path = comp["stage_path"]
+        src = components_dir / stage_path
+        if not src.is_file():
+            raise SystemExit(
+                f"prebuilt component missing in cache: {src}\n"
+                "prepare the cache with scripts/prepare-prebuilt-components.py --from-apk <verified-baseline.apk> "
+                "--out <cache-dir> [--stage]")
+        digest = sha256_file(src)
+        if src.stat().st_size != comp["size"] or digest != comp["sha256"]:
+            raise SystemExit(f"prebuilt component hash/size mismatch: {stage_path} got {digest} {src.stat().st_size}")
+        dst = REPO / stage_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        os.chmod(dst, int(comp["mode"], 8))
+        staged.append({"id": comp["id"], "apk_path": comp["apk_path"], "stage_path": stage_path,
+                       "sha256": digest, "size": comp["size"], "origin": comp["origin"],
+                       "group": comp["group"], "note": comp.get("note", "")})
+    (logs_dir / "prebuilt-staging.json").write_text(
+        json.dumps({"manifest": str(manifest_path), "manifest_sha256": sha256_file(manifest_path),
+                    "components": staged}, indent=2) + "\n", encoding="utf-8")
+    log(f"verified and staged {len(staged)} prebuilt components from {components_dir}")
+    return staged
+
+
+def has_ref(repo: Path, ref: str) -> bool:
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", ref],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def ensure_gpu_driver(args, env: dict, logs_dir: Path) -> dict:
+    """Build shim + Turnip from pinned work/src when available; otherwise reuse build/gpu/driver."""
+    src = Path(args.gpu_src).resolve()
+    driver_dir = REPO / "build/gpu/driver"
+    mesa = src / "mesa"
+    adreno = src / "libadrenotools"
+    can_build = (mesa / ".git").exists() and (adreno / ".git").exists()
+    need_turnip = driver_dir / "libvulkan_freedreno.so"
+    need_shim = driver_dir / "libidroid_vulkan.so"
+    built = False
+    if args.skip_gpu_build:
+        log("--skip-gpu-build: reusing build/gpu/driver")
+    elif can_build:
+        log("building Vulkan shim, libadrenotools hooks and Turnip from pinned work/src")
+        run(["sh", "scripts/build-gpu.sh", "driver"], env=env, log_path=logs_dir / "build-gpu-driver.log")
+        built = True
+    elif need_turnip.is_file() and need_shim.is_file():
+        log("pinned GPU sources absent; reusing existing build/gpu/driver (hashes recorded in audit)")
     else:
-        csize_sp = struct.unpack_from("<I", data, sp_off + 4)[0]
-        slot_end = sp_off + csize_sp
-    slot_bytes = slot_end - pos
-    new_raw = new_name.encode("utf-16-le")
-    assert 2 + len(new_raw) + 2 <= slot_bytes
-    data[pos:slot_end] = b"\x00" * slot_bytes
-    struct.pack_into("<H", data, pos, len(new_raw) // 2)
-    data[pos + 2:pos + 2 + len(new_raw)] = new_raw
-    assert read_str(target_idx)[0] == new_name
-    return data
+        raise SystemExit(
+            "Turnip/Vulkan driver not built and pinned sources absent.\n"
+            f"  expected sources: {mesa} (pin fe24cbae…), {adreno} (pin 8fae8ce2…)\n"
+            "  fetch them with scripts/gpu-sources.sh mesa (and clone libadrenotools at its pin), "
+            "or pass --skip-gpu-build with a verified build/gpu/driver present")
+    for required in (need_turnip, need_shim, driver_dir / "LICENSES.txt"):
+        if not required.is_file() or required.stat().st_size == 0:
+            raise SystemExit(f"required GPU driver artifact missing: {required}")
+    info = {"built_from_source_this_run": built, "driver_dir": str(driver_dir.relative_to(REPO)), "files": {}}
+    for f in sorted(driver_dir.glob("*.so")):
+        info["files"][f.name] = {"sha256": sha256_file(f), "size": f.stat().st_size}
+    info["licenses_sha256"] = sha256_file(driver_dir / "LICENSES.txt")
+    if (mesa / "VERSION").is_file():
+        info["mesa_version"] = (mesa / "VERSION").read_text(encoding="utf-8").strip()
+        try:
+            info["mesa_build_commit"] = subprocess.check_output(
+                ["git", "-C", str(mesa), "rev-parse", "HEAD"], text=True).strip()
+            if has_ref(mesa, "refs/idroid/base"):
+                info["mesa_base_commit"] = subprocess.check_output(
+                    ["git", "-C", str(mesa), "rev-parse", "refs/idroid/base"], text=True).strip()
+            else:
+                info["mesa_pinned_commit"] = "fe24cbaefe403aad62f8f4705612a68cbf68cc9a"
+        except Exception as e:  # noqa: BLE001
+            info["mesa_git_note"] = str(e)
+    try:
+        info["adrenotools_commit"] = subprocess.check_output(
+            ["git", "-C", str(adreno), "rev-parse", "HEAD"], text=True).strip()
+    except Exception:  # noqa: BLE001
+        pass
+    info["turnip_advertises_maintenance8"] = b"VK_KHR_maintenance8" in need_turnip.read_bytes()
+    info["extension_policy"] = (
+        "Turnip is built with -Dandroid-strict=false so Mesa reports its real implemented KHR extensions "
+        "instead of Android SDK filtering them; no extension or feature is fabricated by Java/host code.")
+    return info
 
-if WORK.exists():
-    shutil.rmtree(WORK)
-(WORK / "gen").mkdir(parents=True)
-(WORK / "logs").mkdir()
 
-kernel_sha = shaf(KERNEL)
-print("new kernel sha:", kernel_sha)
-base_sha = shaf(BASE)
-assert base_sha == "64f503561ab06f6943b71cdfc60671bd5bf23cfbfc4fddc9d5f644f2787be09a", base_sha
-print("base 1268 apk sha256:", base_sha)
-key_sha_before = shaf(KEY)
+def verify_apk(out: Path, *, bt: Path, code: int, vn: str, logs_dir: Path,
+               expected_kernel_sha: str) -> dict:
+    certs = run([bt / "apksigner", "verify", "--verbose", "--print-certs", out],
+                log_path=logs_dir / "apksigner-verify.log")
+    if EXPECTED_CERT_SHA256 not in certs:
+        raise SystemExit("APK signer certificate SHA-256 does not match the Preview certificate")
+    align = run([bt / "zipalign", "-c", "-P", "16", "4", out], log_path=logs_dir / "zipalign-check.log")
+    badging = run([bt / "aapt", "dump", "badging", out], log_path=logs_dir / "aapt-badging.log")  # aapt dump badging
+    first = badging.splitlines()[0] if badging.splitlines() else ""
+    if f"package: name='{PKG}' versionCode='{code}'" not in badging or f"versionName='{vn}'" not in badging:
+        raise SystemExit(f"badging mismatch: {first}")
+    m = re.search(r"versionName='([^']*)'", badging)
+    assert m and m.group(1) == vn, badging[:400]
+    short_xml = run([bt / "aapt2", "dump", "xmltree", "--file", "res/xml/shortcuts.xml", out],
+                    log_path=logs_dir / "shortcuts-xml.log")
+    short_xml2 = run([bt / "aapt2", "dump", "xmltree", "--file", "res/xml/shortcuts_classic.xml", out],
+                     log_path=logs_dir / "shortcuts-classic-xml.log")
+    if f'targetPackage(0x01010021)="{PKG}"' not in short_xml or f'targetPackage(0x01010021)="{PKG}"' not in short_xml2:
+        raise SystemExit("shortcuts.xml targetPackage is not the Preview package")
 
-# 0. extract base manifest to make R.java with matching manifest parameters
-with zipfile.ZipFile(BASE) as zf:
-    base_manifest = zf.read(EXTRACTED_MANIFEST_NAME)
-    base_dex = zf.read("classes.dex")
-    base_kernel = zf.read("lib/arm64-v8a/libikernel.so")
-    base_gpuhost = zf.read("lib/arm64-v8a/libgpuhost.so")
-    base_panel = zf.read("lib/arm64-v8a/libidroidpanel.so")
-    base_fwprep = zf.read("lib/arm64-v8a/libfwprep.so")
-assert sha(base_kernel) == "17ce51a3c7c9873cee1c853a4b2b829fec34f7b5800423a6704bdcf01bc73c84", sha(base_kernel)  # 1270 packed kernel
+    with zipfile.ZipFile(out) as z:
+        names = set(z.namelist())
+        required = {
+            "AndroidManifest.xml", "classes.dex", "resources.arsc",
+            "lib/arm64-v8a/libikernel.so", "lib/arm64-v8a/libidroidpanel.so",
+            "lib/arm64-v8a/libidroidrelay.so", "lib/arm64-v8a/libfwprep.so",
+            "lib/arm64-v8a/libgpuhost.so", "lib/arm64-v8a/libreims_vgpu.so",
+            "lib/arm64-v8a/libreims_vgpu_compile.so", "lib/arm64-v8a/libidroid_vulkan.so",
+            "lib/arm64-v8a/libvulkan_freedreno.so",
+            "lib/arm64-v8a/libhook_impl.so", "lib/arm64-v8a/libmain_hook.so",
+            "lib/arm64-v8a/libgsl_alloc_hook.so", "lib/arm64-v8a/libfile_redirect_hook.so",
+            "assets/NOTICES.txt", "assets/LICENSE",
+            "assets/gpu/reims-graphics.bundle/reims-graphics",
+            "assets/gpu/reims-graphics.bundle/Info.plist",
+            "assets/camera/H13ISP.mediacapture",
+            "assets/audio/iDroidAudio.driver/iDroidAudio",
+            "assets/daemons/idroid-installd", "assets/daemons/idroid-dns",
+            "assets/daemons/idroid-camera-zoom.dylib", "assets/daemons/idroid-h13isp.dylib",
+            "assets/share/Payload/Install.app/Install",
+        }
+        missing = sorted(required - names)
+        if missing:
+            raise SystemExit(f"APK missing required entries: {missing}")
+        dex = z.read("classes.dex")
+        if expected_kernel_sha.encode() not in dex:
+            raise SystemExit("classes.dex does not contain the generated production kernel SHA-256")
+        for marker in (b"gpu_driver_mode", b"libvulkan_freedreno.so"):
+            if marker not in dex:
+                raise SystemExit(f"classes.dex missing expected R118.2 marker: {marker!r}")
+        notices = z.read("assets/NOTICES.txt")
+        for marker in (b"Turnip, libvulkan_freedreno.so", b"Mesa 27"):
+            if marker not in notices:
+                raise SystemExit(f"assets/NOTICES.txt missing expected license marker: {marker!r}")
+        entries = {}
+        for n in sorted(names):
+            if n.startswith("META-INF/") or n.endswith("/"):
+                continue
+            data = z.read(n)
+            entries[n] = {"sha256": sha256_bytes(data), "size": len(data)}
+    resources = run([bt / "aapt2", "dump", "resources", out], log_path=logs_dir / "aapt2-resources.log")
+    for key in ("settings_gpu_driver", "settings_gpu_driver_turnip", "settings_gpu_driver_system"):
+        if key not in resources:
+            raise SystemExit(f"resources do not expose expected R118.2 string: {key}")
+    return {
+        "certificate_sha256_expected": EXPECTED_CERT_SHA256,
+        "v1_verified": "Verified using v1 scheme (JAR signing): true" in certs,
+        "v2_verified": "Verified using v2 scheme (APK Signature Scheme v2): true" in certs,
+        "v3_verified": "Verified using v3 scheme (APK Signature Scheme v3): true" in certs,
+        "zipalign_check": "OK (exit 0, -P 16 4)",
+        "badging_package_line": first,
+        "shortcuts_target_package": PKG,
+        "apk_entries": entries,
+    }
 
-# 0b. strip the rebuilt gpu-host (display_out.hpp P2 stamps) into libgpuhost.so, as build-apk.sh does
-gpu_bytes = base_gpuhost
-assert gpu_bytes[:4] == b"\x7fELF"  # 1262's libgpuhost.so is kept byte-identical (gpu/host unchanged in R4)
-# 0c. the rebuilt panel library: packed as built (scripts/build-apk.sh does not strip it)
-panel_bytes = PANEL_BUILT.read_bytes()
-assert panel_bytes[:4] == b"\x7fELF"
-assert panel_bytes == base_panel, "panel library must stay byte-identical to 1270"
 
-# 1. ikernel rebuilt this round (kernel/iokit.cpp fb-client open + boot generation line). The
-# production trust anchor is the new kernel binary; its whitelist class was generated by
-# scripts/generate-approved-build-hashes.py in the clean tree at manifest source_commit b62f230cb.
-import json as _json
-_man = _json.loads(MANIFEST.read_text(encoding="utf-8"))
-assert _man["kernel_sha256"] == kernel_sha and _man["installed_kernel_sha256"] == kernel_sha, _man
-assert _man["kernel_size"] == KERNEL.stat().st_size, _man
-_cfg_path = REPO / "kernel/swap-build-config.cmake"
-assert sha(_cfg_path.read_bytes()) == _man["config_sha256"], "kernel build config changed"
-_head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-assert _man["source_commit"] == _head, (_man["source_commit"], _head)
-assert _man.get("source_tree_clean") is True
-_status = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True, text=True, check=True).stdout.strip()
-assert not _status, "tree dirty: " + _status
-gen_abh = WORK / "gen/dev/idroid/panel/ApprovedBuildHashes.java"
-gen_abh.parent.mkdir(parents=True, exist_ok=True)
-run(["python3", "scripts/generate-approved-build-hashes.py", "--kernel", "build/android/ikernel",
-     "--manifest", "build/kernel-android/kernel-build-config.json", "--output", gen_abh], cwd=str(REPO),
-    log=str(WORK / "logs/generate-whitelist.log"))
-(WORK / "logs/generate-whitelist-note.txt").write_text(
-    "REGENERATED for R2 HEAD: %s\nkernel_sha256=%s manifest source_commit=%s config_sha256=%s\n"
-    % (_head, kernel_sha, _man["source_commit"], _man["config_sha256"]), encoding="utf-8")
-gen = gen_abh.read_text()
-m = re.search(r'PRODUCTION_KERNEL_SHA256\s*=\s*\n?\s*"([0-9a-f]{64})";', gen)
-assert m and m.group(1) == kernel_sha, "generated whitelist mismatch"
+def classify_origin(path: str, prebuilt_by_apk: dict) -> str:
+    if path in prebuilt_by_apk:
+        return "prebuilt-verified:" + prebuilt_by_apk[path]["id"]
+    if path.startswith("lib/arm64-v8a/"):
+        name = Path(path).name
+        if name in ("libikernel.so", "libidroidpanel.so", "libidroidrelay.so", "libfwprep.so"):
+            return "rebuilt-current-source"
+        if name in ("libidroid_vulkan.so", "libvulkan_freedreno.so", "libhook_impl.so",
+                    "libmain_hook.so", "libgsl_alloc_hook.so", "libfile_redirect_hook.so"):
+            return "rebuilt-gpu-driver-current-source"
+        return "prebuilt-verified"
+    if path in ("AndroidManifest.xml", "classes.dex", "resources.arsc") or path.startswith("res/"):
+        return "rebuilt-java-manifest-resources"
+    if path == "assets/NOTICES.txt":
+        return "generated-go-and-gpu-licenses"
+    if path == "assets/LICENSE":
+        return "repo-license"
+    return "unknown"
 
-# 2. R.java via aapt2 link on the repo resources with the r118c manifest substitution
-res_src = WORK / "res-src"
-shutil.copytree(REPO / "app/res", res_src)
-def subst(src, dst):
-    text = Path(src).read_text(encoding="utf-8")
-    text = (text.replace("${APPLICATION_ID}", PKG)
-                .replace("${APP_NAME}", "F18droid")
-                .replace("${APP_ICON}", "@mipmap/ic_launcher_anime"))
-    Path(dst).parent.mkdir(parents=True, exist_ok=True)
-    Path(dst).write_text(text, encoding="utf-8")
-manifest = WORK / "AndroidManifest.xml"
-subst(REPO / "app/AndroidManifest.xml", manifest)
-for rel in ("xml/shortcuts.xml", "xml/shortcuts_classic.xml"):
-    subst(REPO / "app/res" / rel, res_src / rel)
-run([BT / "aapt2", "compile", "--dir", res_src, "-o", WORK / "res.zip"], log=str(WORK / "logs/aapt2-compile.log"))
-run([BT / "aapt2", "link", "--debug-mode", "-o", WORK / "rjava-base.apk", "-I", JAR,
-     "--manifest", manifest, "--java", WORK / "gen", "--rename-manifest-package", PKG,
-     "--version-code", str(CODE), "--version-name", NEW_VN, WORK / "res.zip"],
-    log=str(WORK / "logs/aapt2-link.log"))
 
-rb_badging = run([BT / "aapt", "dump", "badging", WORK / "rjava-base.apk"])
-assert f"package: name='{PKG}' versionCode='{CODE}'" in rb_badging, rb_badging.splitlines()[:1]
-assert f"versionName='{NEW_VN}'" in rb_badging, rb_badging.splitlines()[:1]
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--code", required=True, type=int)
+    ap.add_argument("--vn", required=True)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--tag", default=None)
+    ap.add_argument("--sdk", default=None)
+    ap.add_argument("--ndk", default=None)
+    ap.add_argument("--keystore", default=None)
+    ap.add_argument("--ks-alias", default=None)
+    ap.add_argument("--components", type=Path, default=os.environ.get("F18_PREBUILT_DIR"))
+    ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    ap.add_argument("--gpu-src", default=str(REPO / "work/src"))
+    ap.add_argument("--skip-gpu-build", action="store_true")
+    ap.add_argument("--skip-kernel-build", action="store_true")
+    ap.add_argument("--compare-apk", type=Path, default=None)
+    ap.add_argument("--audit", type=Path, default=None)
+    args = ap.parse_args()
 
-# 3. compile all Java (app/src + experimental/host/java + generated R + generated ABH; not the tracked fail-closed ABH)
-tracked_abh = (REPO / "experimental/host/java/dev/idroid/panel/ApprovedBuildHashes.java").resolve()
-sources = []
-for root in (REPO / "app/src", REPO / "experimental/host/java", WORK / "gen"):
-    for dp, _, files in os.walk(root):
-        for name in files:
-            if name.endswith(".java"):
-                p = Path(dp, name).resolve()
-                if p != tracked_abh and "dev/idroid/panel/ApprovedBuildHashes.java" not in str(p):
-                    sources.append(str(p))
-sources.append(str(gen_abh.resolve()))
-classes = WORK / "classes"; classes.mkdir()
-run(["javac", "--release", "8", "-Xlint:-options", "-nowarn", "-cp", JAR, "-d", classes] + sorted(set(sources)),
-    cwd=str(REPO), log=str(WORK / "logs/javac.log"))
-class_files = sorted(str(p) for p in classes.rglob("*.class"))
-dexdir = WORK / "dex"; dexdir.mkdir()
-run([BT / "d8", "--lib", JAR, "--min-api", "26", "--output", dexdir] + class_files,
-    log=str(WORK / "logs/d8.log"))
-dex_path = dexdir / "classes.dex"
-dex_bytes = dex_path.read_bytes()
-assert kernel_sha.encode() in dex_bytes, "kernel sha not in dex"
-assert b"production_kernel_invalid" in dex_bytes
-assert b"TEST_PATTERN: the GPU host failed" in dex_bytes
-assert b"panel link: " in dex_bytes and b"panel: shown " in dex_bytes
-assert b"panel: freshness uptime=" in dex_bytes
+    if not args.components:
+        raise SystemExit("missing --components or F18_PREBUILT_DIR")
+    args.components = args.components.expanduser().resolve()
+    args.out = args.out.expanduser().resolve()
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    sdk = discover_sdk(args)
+    ndk = discover_ndk(args, sdk)
+    bt = discover_build_tools(sdk)
+    ks, alias, store_pass, key_pass = resolve_keystore(args)
+    key_sha_before = sha256_file(ks)
 
-# 4. assemble: copy base entries, swap manifest / classes.dex / libikernel.so
-unsigned = WORK / "unsigned.apk"
-with zipfile.ZipFile(WORK / "rjava-base.apk") as rz:
-    rjava_entries = {n: rz.read(n) for n in rz.namelist() if not n.endswith("/")}
-with zipfile.ZipFile(BASE) as before, zipfile.ZipFile(unsigned, "x") as after:
-    names = before.namelist()
-    assert "classes.dex" in names and "lib/arm64-v8a/libikernel.so" in names
-    written = set()
-    for entry in before.infolist():
-        if entry.filename.startswith("META-INF/") and re.search(r"\.(SF|RSA|DSA|EC|MF)$", entry.filename, re.I):
-            continue
-        data = before.read(entry)
-        if entry.filename in rjava_entries:
-            # R118.1.1 P0: every compiled resource (resources.arsc, res/** incl. shortcuts XML
-            # with the Preview targetPackage, strings, icons) must come from this build's
-            # aapt2 link, not from the r118c base APK.
-            data = rjava_entries[entry.filename]
-        elif entry.filename == "classes.dex":
-            data = dex_bytes
-        elif entry.filename == "lib/arm64-v8a/libgpuhost.so":
-            data = gpu_bytes
-        elif entry.filename == "lib/arm64-v8a/libidroidpanel.so":
-            data = panel_bytes
-        elif entry.filename == "lib/arm64-v8a/libikernel.so":
-            data = KERNEL.read_bytes()
-        elif entry.filename == "lib/arm64-v8a/libfwprep.so":
-            data = base_fwprep
-        written.add(entry.filename)
-        after.writestr(entry, data)
-    for n, d in rjava_entries.items():
-        if n not in written:
-            after.writestr(n, d)
-            written.add(n)
+    status = run(["git", "-C", str(REPO), "status", "--porcelain"]).strip()
+    if status:
+        raise SystemExit("source tree is dirty; commit changes before building a Preview APK:\n" + status)
+    head = run(["git", "-C", str(REPO), "rev-parse", "HEAD"]).strip()
+    branch = run(["git", "-C", str(REPO), "rev-parse", "--abbrev-ref", "HEAD"]).strip()
 
-aligned = WORK / "aligned.apk"
-run([BT / "zipalign", "-P", "16", "-f", "4", unsigned, aligned], log=str(WORK / "logs/zipalign.log"))
-pw = run(["security", "find-generic-password", "-s", "f18droid-preview-test", "-w"]).strip()
-env = dict(os.environ); env["FIX0815_SIGN"] = pw
-run([BT / "apksigner", "sign", "--ks", KEY, "--ks-key-alias", "preview-test",
-     "--ks-pass", "env:FIX0815_SIGN", "--key-pass", "env:FIX0815_SIGN", "--out", OUT, aligned], env=env,
-    log=str(WORK / "logs/sign.log"))
-idsig = Path(str(OUT) + ".idsig")
-if idsig.exists():
-    idsig.replace(WORK / idsig.name)
-certs = run([BT / "apksigner", "verify", "--verbose", "--print-certs", OUT], log=str(WORK / "logs/apksigner-verify.log"))
-assert f"certificate SHA-256 digest: {CERT}" in certs or f"Signer #1 certificate SHA-256 digest: {CERT}" in certs, certs[:600]
-align_out = run([BT / "zipalign", "-c", "-P", "16", "4", OUT])
-badging = run([BT / "aapt", "dump", "badging", OUT])
-assert f"package: name='{PKG}' versionCode='{CODE}'" in badging, badging.splitlines()[:2]
-short_xml = run([BT / "aapt2", "dump", "xmltree", "--file", "res/xml/shortcuts.xml", OUT])
-short_xml2 = run([BT / "aapt2", "dump", "xmltree", "--file", "res/xml/shortcuts_classic.xml", OUT])
-assert f'targetPackage(0x01010021)="{PKG}"' in short_xml and f'targetPackage(0x01010021)="{PKG}"' in short_xml2, short_xml
-vn_found = re.search(r"versionName='([^']*)'", badging).group(1)
-assert vn_found == NEW_VN, vn_found
-(WORK / "apksigner-verify-1274.txt").write_text(certs)
-(WORK / "aapt-badging-1274.txt").write_text(badging)
-(WORK / "classes-dex-1279.sha256").write_text(sha(dex_bytes) + "  classes.dex\n")
+    tag = args.tag or f"apk-{args.code}"
+    work = REPO / "build/preview-apk" / tag
+    if work.exists():
+        shutil.rmtree(work)
+    logs_dir = work / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
 
-with zipfile.ZipFile(BASE) as before, zipfile.ZipFile(OUT) as after:
-    b = {n for n in before.namelist() if not n.startswith("META-INF/")}
-    a = {n for n in after.namelist() if not n.startswith("META-INF/")}
-    extra_added = a - b
-    assert not extra_added, extra_added
-    assert not (b - a), (b ^ a)
-    changed = sorted(n for n in b if before.read(n) != after.read(n))
-    need = {"AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/libikernel.so"}
-    assert need <= set(changed), changed
-    for rn, rd in rjava_entries.items():
-        assert after.read(rn) == rd, rn
-    assert "assets/daemons/idroid-cbprobe.dylib" not in after.namelist()
-    assert after.read("lib/arm64-v8a/libgpuhost.so") == gpu_bytes
-    assert after.read("lib/arm64-v8a/libikernel.so") == KERNEL.read_bytes()
-    assert after.read("lib/arm64-v8a/libfwprep.so") == before.read("lib/arm64-v8a/libfwprep.so")
-    assert after.read("lib/arm64-v8a/libidroidpanel.so") == before.read("lib/arm64-v8a/libidroidpanel.so") == panel_bytes
-    libs = {n: sha(after.read(n)) for n in sorted(b) if n.startswith("lib/") and n.endswith(".so")}
-    entry_list = "".join(f"{sha(after.read(n))}  {n}\n" for n in sorted(b) if not n.endswith("/"))
-    (WORK / "entry-sha256-1274.txt").write_text(entry_list)
-    assert after.read("classes.dex") == dex_bytes
+    env = dict(os.environ)
+    env["ANDROID_HOME"] = str(sdk)
+    env["ANDROID_SDK_ROOT"] = str(sdk)
+    env["ANDROID_NDK"] = str(ndk)
+    env["ANDROID_NDK_HOME"] = str(ndk)
+    env["IDROID_GPU_SRC"] = str(Path(args.gpu_src).resolve())
+    env["APPLICATION_ID"] = PKG
+    env["APP_NAME"] = "F18droid"
+    env["APP_ICON"] = "@mipmap/ic_launcher_anime"
+    env["PROJECT_NAME"] = "F18droid"
+    env["VERSION_CODE"] = str(args.code)
+    env["VERSION_NAME"] = args.vn
+    env["APK_NAME"] = f"F18droid-{args.code}.apk"
+    env["SIGNING_STORE"] = str(ks)
+    env["SIGNING_ALIAS"] = alias
+    env["SIGNING_STORE_PASS"] = store_pass
+    env["SIGNING_KEY_PASS"] = key_pass
+    if not shutil.which("go", path=env.get("PATH")):
+        raise SystemExit("go not found on PATH (needed to rebuild libfwprep.so from tools/fwprep)")
+    cmake_bin = shutil.which("cmake", path=env.get("PATH"))
+    if not cmake_bin:
+        sdk_cmake = sdk / "cmake"
+        if sdk_cmake.is_dir():
+            cand = sorted(sdk_cmake.iterdir())[-1] / "bin/cmake"
+            if cand.is_file():
+                env["PATH"] = str(cand.parent) + os.pathsep + env.get("PATH", "")
+                cmake_bin = str(cand)
+        if not cmake_bin:
+            raise SystemExit("cmake not found on PATH or in Android SDK (needed to rebuild libikernel.so)")
 
-assert shaf(KEY) == key_sha_before, "keystore modified!"
-apk_sha = shaf(OUT)
-audit = {
-    "base_apk": str(BASE), "base_sha256": base_sha,
-    "output_apk": str(OUT), "output_sha256": apk_sha, "output_size": OUT.stat().st_size,
-    "package_name": PKG, "versionCode": CODE, "versionName": vn_found,
-    "certificate_sha256_expected": CERT,
-    "v1_verified": "Verified using v1 scheme (JAR signing): true" in certs,
-    "v2_verified": "Verified using v2 scheme (APK Signature Scheme v2): true" in certs,
-    "v3_verified": "Verified using v3 scheme (APK Signature Scheme v3): true" in certs,
-    "zipalign_check": "OK (exit 0, -P 16 4)",
-    "changed_entries_vs_1268": changed,
-    "classes_dex_sha256_1268": sha(base_dex), "classes_dex_sha256_1269": sha(dex_bytes),
-    "libidroidpanel_sha256_1270": sha(panel_bytes), "libidroidpanel_identical_to_1268": True,
-    "dex_contains_kernel_sha": kernel_sha, "dex_contains_test_pattern_marker": True,
-    "dex_contains_freshness_marker": b"panel: freshness uptime=" in dex_bytes,
-    "libikernel_sha256_1271": kernel_sha, "libikernel_identical_to_1268": False,
-    "libfwprep_sha256_1270": sha(base_fwprep),
-    "libfwprep_identical_to_1268": True,
-    "libfwprep_note": "fwprep Go source unchanged since R1/R2; android binary byte-identical to 1262/1263 (sha 5a668681dbc5f2ab26d19b7f0a4ec39a8c2a821400c99770a93f5ac674d8b370)",
-    "libgpuhost_sha256_1270": sha(gpu_bytes), "libgpuhost_identical_to_1268": True,
-    
-    "panel_lib_built_sha256": shaf(PANEL_BUILT),
-    "panel_build_log": "not rebuilt in 1269; reused 1257 build (display.c/video.c unchanged)",
-    "source_commit": _head, "kernel_manifest_source_commit": _man["source_commit"], 
-    "host_tests_log": "see E23/logs",
-    "native_libs_1269": libs,
-    "keystore_sha256": key_sha_before, "keystore_unchanged": True,
-    "kernel_manifest_sha256": shaf(MANIFEST),
-    "badging_package_line": badging.splitlines()[0],
-}
-(E24 / ("raw/apk-%d-audit.json" % CODE)).write_text(json.dumps(audit, indent=2))
-print(json.dumps(audit, indent=2))
+    log(f"source {head[:12]} branch {branch}; SDK {sdk}; NDK {ndk}")
+    prebuilt_manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    prebuilt = stage_prebuilt(args.components, args.manifest, logs_dir)
+
+    gpu_info = ensure_gpu_driver(args, env, logs_dir)
+
+    if args.skip_kernel_build:
+        log("--skip-kernel-build: reusing build/android/ikernel (manifest still verified below)")
+    else:
+        log("building libikernel from current source")
+        run(["sh", "scripts/build.sh"], env=env, log_path=logs_dir / "build-kernel.log")
+
+    log("building Java/Manifest/resources/native libs/libfwprep via scripts/build-apk.sh")
+    run(["sh", "scripts/build-apk.sh"], env=env, log_path=logs_dir / "build-apk.log")
+
+    built_apk = REPO / "build/apk" / env["APK_NAME"]
+    if not built_apk.is_file():
+        raise SystemExit(f"build-apk.sh did not produce {built_apk}")
+    shutil.copy2(built_apk, args.out)
+    idsig = Path(str(built_apk) + ".idsig")
+    if idsig.exists():
+        idsig.unlink()
+
+    kernel_manifest_path = REPO / "build/kernel-android/kernel-build-config.json"
+    km = json.loads(kernel_manifest_path.read_text(encoding="utf-8"))
+    if km.get("source_commit") != head or km.get("source_tree_clean") is not True:
+        raise SystemExit("kernel manifest is not from the current clean HEAD")
+    kernel_sha = km["kernel_sha256"]
+    checks = verify_apk(args.out, bt=bt, code=args.code, vn=args.vn, logs_dir=logs_dir,
+                        expected_kernel_sha=kernel_sha)
+
+    prebuilt_by_apk = {c["apk_path"]: c for c in prebuilt_manifest["components"]}
+    entries = checks.pop("apk_entries")
+    with zipfile.ZipFile(args.out) as z:
+        for apk_path, comp in prebuilt_by_apk.items():
+            if apk_path.startswith("lib/"):
+                continue  # official build strips host libs again; final hash recorded, origin kept
+            if apk_path in z.namelist():
+                got = sha256_bytes(z.read(apk_path))
+                if got != comp["sha256"]:
+                    raise SystemExit(f"prebuilt entry changed during packaging: {apk_path}")
+    for n, info in entries.items():
+        info["origin"] = classify_origin(n, prebuilt_by_apk)
+
+    comparison = None
+    if args.compare_apk:
+        with zipfile.ZipFile(args.compare_apk) as old, zipfile.ZipFile(args.out) as new:
+            old_names = {n for n in old.namelist() if not n.startswith("META-INF/") and not n.endswith("/")}
+            new_names = {n for n in new.namelist() if not n.startswith("META-INF/") and not n.endswith("/")}
+            changed = sorted(n for n in old_names & new_names if old.read(n) != new.read(n))
+            comparison = {
+                "base_apk": str(args.compare_apk),
+                "base_sha256": sha256_file(args.compare_apk),
+                "added": sorted(new_names - old_names),
+                "removed": sorted(old_names - new_names),
+                "changed": changed,
+            }
+
+    if sha256_file(ks) != key_sha_before:
+        raise SystemExit("keystore modified during build")
+    if not checks["v2_verified"]:
+        raise SystemExit("APK v2 signature not verified")
+
+    audit_path = args.audit.expanduser().resolve() if args.audit else args.out.with_name(f"apk-{args.code}-audit.json")
+    audit_path.parent.mkdir(parents=True, exist_ok=True)
+    audit = {
+        "schema": "f18droid-preview-apk-audit-v2",
+        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "source": {"repo": str(REPO), "branch": branch, "commit": head, "clean": True},
+        "output_apk": str(args.out),
+        "output_sha256": sha256_file(args.out),
+        "output_size": args.out.stat().st_size,
+        "package_name": PKG,
+        "versionCode": args.code,
+        "versionName": args.vn,
+        "certificate_sha256_expected": EXPECTED_CERT_SHA256,
+        "signature": checks,
+        "kernel": {
+            "manifest_path": str(kernel_manifest_path.relative_to(REPO)),
+            "manifest_sha256": sha256_file(kernel_manifest_path),
+            "source_commit": km.get("source_commit"),
+            "source_tree_clean": km.get("source_tree_clean"),
+            "kernel_sha256": kernel_sha,
+            "kernel_size": km.get("kernel_size"),
+        },
+        "prebuilt_manifest": {
+            "path": str(args.manifest.resolve()),
+            "sha256": sha256_file(args.manifest),
+            "source_apk": prebuilt_manifest["source_apk"],
+            "components": prebuilt,
+        },
+        "upstream_pins": prebuilt_manifest.get("upstream_pins"),
+        "gpu_driver": gpu_info,
+        "keystore_sha256": key_sha_before,
+        "keystore_unchanged": True,
+        "entry_count": len(entries),
+        "entries": entries,
+        "comparison": comparison,
+        "rebuilt_from_source": {
+            "libikernel.so": "scripts/build.sh (current clean HEAD)",
+            "libidroidpanel.so": "scripts/build-apk.sh (app/jni/display.c, app/jni/video.c)",
+            "libidroidrelay.so": "scripts/build-apk.sh (tools/display-relay.c)",
+            "libfwprep.so": "scripts/build-fwprep.sh android (tools/fwprep, Go)",
+            "classes.dex": "scripts/build-apk.sh (javac + d8; includes generated ApprovedBuildHashes)",
+            "resources/manifest": "scripts/build-apk.sh (aapt2 compile/link, current app/res)",
+            "libidroid_vulkan.so + hook libs + libvulkan_freedreno.so":
+                "scripts/build-gpu.sh driver from pinned work/src" if gpu_info["built_from_source_this_run"]
+                else "existing build/gpu/driver, hashes recorded",
+            "assets/NOTICES.txt": "generated from Go module licenses + build/gpu/driver/LICENSES.txt",
+        },
+    }
+    audit_path.write_text(json.dumps(audit, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    log(f"built {args.out} sha256={audit['output_sha256']} size={audit['output_size']}")
+    log(f"audit written to {audit_path}")
+    print(json.dumps({"package": PKG, "versionCode": args.code, "versionName": args.vn,
+                      "sha256": audit["output_sha256"], "size": audit["output_size"],
+                      "audit": str(audit_path)}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
