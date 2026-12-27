@@ -122,7 +122,9 @@ int main() {
       c.a[4] = a4;
       return c.run(t, 10, g);
     };
-    CHECK(lookup("com.apple.backboardd.SILServer", 0, buf, 0x98, true).kr == 5);  // not registered
+    auto miss = lookup("com.apple.backboardd.SILServer", 0, buf, 0x98, true);
+    CHECK(miss.kr == 5);  // not registered
+    CHECK(miss.detail == "com.apple.backboardd.SILServer");  // R3: kernel log shows the name asked for
     CHECK(lookup("com.apple.backboardd.SILServer", 0, buf, 0x90, true).kr == 4);  // wrong struct size
     CHECK(lookup("com.apple.backboardd.SILServer", 1, buf, 0x98, true).kr == 4);  // reserved arg
     CHECK(lookup("com.apple.backboardd.SILServer", 0, 0, 0x98, true).kr == 4);    // null pointer
@@ -156,6 +158,7 @@ int main() {
     CHECK(reg);
     auto ok = lookup("com.apple.backboardd.SILServer", 0, buf, 0x98, true);
     CHECK(ok.kr == 0);
+    CHECK(ok.detail == "com.apple.backboardd.SILServer");
     const uint64_t ref1 = get_u64(g, buf + 0x88);
     CHECK(ref1 != 0 && ref1 != reg.value.id);  // a fresh lookup reference, not the registration
     // Lookup again yields another distinct reference handle.

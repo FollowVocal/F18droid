@@ -49,6 +49,10 @@ Result<Reply> Runtime::endpoint_call(Actor actor, Handle handle, std::span<const
     svc->pending++;
     ep->pending++;
     r.counters.calls++;
+    // Wake a server thread already blocked in service_serve_one: without this
+    // a caller that arrives after the server started waiting deadlocks until
+    // the timeout (found by the TSan host build, FIX-08.18 R3).
+    r.cv.notify_all();
     auto done = [&p] { return p->done; };
     if (timeout.count() < 0) {
       r.cv.wait(lock, done);

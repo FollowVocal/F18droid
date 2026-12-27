@@ -94,7 +94,7 @@ TrapOutcome Trap88::ctl(uint32_t pid, const uint64_t* a, const GuestMemory& mem)
     if (kr == kKernInvalidArgument) stats_.invalid++;
     else if (kr == kKernNotSupported) stats_.not_supported++;
     else stats_.failed++;
-    return {kr, note};
+    return TrapOutcome{kr, note, {}};
   };
 
   switch (selector) {
@@ -137,8 +137,10 @@ TrapOutcome Trap88::ctl(uint32_t pid, const uint64_t* a, const GuestMemory& mem)
       if (!ensure_locked(pid, st, mem, &kr)) return reject(kr, "lookup_service: no isolation domain");
       auto ref = rt_.service_lookup(st->actor, name, rights::kSend);
       if (!ref) {
-        if (ref.error == Error::NotFound) return reject(kKernFailure, "lookup_service: no such service");
-        return reject(kKernFailure, "lookup_service: lookup rejected");
+        TrapOutcome o = reject(kKernFailure, ref.error == Error::NotFound ? "lookup_service: no such service"
+                                                                          : "lookup_service: lookup rejected");
+        o.detail.assign(name.data(), name.size());
+        return o;
       }
       put_u64(buf + kLookupOutOffset, ref.value.id);
       if (!mem.copy_out(mem.ctx, a[3], buf, sizeof buf)) {
@@ -147,7 +149,7 @@ TrapOutcome Trap88::ctl(uint32_t pid, const uint64_t* a, const GuestMemory& mem)
       }
       stats_.looked_up_found++;
       stats_.handled++;
-      return {kKernSuccess, "lookup_service: found"};
+      return TrapOutcome{kKernSuccess, "lookup_service: found", std::string(name)};
     }
     case kSelNotificationCreate: {
       // Trap tuple: (a0, S, 0, struct*, 0x98, 0, 0, 0); the wrapper copied the
@@ -174,7 +176,7 @@ TrapOutcome Trap88::ctl(uint32_t pid, const uint64_t* a, const GuestMemory& mem)
       }
       stats_.notifications_created++;
       stats_.handled++;
-      return {kKernSuccess, "notification_create: created"};
+      return TrapOutcome{kKernSuccess, "notification_create: created", std::string(name)};
     }
     case kSelEndpointCall: {
       // Trap tuple: (a0, S, a1, a2, 0x200, 0, 0, 0). The message transport

@@ -5,6 +5,9 @@
 #include "trap.h"
 #include "trap88.h"
 
+#include <ctime>
+#include <cstdio>
+
 namespace {
 using namespace idroid::exclave_rt;
 
@@ -34,8 +37,22 @@ uint64_t exclave_ctl_trap(const uint64_t* a, int32_t pid) {
   // Always logged (one line per guest call): trap 88 traffic is rare (one
   // launch attempt per backboardd generation) and is the primary evidence
   // that the dispatcher, not the default KERN_NOT_SUPPORTED path, answered.
-  logf("exclave: trap88 pid=%d selector=%#llx kr=%llu (%s)", pid, static_cast<unsigned long long>(a[1]),
-       static_cast<unsigned long long>(out.kr), out.note);
+  // t= is this kernel process's CLOCK_MONOTONIC, the same clock the guest
+  // stdio lines print as t=..., so trap 88 calls and guest messages can be put
+  // on one timeline (FIX-08.18 P1-B). detail is the guest's own lookup name.
+  struct timespec ts {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  char name[104];
+  size_t n = out.detail.size() < 96 ? out.detail.size() : 96;
+  size_t j = 0;
+  for (size_t i = 0; i < n; i++) {
+    const unsigned char c = static_cast<unsigned char>(out.detail[i]);
+    name[j++] = (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '?';
+  }
+  name[j] = 0;
+  logf("exclave: trap88 t=%lld.%03lld pid=%d selector=%#llx kr=%llu (%s)%s%s%s", static_cast<long long>(ts.tv_sec),
+       static_cast<long long>(ts.tv_nsec / 1000000), pid, static_cast<unsigned long long>(a[1]),
+       static_cast<unsigned long long>(out.kr), out.note, j ? " name=\"" : "", j ? name : "", j ? "\"" : "");
   return out.kr;
 }
 

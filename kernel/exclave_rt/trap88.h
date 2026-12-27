@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <string>
 
 namespace idroid::exclave_rt {
 
@@ -56,6 +57,9 @@ struct TrapStats {
 struct TrapOutcome {
   uint64_t kr{kKernNotSupported};
   const char* note{"unsupported selector"};  // static string, for kernel logging
+  // Guest-supplied lookup name (lookup_service / notification_create), kept so
+  // the kernel log shows WHICH service was asked for. Empty otherwise.
+  std::string detail;
 };
 
 class Trap88 {

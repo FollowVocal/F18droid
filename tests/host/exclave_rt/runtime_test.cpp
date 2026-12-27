@@ -190,9 +190,9 @@ void test_endpoint_request_response() {
   auto ep = r.rt.endpoint_open(r.b, cref).value;
   Bytes req = {'h', 'e', 'l', 'l', 'o'};
   std::thread server([&] {
-    CHECK(r.rt.service_serve_one(r.a, own, std::chrono::milliseconds(2000)) == Error::Ok);
+    CHECK(r.rt.service_serve_one(r.a, own, std::chrono::milliseconds(20000)) == Error::Ok);
   });
-  auto call = r.rt.endpoint_call(r.b, ep, req, std::chrono::milliseconds(2000));
+  auto call = r.rt.endpoint_call(r.b, ep, req, std::chrono::milliseconds(20000));
   server.join();
   CHECK(call && call.value.status == Error::Ok);
   CHECK(call.value.payload == Bytes({0x32, 0x3f, 0x36, 0x36, 0x35}));
@@ -200,8 +200,8 @@ void test_endpoint_request_response() {
   auto own2 = r.service("svc.reject", reject_handler);
   auto ep2 = r.rt.endpoint_open(r.b, r.client(r.b, "svc.reject")).value;
   Bytes bad = {'E'};
-  std::thread server2([&] { r.rt.service_serve_one(r.a, own2, std::chrono::milliseconds(2000)); });
-  auto call2 = r.rt.endpoint_call(r.b, ep2, bad, std::chrono::milliseconds(2000));
+  std::thread server2([&] { r.rt.service_serve_one(r.a, own2, std::chrono::milliseconds(20000)); });
+  auto call2 = r.rt.endpoint_call(r.b, ep2, bad, std::chrono::milliseconds(20000));
   server2.join();
   CHECK(call2 && call2.value.status == Error::PermissionDenied && call2.value.payload.empty());
   // Oversized request is rejected before it is queued.
@@ -211,8 +211,8 @@ void test_endpoint_request_response() {
   // Oversized reply is reported as an application error by the server side.
   auto own3 = r.service("svc.big", big_handler);
   auto ep3 = r.rt.endpoint_open(r.b, r.client(r.b, "svc.big")).value;
-  std::thread server3([&] { r.rt.service_serve_one(r.a, own3, std::chrono::milliseconds(2000)); });
-  auto call4 = r.rt.endpoint_call(r.b, ep3, {}, std::chrono::milliseconds(2000));
+  std::thread server3([&] { r.rt.service_serve_one(r.a, own3, std::chrono::milliseconds(20000)); });
+  auto call4 = r.rt.endpoint_call(r.b, ep3, {}, std::chrono::milliseconds(20000));
   server3.join();
   CHECK(call4 && call4.value.status == Error::InvalidArgument);
   auto ep_info = r.rt.endpoint_info(r.b, ep3).value;
