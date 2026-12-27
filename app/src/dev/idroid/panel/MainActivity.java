@@ -132,6 +132,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
+        android.util.Log.i("TouchDbg", "onNewIntent entry action=" + (intent != null ? intent.getAction() : "null"));
+        handlePanelTestAction(intent);
+        setIntent(intent);
         if (hasWindowFocus()) GuestClipboard.onPanelFocus(this);
         Installer.handle(this, intent);
         handleQuickActions(intent);
@@ -287,6 +290,21 @@ public final class MainActivity extends Activity {
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backUnseen();
+            return true;
+        }
+        if (e.getKeyCode() == KeyEvent.KEYCODE_F12) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                if (e.getRepeatCount() == 0 && link != null) {
+                    link.key(PanelLink.USAGE_POWER, true);
+                    android.util.Log.i("TouchDbg", "sidekey F12 USAGE_POWER down");
+                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (link != null) link.key(PanelLink.USAGE_POWER, false);
+                            android.util.Log.i("TouchDbg", "sidekey F12 USAGE_POWER up");
+                        }
+                    }, 140L);
+                }
+            }
             return true;
         }
         int usage;
