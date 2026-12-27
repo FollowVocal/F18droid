@@ -3559,8 +3559,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t selector = rd.u32();
       const bool cam_conn = conn && (g_nodes[conn->node].cls.find("CamIn") != std::string::npos ||
                                      g_nodes[conn->node].cls.find("Scaler") != std::string::npos);
-      if (cam_conn) logf("ikernel: cammethod cls=%s type=%u sel=%u", g_nodes[conn->node].cls.c_str(),
-                         conn->type, selector);
       std::vector<uint64_t> scalars = rd.scalars();
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
@@ -3571,6 +3569,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t ool_addr = rd.u64();
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
+      if (cam_conn) {
+        std::string sc;
+        for (uint64_t x : scalars) { char b[32]; snprintf(b, sizeof b, "%#llx ", (unsigned long long)x); sc += b; }
+        logf("ikernel: cammethod cls=%s type=%u sel=%u pid=%d nsc=%zu scl=%s in=%zu inout=%u scout=%u ool=%u",
+             g_nodes[conn->node].cls.c_str(), conn->type, selector, (int)proc::self_pid(), scalars.size(),
+             sc.c_str(), inband.size(), inband_out, scalar_out, (unsigned)ool_out);
+      }
       if (event_port) {
         if (scalar_out > 16) scalar_out = 16;
         std::vector<uint64_t> oscal(scalar_out);
@@ -3913,6 +3918,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnUnsupported;
           return true;
         }
+      } else if (cls == "AppleH16CamIn") {
+        // Experimental: accept H16 camera user client methods with zero outputs.
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;
