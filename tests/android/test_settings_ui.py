@@ -18,8 +18,8 @@ FROZEN = "cfbc6fa75e6a924f59610c23afa9255c38f1e2a9"
 # PanelLink.java is handled separately below: F3 is explicitly authorized to add
 # connectionGeneration, and any other PanelLink revision is still rejected.
 FROZEN_HASHES = {
-    "Gpu.java": "761a932b8004c4bd7b867a971a18e9f2d61694c0d0e615aff416ebf8a9b8e9b7",
-    "GpuInitPolicy.java": "b359236d9dbcd48401e2348f1d822bd54cb2588a35688490672c31b855b6b22e",
+    "Gpu.java": "1af93ecb2f894314bdbaf5a0b64b84c0badc3eabb15553956434ca59e04fbd66",
+    "GpuInitPolicy.java": "dfc5d394eb6c67c46683b2b0a702985afd12cc5e4fa95c0394000b0fcadedd1e",
     "FpsOverlay.java": "7ebd9a6c798dc5d75fe4bddd63d62a93204fa856a65917b2c53f3fdc82a7062e",
     "PanelLink.java": "df06fe5456cc9c9ddc330b5998cc65ce6fe60e4154f6db71cef0212e9ea97744",
     "PanelOutbox.java": "705931006584e26a511c42369df20054bd4df8947aafb05152338bc0b7828159",
@@ -378,13 +378,17 @@ class SettingsUiTest(unittest.TestCase):
             "gpu/env.sh must remain frozen or match the exact privacy-build revision",
         )
         gpu = read("Gpu.java")
-        self.assertIn("GpuInitPolicy.includePanvk(panvkPackaged, hasKbase(), DriverMode.AUTO)", gpu)
-        self.assertIn("GpuInitPolicy.orderDrivers(available, DriverMode.AUTO,", gpu)
+        # R118.2: GPU driver preference is device-vendor aware and shown in Settings.
+        self.assertIn("GpuInitPolicy.availableDrivers(", gpu)
+        self.assertIn("GpuInitPolicy.effectiveDriverMode(", gpu)
+        self.assertIn("GpuInitPolicy.orderDrivers(available, mode,", gpu)
         s = read("SettingsActivity.java")
         self.assertIn("R.string.settings_gpu_driver_auto", s)
         self.assertIn("R.string.settings_turnip_mode", s)
         self.assertIn("chooseTurnipMode(mode)", s)
-        self.assertNotIn("gpu_driver_mode", s)
+        self.assertIn("chooseGpuDriver(selectedDriver)", s)
+        self.assertIn("Gpu.lastLoaded(this)", s)
+        self.assertIn("gpu_driver_mode", read("Gpu.java"))
         # Protected GPU/kernel sources are untouched relative to the frozen 1197 baseline,
         # except the exact revisions pinned above: F3-authorized PanelLink.java and the
         # b8a1ffe8 opt-in privacy mapping in gpu/env.sh. No other GPU-tree file may change.

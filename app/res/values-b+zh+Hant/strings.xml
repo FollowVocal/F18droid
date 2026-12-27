@@ -796,6 +796,21 @@
 
 
     <string name="settings_gpu_driver_auto">自動（由系統選擇）</string>
+    <string name="settings_gpu_driver_system">系統驅動</string>
+    <string name="settings_gpu_driver_turnip">Turnip 驅動</string>
+    <string name="settings_gpu_driver_panvk">PanVK 驅動（實驗性）</string>
+    <string name="settings_gpu_driver_last">上次成功載入：%1$s</string>
+    <string name="settings_gpu_driver_none">尚未記錄成功載入</string>
+    <string name="settings_gpu_driver_stale">上次記錄來自舊版本：%1$s</string>
+    <string name="settings_gpu_driver_mode_small">小分量回退</string>
+    <string name="settings_gpu_driver_mode_adapt">1.3 介面卡</string>
+    <string name="settings_gpu_driver_fallback">Turnip 未能接管裝置，上次啟動已退回系統驅動</string>
+    <string name="settings_gpu_driver_family_adreno">Qualcomm Adreno</string>
+    <string name="settings_gpu_driver_family_mali">MediaTek / ARM Mali</string>
+    <string name="settings_gpu_driver_family_other">其他 GPU</string>
+    <string name="settings_gpu_driver_device">偵測到的 GPU：%1$s</string>
+    <string name="settings_gpu_driver_turnip_unavailable">Turnip 僅在 Qualcomm Adreno 且安裝包內含驅動時提供；其他 GPU 保持系統驅動。</string>
+    <string name="settings_gpu_driver_hint">下次啟動 iPhone 時生效</string>
 
 
     <string name="settings_gpu_diag">GPU 與顯示診斷</string>

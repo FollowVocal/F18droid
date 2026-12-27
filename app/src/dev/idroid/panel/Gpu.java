@@ -63,6 +63,52 @@ final class Gpu {
     /** Monotonic init session id: every start()/probe() uses its own socket names. */
     private static final AtomicInteger SESSION = new AtomicInteger();
 
+    /** R118.2: user preference; "auto" (default), "system", "turnip" or "panvk". */
+    static final String DRIVER_MODE = "gpu_driver_mode";
+
+    /** Last successful host launch recorded in files/gpu-driver, and whether it matches this build. */
+    static final class LoadedDriver {
+        final String driver;
+        final String mode;
+        final boolean current;
+        LoadedDriver(String driver, String mode, boolean current) {
+            this.driver = driver;
+            this.mode = mode;
+            this.current = current;
+        }
+    }
+
+    static DriverMode rawDriverMode(Context c) {
+        String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getString(DRIVER_MODE, DriverMode.AUTO.name());
+        try { return DriverMode.valueOf(saved); }
+        catch (IllegalArgumentException e) { return DriverMode.AUTO; }
+    }
+
+    /** Preference after dropping options unsupported by this package or this device's GPU. */
+    static DriverMode driverMode(Context c) {
+        return GpuInitPolicy.effectiveDriverMode(rawDriverMode(c),
+                turnipSupported(c), panvkSupported(c));
+    }
+
+    static void saveDriverMode(Context c, DriverMode mode) {
+        DriverMode effective = GpuInitPolicy.effectiveDriverMode(mode,
+                turnipSupported(c), panvkSupported(c));
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
+                .putString(DRIVER_MODE, effective.name()).apply();
+    }
+
+    static LoadedDriver lastLoaded(Context c) {
+        File home = Kernel.home(c);
+        if (home == null) return null;
+        List<String> record = Kernel.lines(new File(home, DRIVER));
+        if (record.isEmpty()) return null;
+        String driver = record.get(0);
+        String stamp = record.size() >= 2 ? record.get(1) : "";
+        String mode = record.size() >= 3 ? record.get(2) : "";
+        return new LoadedDriver(driver, mode, stamp(c).equals(stamp));
+    }
+
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
@@ -313,6 +359,30 @@ final class Gpu {
         return new File("/dev/mali0").exists() || new File("/dev/mali").exists();
     }
 
+    /** Qualcomm Adreno exposes the KGSL device; Turnip is only valid on that GPU family. */
+    private static boolean hasAdreno() {
+        return new File("/dev/kgsl-3d0").exists() || new File("/sys/class/kgsl").exists();
+    }
+
+    static boolean turnipSupported(Context c) {
+        return GpuInitPolicy.turnipCompatible(carriesTurnip(c), hasAdreno());
+    }
+
+    static boolean panvkSupported(Context c) {
+        return GpuInitPolicy.panvkCompatible(carriesPanvk(c), hasKbase());
+    }
+
+    static boolean isAdreno() {
+        return hasAdreno();
+    }
+
+    /** "adreno", "mali" or "other", for the settings page's compatibility note. */
+    static String gpuFamily() {
+        if (hasAdreno()) return "adreno";
+        if (hasKbase()) return "mali";
+        return "other";
+    }
+
     private static boolean shimPresent(Context c) {
         return new File(new File(c.getApplicationInfo().nativeLibraryDir), SHIM).exists();
     }
@@ -346,21 +416,19 @@ final class Gpu {
     }
 
     /**
-     * The drivers to try, in order: the device's own first, then packaged Mesa drivers
-     * (Turnip, PanVK); whichever last succeeded with this package and system goes first.
-     * Normal devices without the shim keep their existing order.
+     * R118.2: the drivers to try, in order. The preference is constrained by the device GPU
+     * family, so Turnip is never forced on Mali/MediaTek/other GPUs; explicit System is
+     * strictly system-only; explicit Turnip lists System after it as a safe fallback.
      */
     private static List<Driver> drivers(Context c, File home) {
-        List<Driver> available = new ArrayList<>();
-        available.add(Driver.SYSTEM);
-        if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
-        boolean panvkPackaged = hasDriver(c, Driver.PANVK);
-        if (GpuInitPolicy.includePanvk(panvkPackaged, hasKbase(), DriverMode.AUTO))
-            available.add(Driver.PANVK);
-        if (home == null) return available;
+        DriverMode mode = driverMode(c);
+        List<Driver> available = GpuInitPolicy.availableDrivers(shimPresent(c),
+                carriesTurnip(c), carriesPanvk(c), hasAdreno(), hasKbase(), mode);
+        if (home == null) return GpuInitPolicy.orderDrivers(available, mode, false,
+                Collections.emptyList(), stamp(c));
         String currentStamp = stamp(c);
         List<String> saved = Kernel.lines(new File(home, DRIVER));
-        return GpuInitPolicy.orderDrivers(available, DriverMode.AUTO,
+        return GpuInitPolicy.orderDrivers(available, mode,
                 preferTurnip(home, currentStamp), saved, currentStamp);
     }
 
@@ -371,6 +439,10 @@ final class Gpu {
 
     static boolean carriesTurnip(Context c) {
         return hasDriver(c, Driver.TURNIP);
+    }
+
+    static boolean carriesPanvk(Context c) {
+        return hasDriver(c, Driver.PANVK);
     }
 
     private static List<String> driver(Context c, Driver drv) {

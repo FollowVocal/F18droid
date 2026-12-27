@@ -18,12 +18,13 @@ public class GpuInitPolicyTest {
         List<Driver> orderedAuto = GpuInitPolicy.orderDrivers(list(Driver.SYSTEM, Driver.TURNIP), DriverMode.AUTO, false, Collections.emptyList(), "stamp");
         check(orderedAuto.equals(list(Driver.SYSTEM, Driver.TURNIP)), "1 orderDrivers Auto preserves system first");
 
-        // 2. Explicit System keeps System at the head even with saved Turnip.
+        // 2. Explicit System is system-only even with saved Turnip (R118.2: config matches loaded driver).
         List<Driver> sys = GpuInitPolicy.orderDrivers(list(Driver.SYSTEM, Driver.TURNIP), DriverMode.SYSTEM, true,
                 Arrays.asList("turnip", "stamp", ""), "stamp");
-        check(sys.equals(list(Driver.SYSTEM, Driver.TURNIP)), "2 Explicit System ignores prefer/saved: " + sys);
+        check(sys.equals(list(Driver.SYSTEM)), "2 Explicit System keeps only System: " + sys);
         List<Attempt> sysAttempts = GpuInitPolicy.attempts(Device.PHONE, sys, true, false, true);
-        check(names(sysAttempts).get(0).equals("system") && names(sysAttempts).contains("system:small"), "2 Explicit System plan");
+        check(names(sysAttempts).get(0).equals("system") && names(sysAttempts).contains("system:small")
+                && !names(sysAttempts).contains("turnip"), "2 Explicit System plan has no Turnip: " + names(sysAttempts));
 
         // 3. Explicit Turnip puts Turnip first in every mode.
         List<Driver> turnip = GpuInitPolicy.orderDrivers(list(Driver.SYSTEM, Driver.TURNIP), DriverMode.TURNIP, false,

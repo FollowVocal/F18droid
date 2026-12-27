@@ -341,16 +341,20 @@ public final class SettingsActivity extends Activity {
         brightnessGroup.addView(brightness, bar);
 
         LinearLayout gpu = group(getString(R.string.settings_display_graphics));
-        ui.row(gpu, getString(R.string.settings_gpu_driver), getString(R.string.settings_gpu_driver_auto), null);
-        if (Gpu.carriesTurnip(this)) {
+        GpuInitPolicy.DriverMode selectedDriver = Gpu.driverMode(this);
+        ui.row(gpu, getString(R.string.settings_gpu_driver),
+                gpuDriverDetail(selectedDriver, Gpu.lastLoaded(this)),
+                R.string.settings_gpu_driver_help, v -> chooseGpuDriver(selectedDriver));
+        if (Gpu.turnipSupported(this)) {
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
             ui.row(gpu, getString(R.string.settings_turnip_mode),
                     getString(R.string.settings_turnip_detail, getString(mode.label)),
                     R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
-            ui.footer(gpu, current.words(getString(R.string.display_next_boot)));
-        } else {
-            ui.footer(gpu, current.words(getString(R.string.display_next_boot)));
         }
+        String gpuNote = getString(R.string.settings_gpu_driver_device, gpuFamilyLabel());
+        if (!Gpu.turnipSupported(this))
+            gpuNote += "\n" + getString(R.string.settings_gpu_driver_turnip_unavailable);
+        ui.footer(gpu, current.words(getString(R.string.settings_gpu_driver_hint)) + "\n" + gpuNote);
         LinearLayout diag = group(null);
         row(diag, getString(R.string.settings_gpu_diag), getString(R.string.settings_gpu_diag_detail),
                 v -> diagnostics.show(this));
@@ -486,6 +490,64 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
         ui.choose(getString(R.string.settings_turnip_mode), labels, current.ordinal(), which -> {
             modes[which].save(this);
+            render();
+        });
+    }
+
+    private String gpuDriverLabel(String id) {
+        if ("system".equals(id)) return getString(R.string.settings_gpu_driver_system);
+        if ("turnip".equals(id)) return getString(R.string.settings_gpu_driver_turnip);
+        if ("panvk".equals(id)) return getString(R.string.settings_gpu_driver_panvk);
+        return id;
+    }
+
+    private String gpuModeLabel(GpuInitPolicy.DriverMode mode) {
+        switch (mode) {
+            case SYSTEM: return getString(R.string.settings_gpu_driver_system);
+            case TURNIP: return getString(R.string.settings_gpu_driver_turnip);
+            case PANVK: return getString(R.string.settings_gpu_driver_panvk);
+            default: return getString(R.string.settings_gpu_driver_auto);
+        }
+    }
+
+    private String gpuFamilyLabel() {
+        String family = Gpu.gpuFamily();
+        if ("adreno".equals(family)) return getString(R.string.settings_gpu_driver_family_adreno);
+        if ("mali".equals(family)) return getString(R.string.settings_gpu_driver_family_mali);
+        return getString(R.string.settings_gpu_driver_family_other);
+    }
+
+    private String gpuDriverDetail(GpuInitPolicy.DriverMode selected, Gpu.LoadedDriver loaded) {
+        String last;
+        if (loaded == null) {
+            last = getString(R.string.settings_gpu_driver_none);
+        } else {
+            String label = gpuDriverLabel(loaded.driver);
+            if ("small".equals(loaded.mode))
+                label += " (" + getString(R.string.settings_gpu_driver_mode_small) + ")";
+            else if ("adapt".equals(loaded.mode))
+                label += " (" + getString(R.string.settings_gpu_driver_mode_adapt) + ")";
+            last = getString(loaded.current
+                    ? R.string.settings_gpu_driver_last : R.string.settings_gpu_driver_stale, label);
+        }
+        String detail = gpuModeLabel(selected) + "\n" + last;
+        if (selected == GpuInitPolicy.DriverMode.TURNIP && loaded != null && loaded.current
+                && "system".equals(loaded.driver))
+            detail += "\n" + getString(R.string.settings_gpu_driver_fallback);
+        return detail;
+    }
+
+    private void chooseGpuDriver(GpuInitPolicy.DriverMode current) {
+        java.util.List<GpuInitPolicy.DriverMode> modes = new java.util.ArrayList<>();
+        modes.add(GpuInitPolicy.DriverMode.AUTO);
+        modes.add(GpuInitPolicy.DriverMode.SYSTEM);
+        if (Gpu.turnipSupported(this)) modes.add(GpuInitPolicy.DriverMode.TURNIP);
+        if (Gpu.panvkSupported(this)) modes.add(GpuInitPolicy.DriverMode.PANVK);
+        String[] labels = new String[modes.size()];
+        for (int i = 0; i < modes.size(); i++) labels[i] = gpuModeLabel(modes.get(i));
+        int checked = modes.indexOf(current);
+        ui.choose(getString(R.string.settings_gpu_driver), labels, checked < 0 ? 0 : checked, which -> {
+            Gpu.saveDriverMode(this, modes.get(which));
             render();
         });
     }
