@@ -31,11 +31,18 @@ enum Kind : uint8_t {
   kTerminateFirst, // IOServiceTerminateFirst: only services terminated later
 };
 
-// Whether a registration takes the current matches into its iterator.
-inline bool initial_matches(Kind k) { return k == kPublish || k == kMatched || k == kTerminate; }
 // Whether a registration hears of services published / terminated after it was made.
 inline bool publish_watch(Kind k) { return k == kPublish || k == kMatched || k == kFirstPublish || k == kFirstMatch; }
 inline bool terminate_watch(Kind k) { return k == kTerminate || k == kTerminateFirst; }
+
+// Whether a registration takes the current matches into its iterator.
+// The guest's IOKit (as D27 and D93 both exercise it in init_data_protection) reads
+// the services already present straight out of the iterator returned by a FirstMatch /
+// FirstPublish registration, so every publish-class kind is primed here; only
+// "terminate first" starts empty. (R118-D2-FIX-08.17 R4 regression fix: priming had
+// been restricted to publish/matched/terminate and seputil then missed AppleSEPManager
+// and sat in its 60 s wait.)
+inline bool initial_matches(Kind k) { return publish_watch(k) || k == kTerminate; }
 
 struct Entry {
   uint64_t id = 0;        // unique for the life of the table (never reused)
