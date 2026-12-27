@@ -3,6 +3,7 @@
 #include "identity.h"
 #include "device_identity.h"
 #include "iokit.h"
+#include "iokit_watch.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -503,6 +504,10 @@ int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
 
+// R118-D2-FIX-08.17 (P1-A): the service-notification watchers (io_service_add_notification).
+iokitwatch::Table g_watches;
+void notify_watches(bool published, int node);
+
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
   g_nodes.emplace_back();
@@ -516,6 +521,8 @@ int add_node(const Value& v, int parent) {
   if (const Value* x = v.get("props")) n.props = *x;
   n.parent = parent;
   g_nodes[idx] = std::move(n);
+  // A service published after a notification was registered reaches that port.
+  notify_watches(true, idx);
   if (const Value* x = v.get("children"))
     for (const auto& c : x->arr) {
       // The Camera2 provider builds its preview graph on Metal. With no
@@ -1463,8 +1470,10 @@ uint32_t object_port(int node) {
   return ipc::io_object_port(static_cast<uint32_t>(node));
 }
 
-uint32_t iterator_port(std::vector<int> items) {
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(items)));
+uint32_t iterator_port(std::vector<int> items, uint64_t* number = nullptr) {
+  const uint64_t id = g_iters.add(std::move(items));
+  if (number) *number = id;
+  return ipc::kobject_port(Kobj::kIoIterator, id);
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -1527,6 +1536,24 @@ std::string describe(const Value& m) {
   std::string x;
   xml(x, m);
   return x.size() > 300 ? x.substr(0, 300) + "..." : x;
+}
+
+// R118-D2-FIX-08.17 (P1-A): a service was published (or, with `published` false,
+// terminated). Every watcher of that kind has its matching dictionary tried again by the
+// registry's own rules and, if the service matches, its port receives the service's object
+// port. A watcher whose port has gone is dropped, as XNU drops a dead notification port.
+void notify_watches(bool published, int node) {
+  if (node < 0 || static_cast<size_t>(node) >= g_nodes.size()) return;
+  if (g_watches.size() == 0) return;
+  const std::vector<iokitwatch::Entry> all = g_watches.snapshot();
+  for (const auto& e : all) {
+    const auto kind = static_cast<iokitwatch::Kind>(e.kind);
+    if (published ? !iokitwatch::publish_watch(kind) : !iokitwatch::terminate_watch(kind)) continue;
+    Value m;
+    if (!parse_matching(e.matching, &m)) continue;
+    if (!matches(node, m)) continue;
+    if (!ipc::iokit_watch_send(e.wake, 0, static_cast<uint64_t>(node))) g_watches.erase(e.id);
+  }
 }
 
 // Property bytes as io_registry_entry_get_property_bytes returns them.
@@ -1949,9 +1976,35 @@ void swap_end(Swap swap) {
 
 }  // namespace
 
+// R118-D2-FIX-08.17 (P1-A): the IPC layer reports the last send right of an iterator or a
+// user-client connection gone. An iterator's notifications are cancelled and the keys of
+// their port rights are handed back for the IPC layer to drop (it holds its lock, which
+// ipc::iokit_watch_drop would take again). Its items go too: the io_iterator has no more
+// users. A connection's FastPath mapping is returned to the VM; the Connection stays
+// allocated (other threads may hold its address) but detached.
+void kobj_gone(Kobj kind, uint64_t data, std::vector<uint64_t>* wakes) {
+  if (kind == Kobj::kIoIterator) {
+    std::vector<uint64_t> gone = g_watches.erase_iterator(data);
+    if (Iterator* it = g_iters.at(data)) {
+      it->items.clear();
+      it->items.shrink_to_fit();
+    }
+    if (!gone.empty()) logf("IOKit: iterator %llu released, %zu notification(s) withdrawn", (unsigned long long)data, gone.size());
+    if (wakes) wakes->insert(wakes->end(), gone.begin(), gone.end());
+  } else if (kind == Kobj::kIoConnect) {
+    if (Connection* c = g_conns.at(data)) {
+      release_fast_path(*c);
+      c->node = -1;
+      c->home_button = false;
+      c->report_queue = 0;
+    }
+  }
+}
+
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
+  g_watches.reset_after_fork();
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
     new (&g_nodes) std::vector<Node>();
@@ -2877,16 +2930,31 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       else out.ports.push_back(iterator_port(found));
       return true;
     }
-    case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64): current matches
+    case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64)
       std::string type = rd.cstr();
       std::string ms = (rq.id == 2849 || rq.id == 2868) ? rd.cstr() : rd.inband();
+      iokitwatch::Kind kind = iokitwatch::kNone;
+      if (type == "IOServicePublish") kind = iokitwatch::kPublish;
+      else if (type == "IOServiceFirstPublish") kind = iokitwatch::kFirstPublish;
+      else if (type == "IOServiceMatched") kind = iokitwatch::kMatched;
+      else if (type == "IOServiceFirstMatch") kind = iokitwatch::kFirstMatch;
+      else if (type == "IOServiceTerminate") kind = iokitwatch::kTerminate;
+      else if (type == "IOServiceTerminateFirst") kind = iokitwatch::kTerminateFirst;
       Value m;
       std::vector<int> found;
-      if (parse_matching(ms, &m) && (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
-                                     type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
-        found = match_all(m);
+      const bool parsed = parse_matching(ms, &m);
+      if (parsed && iokitwatch::initial_matches(kind)) found = match_all(m);
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
-      out.ports.push_back(iterator_port(found));
+      uint64_t iter_number = 0;
+      const uint32_t iport = iterator_port(found, &iter_number);
+      // The notification port (ports[0]): with a live one the registration also hears of
+      // services published or terminated later (R118-D2-FIX-08.17, P1-A). Without one the
+      // iterator is still the snapshot it always was.
+      if (parsed && kind != iokitwatch::kNone && rq.nports >= 1 && rq.ports[0]) {
+        const uint64_t wake = ipc::iokit_watch_port(rq.ports[0]);
+        if (wake && !g_watches.add(iter_number, kind, ms, wake)) ipc::iokit_watch_drop(wake);
+      }
+      out.ports.push_back(iport);
       return true;
     }
     case 2850: case 2869: {  // io_service_add_interest_notification(_64)(type, wake_port, reference)

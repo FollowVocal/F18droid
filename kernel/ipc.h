@@ -5,6 +5,7 @@
 // rather than pointers so the tables can move to memory shared between processes (P2).
 #pragma once
 #include <cstdint>
+#include <vector>
 
 #include "mig.h"
 #include "trap.h"
@@ -159,6 +160,14 @@ uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node);
 void io_interest_cancel(uint64_t key);
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
 
+// R118-D2-FIX-08.17 (P1-A): IOKit service notifications. watch_port captures a send right
+// of the guest's notification port under a key; watch_drop releases it; watch_send posts
+// "a matching service was published (or terminated)" -- one send right of the service's
+// object port -- to that port and returns false once the port is gone.
+uint64_t iokit_watch_port(uint32_t wake_port);
+void iokit_watch_drop(uint64_t key);
+bool iokit_watch_send(uint64_t key, uint32_t msg_id, uint64_t service_node);
+
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
@@ -180,3 +189,11 @@ int mk_timer_arm(uint32_t name, uint64_t deadline_abs);
 int mk_timer_cancel(uint32_t name, uint64_t* result_time);
 
 }  // namespace idroid::ipc
+
+namespace idroid::iokit {
+// Called by the IPC layer (under its lock) when the last send right of a kernel-object
+// port goes: an iterator's notifications and a user client's connection end with it. For
+// an iterator, *wakes receives the port keys whose captured send rights the IPC layer
+// then drops (it holds the lock already; the IOKit side cannot take it again).
+void kobj_gone(mig::Kobj kind, uint64_t data, std::vector<uint64_t>* wakes);
+}  // namespace idroid::iokit

@@ -680,6 +680,13 @@ void drop_send(uint32_t id) {
       }
       // An end nobody holds ends the eventlink: the other end's waiter returns, terminated.
       if (p.kobj == mig::Kobj::kEventlink && p.alive) eventlink_end(p);
+      // R118-D2-FIX-08.17 (P1-A): an iterator's watchers, a user client's connection: the
+      // state ends with the port's last send right, as XNU's iokit_release_* does.
+      if (p.alive && (p.kobj == mig::Kobj::kIoIterator || p.kobj == mig::Kobj::kIoConnect)) {
+        std::vector<uint64_t> wakes;
+        ::idroid::iokit::kobj_gone(p.kobj, p.kobj_data, &wakes);
+        for (uint64_t w : wakes) drop_send(port_for_key(w));
+      }
       kill_port(id);
     }
   }
@@ -2689,6 +2696,45 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
     destroy_msg(notifier.interest_pending);
     notifier.interest_pending = m;
   }
+  return true;
+}
+
+uint64_t iokit_watch_port(uint32_t wake_port) {
+  IpcHold h;
+  Entry* e = entry(wake_port);
+  if (!e || e->dead_urefs || (!e->recv && !e->send_urefs)) return 0;
+  if (!e->port || e->port == kDead || e->port >= kMaxPorts) return 0;
+  Port& p = g->ports[e->port];
+  if (!p.used || !p.alive || p.kind != Kind::kNormal || e->port_gen != p.gen) return 0;
+  p.srights++;
+  return port_key(e->port);
+}
+
+void iokit_watch_drop(uint64_t key) {
+  IpcHold h;
+  drop_send(port_for_key(key));
+}
+
+bool iokit_watch_send(uint64_t key, uint32_t msg_id, uint64_t service_node) {
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return false;
+  Port& wake = g->ports[id];
+  if (!wake.used || !wake.alive || wake.kind != Kind::kNormal) return false;
+  const uint32_t service = io_object_id(service_node);
+  g->ports[service].srights++;
+  Msg* m = shm::make<Msg>();
+  m->id = msg_id;
+  m->bits = 0x80000000u;  // complex: one port descriptor follows
+  m->dest_right = R_SEND;
+  m->ndesc = 1;
+  m->descs = shm::make<Desc>();
+  m->descs[0].type = 0;
+  m->descs[0].port = service;
+  m->descs[0].right = R_SEND;
+  m->body_len = 0;
+  m->body = nullptr;
+  enqueue(id, m);
   return true;
 }
 
