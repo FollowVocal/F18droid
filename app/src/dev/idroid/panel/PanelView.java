@@ -1081,6 +1081,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             float x = DisplayMode.normalizedX(screen.left, screen.right, px);
             float y = DisplayMode.normalizedY(screen.top, screen.bottom, py);
+            if (phase != PanelLink.MOVE || (finger == 0 && (tdMoveSeq % 15) == 1))
+                android.util.Log.i("TouchDbg", "PanelView.send nanos=" + nanos + " f=" + finger + " ph=" + phase
+                        + " px=" + px + " py=" + py + " nx=" + x + " ny=" + y + " screen=["
+                        + screen.left + "," + screen.top + "," + screen.right + "," + screen.bottom + "]");
             fingerX[finger] = x;
             fingerY[finger] = y;
             PanelLink l = link;
@@ -1318,10 +1322,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return edge;
     }
 
+    private int tdMoveSeq;
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         noteEdge(e);
-        return touch(e);
+        int a = e.getActionMasked();
+        if (a != MotionEvent.ACTION_MOVE || (tdMoveSeq++ % 15) == 1) {
+            String st;
+            synchronized (lock) {
+                st = "splashStart=" + splashStart + " link=" + (link != null) + " connected=" + connected
+                        + " screen=[" + screen.left + "," + screen.top + "," + screen.right + "," + screen.bottom + "]";
+            }
+            android.util.Log.i("TouchDbg", "PanelView.onTouchEvent act=" + a + " nptr=" + e.getPointerCount()
+                    + " p0=" + e.getPointerId(0) + " x=" + e.getX() + " y=" + e.getY() + " rawY=" + e.getRawY()
+                    + " wh=" + getWidth() + "x" + getHeight() + " panelOn=" + panelOn + " waking=" + waking
+                    + " native=" + nativeSizeLayout + " " + st);
+        }
+        boolean r = touch(e);
+        if (a != MotionEvent.ACTION_MOVE) android.util.Log.i("TouchDbg", "PanelView.onTouchEvent ret=" + r + " act=" + a);
+        return r;
     }
 
     private boolean touch(MotionEvent e) {

@@ -135,6 +135,8 @@ final class PanelLink {
             }
         }
         if (refresh) sensors.refreshOrientation();
+        android.util.Log.i("TouchDbg", "panelLink.touch nanos=" + nanos + " f=" + finger + " ph=" + phase
+                + " x=" + x + " y=" + y + " running=" + running + " hasSock=" + (socket != null));
         sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
@@ -197,9 +199,16 @@ final class PanelLink {
         sendInput(false, 0, packet);
     }
 
+    private int tdInSeq;
     private void sendInput(boolean hasTime, long nanos, ByteBuffer packet) {
         synchronized (queueLock) {
-            if (!running || socket == null) return;
+            int magic = packet.getInt(0);
+            boolean isTouch = magic == TOUCH;
+            if (!running || socket == null) {
+                if (isTouch && (packet.getInt(8) != 1 || (tdInSeq++ % 20 == 0)))
+                    android.util.Log.i("TouchDbg", "sendInput DROP !running=" + !running + " noSock=" + (socket == null));
+                return;
+            }
             outbox.enqueueInput(hasTime, nanos, packet.array());
             queueLock.notify();
         }
@@ -303,6 +312,7 @@ final class PanelLink {
                 out.write(batch, 0, len);
                 out.flush();
             } catch (IOException e) {
+                android.util.Log.i("TouchDbg", "writeLoop IOException len=" + len + " err=" + e);
                 if (!running) return;
                 // The reader notices the broken connection and reconnects.
             }

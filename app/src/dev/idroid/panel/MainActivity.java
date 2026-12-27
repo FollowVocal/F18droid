@@ -37,6 +37,17 @@ public final class MainActivity extends Activity {
     private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        int a = ev.getActionMasked();
+        if (a != android.view.MotionEvent.ACTION_MOVE)
+            android.util.Log.i("TouchDbg", "MainActivity.dispatchTouchEvent act=" + a + " x=" + ev.getX() + " y=" + ev.getY());
+        boolean r = super.dispatchTouchEvent(ev);
+        if (a != android.view.MotionEvent.ACTION_MOVE)
+            android.util.Log.i("TouchDbg", "MainActivity.dispatchTouchEvent ret=" + r);
+        return r;
+    }
     private FpsOverlay fpsOverlay;
     private View.OnLayoutChangeListener fpsOverlayLayout;
     private boolean fpsOverlayEnabled;
