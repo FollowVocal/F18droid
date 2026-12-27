@@ -2823,6 +2823,37 @@ void send_notify_set_state_locked(uint32_t port_id, uint32_t slot, uint64_t valu
        static_cast<unsigned long long>(value));
 }
 
+void probe_native_notify_send(const MsgArgs& a) {
+  static int s_1019_20 = 0, s_nd_out = 0;
+  int32_t pid = proc::self_pid();
+  proc::Info pi{};
+  char comm[17] = {};
+  if (proc::info_of_pid(pid, &pi)) memcpy(comm, pi.comm, 16);
+  if (a.id == 1019 || a.id == 1020) {
+    if (s_1019_20 < 100 && a.send_size >= 36 && a.send_size <= 128 && vm::range_in_guest(a.buf, a.send_size)) {
+      ++s_1019_20;
+      char hx[160] = {};
+      const uint8_t* p = reinterpret_cast<const uint8_t*>(a.buf);
+      for (size_t o = 24; o < a.send_size && o < 64; o += 4) {
+        uint32_t w = 0;
+        memcpy(&w, p + o, 4);
+        size_t pos = (o-24)*2;
+        snprintf(hx + pos, sizeof(hx) - pos, "%02zx=%08x ", o, w);
+      }
+      logf("notify-probe set req id=%u size=%u pid=%d comm=%s %s", a.id, a.send_size, pid, comm, hx);
+    }
+  }
+  if (strcmp(comm, "notifyd") == 0) {
+    if (s_nd_out < 150 && a.send_size >= 24 && vm::range_in_guest(a.buf, 24)) {
+      ++s_nd_out;
+      uint32_t msgh_id_hdr = 0;
+      memcpy(&msgh_id_hdr, reinterpret_cast<const uint8_t*>(a.buf) + 20, 4);
+      logf("notify-probe notifyd-out id=%u hdr_id=%u size=%u remote=%u local=%u opts=%llx",
+           a.id, msgh_id_hdr, a.send_size, a.remote, a.local, (unsigned long long)a.options);
+    }
+  }
+}
+
 void note_hid_display_status_send(const MsgArgs& a) {
   if (!vm::range_in_guest(a.buf, a.send_size)) return;
   const uint8_t* buf = reinterpret_cast<const uint8_t*>(a.buf);
@@ -2967,6 +2998,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (a.id >= 1000 && a.id < 1100 && a.send_size >= 24 && a.send_size <= 1024) {
       note_hid_display_status_send(a);
     }
+    probe_native_notify_send(a);
     // FIX-08.22 temporary diagnostic (1273): trace BackBoard MIG sends (sender pid/comm + raw body).
     if (a.id >= 0x5b8000u && a.id < 0x5c0000u) {
       char hex[160] = {};
@@ -3031,7 +3063,25 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 2) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
-    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    uint64_t rr = receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    if (!rr && out_size >= 44 && vm::range_in_guest(a.buf, out_size)) {
+      static int s_r1118 = 0;
+      uint8_t* rb = reinterpret_cast<uint8_t*>(a.buf);
+      uint32_t mid = 0;
+      memcpy(&mid, rb + 20, 4);
+      if (mid == 1118 && s_r1118 < 60) {
+        ++s_r1118;
+        uint32_t ret = 0, f12 = 0;
+        uint64_t st = 0;
+        memcpy(&ret, rb + 32, 4);
+        memcpy(&st, rb + 36, 8);
+        memcpy(&f12, rb + 12, 4);
+        int32_t pid = proc::self_pid();
+        logf("notify-probe get1118 pid=%d local_in_reply=%u ret=%u state=%llu", pid, f12, ret,
+             (unsigned long long)st);
+      }
+    }
+    return rr;
   }
   return MACH_MSG_SUCCESS;
 }
