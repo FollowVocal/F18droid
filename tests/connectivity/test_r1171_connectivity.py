@@ -199,6 +199,15 @@ class CellularSignalMappingTest(unittest.TestCase):
         ], "dev.idroid.panel.CellularSignalMappingTest")
 
 
+class R119CellularStateTest(unittest.TestCase):
+    """MOCK: R119 stale-field clearing, no-subscription, eSIM-only and wire timestamps."""
+    def test_r119_cellular_java(self):
+        run_java([
+            "app/src/dev/idroid/panel/CellularStatus.java",
+            "tests/android/R119CellularTest.java",
+        ], "dev.idroid.panel.R119CellularTest")
+
+
 class ConnectivityLifecycleTest(unittest.TestCase):
     """MOCK: replayed WifiLink callback session, refresh and guest restart isolation."""
     def test_wifi_link_session_replay(self):
