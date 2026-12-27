@@ -166,8 +166,11 @@ func verifyVersionMetadata(dir string, rv rootVersion) error {
 		}
 	}
 	if p.ID != d27DeviceProfile.ID {
-		if registryHasClass(v, "AppleH13CamIn") || registryHasClass(v, "AppleH16CamIn") {
-			return fmt.Errorf("D93 registry must not contain D27/H13 or fabricated H16 camera services")
+		if registryHasClass(v, "AppleH13CamIn") {
+			return fmt.Errorf("D93 registry must not contain D27/H13 camera services")
+		}
+		if p.ID == d93DeviceProfile.ID && !registryHasClass(v, "AppleH16CamIn") {
+			return fmt.Errorf("D93 registry missing AppleH16CamIn camera service")
 		}
 	}
 	return nil
