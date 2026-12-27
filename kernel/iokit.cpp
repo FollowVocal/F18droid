@@ -46,6 +46,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "trap.h"
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
@@ -3465,7 +3466,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
       uint32_t type = rd.u32();
-      if (cam_node) logf("ikernel: camopen cls=%s type=%u", g_nodes[node].cls.c_str(), type);
+      if (cam_node) {
+        uint64_t fr[24] = {};
+        int nf = 0;
+        if (trap::guest_frames(fr, 24)) nf = 24;
+        std::string fs;
+        for (int k = 0; k < nf && fr[k]; ++k) { char b[24]; snprintf(b, sizeof b, "%#llx ", (unsigned long long)fr[k]); fs += b; }
+        logf("ikernel: camopen cls=%s type=%u pid=%d frames=%s", g_nodes[node].cls.c_str(), type,
+             (int)proc::self_pid(), fs.c_str());
+      }
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
       const bool is_hid_open = conforms(g_nodes[node], "IOHIDEventService") || g_nodes[node].cls == "IOHIDResource" ||
                                conforms(g_nodes[node], "IOHIDSystem");
@@ -3575,6 +3584,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         logf("ikernel: cammethod cls=%s type=%u sel=%u pid=%d nsc=%zu scl=%s in=%zu inout=%u scout=%u ool=%u",
              g_nodes[conn->node].cls.c_str(), conn->type, selector, (int)proc::self_pid(), scalars.size(),
              sc.c_str(), inband.size(), inband_out, scalar_out, (unsigned)ool_out);
+        if (!said_before(0xCB000000ull | (selector << 8) | (conn->type & 0xff))) {
+          uint64_t fr[24] = {};
+          std::string fs;
+          if (trap::guest_frames(fr, 24))
+            for (int k = 0; k < 24 && fr[k]; ++k) { char b[24]; snprintf(b, sizeof b, "%#llx ", (unsigned long long)fr[k]); fs += b; }
+          logf("ikernel: camframes cls=%s sel=%u frames=%s", g_nodes[conn->node].cls.c_str(), selector, fs.c_str());
+        }
       }
       if (event_port) {
         if (scalar_out > 16) scalar_out = 16;
