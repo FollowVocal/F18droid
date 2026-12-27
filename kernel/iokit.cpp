@@ -3884,8 +3884,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      if (conn && (conforms(g_nodes[conn->node], "IOHIDEventService") || g_nodes[conn->node].cls == "IOHIDResource" ||
-                   conforms(g_nodes[conn->node], "IOHIDSystem")))
+      // R118.1.1 P2 fix: a removed diagnostic placeholder used to be this condition's only body
+      // (it did nothing). Deleting the body alone turned the condition into a guard on the
+      // following inband reply, dropping output for non-HID services (broke D27 boot). The
+      // dead condition is removed entirely; the reply is unconditional as before.
       out.inband(obytes.data(), inband_out);
       out.u32(scalar_out);
       for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
