@@ -294,6 +294,12 @@ int guest_env(const char* gpath, const char** out) {
       break;
     }
   if (!dyldSet && identity::phone()) {
+    // FIX-08.23 temporary diagnostic: CoreBrightness server-state probe for backboardd (D93 diagnosis only).
+    if (std::string_view(gpath) == "/usr/libexec/backboardd") {
+      char host[path::kMax];
+      if (path::resolve("/usr/libexec/idroid-cbprobe.dylib", true, host) == 0 && access(host, R_OK) == 0)
+        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-cbprobe.dylib");
+    }
     if (std::string_view(gpath) == "/usr/libexec/cameracaptured") {
       char host[path::kMax];
       if (path::resolve("/usr/libexec/idroid-h13isp.dylib", true, host) == 0 && access(host, R_OK) == 0)

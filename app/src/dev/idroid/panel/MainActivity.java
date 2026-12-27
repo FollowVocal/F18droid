@@ -126,6 +126,7 @@ public final class MainActivity extends Activity {
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
         quickActions = new GuestQuickActions(this, panel);
         if (savedInstanceState == null) handleQuickActions(getIntent());
+        handlePanelTestAction(getIntent());
     }
 
     @Override
@@ -134,6 +135,30 @@ public final class MainActivity extends Activity {
         if (hasWindowFocus()) GuestClipboard.onPanelFocus(this);
         Installer.handle(this, intent);
         handleQuickActions(intent);
+    }
+
+    /** FIX-08.23 minimal Guest side-key (USAGE_POWER consumer control) short-press/hold entry for diagnostics. */
+    private static final String ACTION_SIDE_KEY_TAP = "dev.idroid.panel.SIDE_KEY_TAP";
+    private static final String ACTION_SIDE_KEY_HOLD = "dev.idroid.panel.SIDE_KEY_HOLD";
+
+    private void handlePanelTestAction(android.content.Intent intent) {
+        if (intent == null) return;
+        final String action = intent.getAction();
+        if (!ACTION_SIDE_KEY_TAP.equals(action) && !ACTION_SIDE_KEY_HOLD.equals(action)) return;
+        long holdMs = ACTION_SIDE_KEY_HOLD.equals(action) ? intent.getLongExtra("hold_ms", 150L) : 150L;
+        if (holdMs < 20L) holdMs = 20L;
+        if (holdMs > 3000L) holdMs = 3000L;
+        final long downWall = System.currentTimeMillis();
+        if (link != null) link.key(PanelLink.USAGE_POWER, true);
+        android.util.Log.i("TouchDbg", "sidekey USAGE_POWER down action=" + action + " wall=" + downWall);
+        final long holdMsF = holdMs;
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                if (link != null) link.key(PanelLink.USAGE_POWER, false);
+                android.util.Log.i("TouchDbg", "sidekey USAGE_POWER up holdMs=" + holdMsF
+                        + " actualWallDeltaMs=" + (System.currentTimeMillis() - downWall));
+            }
+        }, holdMs);
     }
 
     private void handleQuickActions(android.content.Intent intent) {
