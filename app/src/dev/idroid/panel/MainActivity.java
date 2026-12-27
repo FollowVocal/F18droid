@@ -688,15 +688,31 @@ public final class MainActivity extends Activity {
         return getSharedPreferences("panel", MODE_PRIVATE).getBoolean(SIDE_KEY, false);
     }
 
-    /** R118.3-KEY: the function key sends the HID consumer Screenshot usage to the guest. */
+    /** R118.3-KEY: the function key sends the iPhone Side+Volume Up screenshot chord. */
+    private static final long SIDE_KEY_CHORD_HOLD_MS = 150;
+    private boolean sideKeyChordHeld;
+
     private void sideKey() {
-        android.util.Log.i("iDroidKey", "function key -> HID consumer 0x65");
-        link.key(PanelLink.USAGE_SCREENSHOT, true);
-        link.key(PanelLink.USAGE_SCREENSHOT, false);
+        if (sideKeyChordHeld) return;
+        sideKeyChordHeld = true;
+        android.util.Log.i("iDroidKey", "function key -> iPhone screenshot chord");
+        link.key(PanelLink.USAGE_POWER, true);
+        link.key(PanelLink.USAGE_VOLUME_UP, true);
+        volumeHandler.postDelayed(() -> {
+            if (!sideKeyChordHeld) return;
+            sideKeyChordHeld = false;
+            link.key(PanelLink.USAGE_POWER, false);
+            link.key(PanelLink.USAGE_VOLUME_UP, false);
+        }, SIDE_KEY_CHORD_HOLD_MS);
     }
 
     /** Lets go of every HID key this activity may still hold when focus or the foreground ends. */
     private void releaseKeys() {
+        if (sideKeyChordHeld) {
+            sideKeyChordHeld = false;
+            link.key(PanelLink.USAGE_POWER, false);
+            link.key(PanelLink.USAGE_VOLUME_UP, false);
+        }
         if (iosVolDown) link.key(PanelLink.USAGE_VOLUME_DOWN, false);
         if (iosVolDown || iosVolUp || chord) {
             link.key(PanelLink.USAGE_POWER, false);
