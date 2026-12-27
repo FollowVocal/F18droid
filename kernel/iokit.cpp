@@ -2499,6 +2499,27 @@ const MotionSensor* motion_sensor_of(int node) {
   return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
 }
 
+// FIX-08.22 temporary diagnostic (1272): log top-level keys of set_properties on touchscreen.
+void td_touch_set_props(int node, const Request& rq) {
+  if (node < 0 || g_nodes[node].name != "touchscreen") return;
+  std::string keys;
+  if (rq.size >= 24 + 4 + 16 && rq.body[4 + 11] == 1) {
+    uint64_t addr = 0;
+    uint32_t size = 0;
+    memcpy(&addr, rq.body + 4, 8);
+    memcpy(&size, rq.body + 4 + 12, 4);
+    Value v;
+    if (size > 0 && size < 131072 && vm::range_in_guest(addr, size) &&
+        parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v) && v.t == Value::kDict) {
+      for (size_t i = 0; i < v.dict.size() && i < 24; ++i) {
+        if (!keys.empty()) keys += ",";
+        keys += v.dict[i].first;
+      }
+    }
+  }
+  logf("touchdbg set-props node=%d rq=%u keys=[%s] %s", node, rq.id, keys.c_str(), td_who().c_str());
+}
+
 // Properties the HID event system sets on a service (io_registry_entry_set_properties or
 // io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
@@ -3171,6 +3192,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t cap = rd.u32();
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
+      if (g_nodes[node].name == "touchscreen")
+        logf("touchdbg prop-get-bytes nm=%s hit=%d %s", nm.c_str(), v ? 1 : 0, td_who().c_str());
       if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
       if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
@@ -3217,6 +3240,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (log_on(Log::kMissing) &&
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
         logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");
+      if (g_nodes[node].name == "touchscreen")
+        logf("touchdbg prop-get nm=%s hit=%d rq=%u %s", nm.c_str(), v ? 1 : 0, rq.id, td_who().c_str());
       if (!v) { out.ret = kIOReturnNotFound; return true; }
       std::vector<uint8_t> bytes;
       if (rq.id == 2805 || rq.id == 2855) {
@@ -3376,8 +3401,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
         release_fast_path(*conn);
       }
+      if (rq.id == 2816 && conn && g_nodes[conn->node].name == "touchscreen")
+        logf("touchdbg close-service node=%d %s", conn->node, td_who().c_str());
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
+        td_touch_set_props(n, rq);
         if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
         out.u32(0);  // result
       }

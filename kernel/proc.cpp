@@ -278,6 +278,11 @@ int guest_env(const char* gpath, const char** out) {
     add("CI_LOSSY_COMPRESSED_INTERMEDIATES=0");
   }
   if (g_panel_env) add(g_panel_env);
+  // FIX-08.22 temporary diagnostic (1272 only): mirror os_log of touch pipeline processes to stderr.
+  {
+    std::string_view gp(gpath);
+    if (gp.ends_with("/backboardd") || gp.ends_with("/SpringBoard")) add("OS_ACTIVITY_DT_MODE=1");
+  }
   // Respect an existing DYLD_INSERT_LIBRARIES (panel/developer override); only the phone
   // identity gets these injections. The guest launchd may clear DYLD variables for its
   // children, so the preload is added at exec/spawn time for the exact system daemon path.
