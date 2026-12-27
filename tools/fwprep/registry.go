@@ -795,7 +795,10 @@ func makeRegistry(devicetree, out string, camera bool) error {
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry). 8: the root's IOKitBuildVersion follows the verified
 // firmware version (and a phone root's identity carries its OS version metadata).
-const registryVersion = "9\n"
+// 10 (FIX-08.17): D93 gets a second IOMobileFramebufferShim under its dispext0 node
+// (IOMFBDisplayExternal=true); D27 has no dispext0 node, so its registry is unchanged
+// (the stamp still moves to 10 and the same registry is rebuilt once).
+const registryVersion = "10\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
