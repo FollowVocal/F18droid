@@ -217,11 +217,49 @@ static void inspect_brt(id bt, id cont) {
             if (il) free(il);
             dc = class_getSuperclass(dc);
         }
-        // Also call common property queries on dev for DisplayOn
-        id don = ((id (*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("valueForKey:"), @"DisplayOn");
-        plog("DEV valueForKey DisplayOn -> %s %s", don ? object_getClassName(don) : "nil", safe_desc(don).UTF8String);
+        // v5: never use KVC valueForKey:@"DisplayOn" on CAWindowServerDisplay (throws
+        // NSUnknownKeyException in backboardd and killed the v4 probe).
     }
     (void)cont;
+}
+
+static int raw_i64_ivar_sample(id self, const char *nm);
+static id g_cont_ref = nil;
+static id g_blcontrol_ref = nil;
+static NSString *full_desc(id o) {
+    if (!o) return @"(nil)";
+    NSString *s = nil;
+    @try { s = [o description]; } @catch (...) { s = @"<desc-exc>"; }
+    if (!s) return @"(null-desc)";
+    if (s.length > 700) s = [s substringToIndex:700];
+    return s;
+}
+static id safe_bl_prop(id bl, NSString *key) {
+    if (!bl) return nil;
+    @try {
+        SEL s = sel_registerName("copyBLControlPropertyWithkey:");
+        if (![bl respondsToSelector:s]) return nil;
+        return ((id (*)(id, SEL, id))objc_msgSend)(bl, s, key);
+    } @catch (...) { return nil; }
+}
+static void sample_state(int tsec) {
+    @try {
+        id cont = g_cont_ref;
+        id bt = cont ? raw_obj_ivar(cont, "_brtCtl") : nil;
+        id cap = call_noarg_safe(bt, "brightnessCapabilities");
+        id dev = (bt && looks_objc_ptr((uintptr_t)bt)) ? *(id *)((char *)(void *)bt + 0x10) : nil;
+        id dcap = (dev && looks_objc_ptr((uintptr_t)dev)) ? call_noarg_safe(dev, "brightnessCapabilities") : nil;
+        id bl = g_blcontrol_ref;
+        id dm = safe_bl_prop(bl, @"DisplayMode");
+        id fac = safe_bl_prop(bl, @"DisplayBrightnessFactor");
+        plog("SAMPLE t=%ds bt=%p cap=%s (%s) dcap=%s dm=%s fac=%s _displayMode=%d",
+             tsec, bt, cap ? object_getClassName(cap) : "nil", full_desc(cap).UTF8String,
+             dcap ? object_getClassName(dcap) : "nil",
+             dm ? full_desc(dm).UTF8String : "nil", fac ? full_desc(fac).UTF8String : "nil",
+             bl ? raw_i64_ivar_sample(bl, "_displayMode") : -999);
+    } @catch (...) {
+        plog("SAMPLE t=%ds exception caught", tsec);
+    }
 }
 
 typedef uintptr_t (*imp6_t)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
@@ -246,7 +284,14 @@ static uintptr_t repl_m22(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t
     plog("BLControl m22 exit dm_after=%d", raw_i64_ivar((id)self, "_displayMode", -999));
     return r;
 }
+static int raw_i64_ivar_sample(id self, const char *nm) {
+    if (!self) return -999;
+    Ivar iv = class_getInstanceVariable(object_getClass(self), nm);
+    if (!iv) return -999;
+    return (int)(*(long long *)((char *)(void *)self + ivar_getOffset(iv)));
+}
 static uintptr_t repl_prop(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
+    if (!g_blcontrol_ref) g_blcontrol_ref = (id)self;
     uintptr_t r = ((imp6_t)orig_prop)(self, cmd, a2, a3, a4, a5);
     NSString *k = looks_objc_ptr(a2) ? safe_desc((id)a2) : nil;
     if (k && ([k rangeOfString:@"Display"].location != NSNotFound || [k rangeOfString:@"Brightness"].location != NSNotFound))
@@ -256,9 +301,10 @@ static uintptr_t repl_prop(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_
 }
 static uintptr_t repl_start(uintptr_t self, uintptr_t cmd, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
     uintptr_t r = ((imp6_t)orig_start)(self, cmd, a2, a3, a4, a5);
+    g_cont_ref = (id)self;
     id bt = raw_obj_ivar((id)self, "_brtCtl");
     plog("Container start exit self=%p ret=%p _brtCtl=%p inspect...", (void *)self, (void *)r, bt);
-    inspect_brt(bt, (id)self);
+    @try { inspect_brt(bt, (id)self); } @catch (...) { plog("inspect_brt exception caught (non-fatal)"); }
     return r;
 }
 
@@ -279,15 +325,22 @@ static void install_hooks(void) {
     Method ms = class_getInstanceMethod(cc, sel_registerName("start"));
     if (ms) { orig_start = method_getImplementation(ms); method_setImplementation(ms, (IMP)repl_start); }
     g_installed = 1;
-    plog("probe v4 hooks installed");
+    plog("probe v5 hooks installed");
 }
 static void on_image_added(const struct mach_header *mh, intptr_t slide) { (void)mh; (void)slide; install_hooks(); }
 __attribute__((constructor))
 static void cbprobe_init(void) {
-    plog("dylib v4 loaded pid=%d", getpid());
+    plog("dylib v5 loaded pid=%d", getpid());
     _dyld_register_func_for_add_image(on_image_added);
     install_hooks();
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        for (int i = 0; i < 20 && !g_installed; i++) { usleep(500000); install_hooks(); }
+        for (int i = 0; i < 40 && !g_installed; i++) { usleep(500000); install_hooks(); }
+        const int schedule[] = {5, 12, 22, 35, 50};
+        int prev = 0;
+        for (int k = 0; k < 5; k++) {
+            usleep((useconds_t)(schedule[k] - prev) * 1000000u);
+            prev = schedule[k];
+            sample_state(schedule[k]);
+        }
     });
 }

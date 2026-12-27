@@ -564,6 +564,60 @@ void add_virtual_services() {
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
   publish(std::move(hid));
 
+  // D93 OLED backlight compatibility service (in-memory only; no snapshot or Guest file change).
+  // iPhone17,1's DeviceTree has no LCD `backlight` service, so fwprep's lcd(dt) gate omits
+  // AppleARMBacklight. BrightnessControl's BCAppleBacklightBrtControl enumerates services via
+  // IOPropertyMatch {"backlight-control": true} (and IOMFB's BCBrtControl monitor then matches
+  // a valid BC object with capabilities["BuiltIn"] == true onto the embedded IOMFB connection).
+  // Publish a built-in, non-DFR backlight-control service before any Guest process starts, so
+  // the existing FirstMatch iterator priming and IOServiceGetMatchingServices find it directly.
+  // D27 (iPhone14,7, LCD backlight already in the snapshot) is explicitly excluded.
+  if (strcmp(identity::get().machine, "iPhone17,1") == 0) {
+    bool have_backlight = false;
+    for (const auto& n : g_nodes) {
+      const Value* bc = n.props.get("backlight-control");
+      if (n.cls == "AppleARMBacklight" || (bc && bc->t == Value::kBool && bc->b)) {
+        have_backlight = true;
+        break;
+      }
+    }
+    if (!have_backlight) {
+      auto sval = [](const char* s) { Value v; v.t = Value::kString; v.s = s; return v; };
+      auto nval = [](uint64_t x) { Value v; v.t = Value::kNumber; v.num = x; v.bits = 32; return v; };
+      auto bval = [](bool b) { Value v; v.t = Value::kBool; v.b = b; return v; };
+      auto trio = [&](const char* k, uint64_t lo, uint64_t hi, uint64_t cur) {
+        Value d; d.t = Value::kDict;
+        for (const auto& e : std::vector<std::pair<const char*, Value>>{{"min", nval(lo)}, {"max", nval(hi)}, {"value", nval(cur)}})
+          d.dict.emplace_back(e.first, e.second);
+        Value v; v.t = Value::kDict; v.dict.emplace_back(k, std::move(d));
+        return v;
+      };
+      Node bl;
+      bl.name = bl.cls = "AppleARMBacklight";
+      bl.chain = {"AppleARMBacklight", "IOService", "IORegistryEntry", "OSObject"};
+      publish(std::move(bl));
+      Value& p = g_nodes.back().props;
+      auto put = [&](const char* k, Value v) { p.dict.emplace_back(k, std::move(v)); };
+      put("IOClass", sval("AppleARMBacklight"));
+      put("IOProviderClass", sval("AppleARMIODevice"));
+      put("IOMatchCategory", sval("AppleARMBacklight"));
+      put("IOUserClientClass", sval("AppleARMBacklightUserClient"));
+      put("backlight-control", bval(true));
+      // IODisplayParameters: brightness in 16.16 fixed point (0..1), BrightnessMilliNits in
+      // milli-nits (BCAppleBacklightBrtControl divides by 1000.0 -> 1..800 nits), and
+      // BrightnessMicroAmps scaled by 1000.0. All ranges satisfy max >= min.
+      Value idp; idp.t = Value::kDict;
+      for (const Value& part : {trio("brightness", 0, 0x10000, 0x8000),
+                                trio("BrightnessMilliNits", 1000, 800000, 200000),
+                                trio("BrightnessMicroAmps", 1, 20000, 5000)}) {
+        idp.dict.push_back(part.dict[0]);
+      }
+      put("IODisplayParameters", std::move(idp));
+      logf("backlight-compat: published in-memory AppleARMBacklight node idx=%zu id=%llu under AppleARMPE",
+           g_nodes.size() - 1, (unsigned long long)g_nodes.back().id);
+    }
+  }
+
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
   auto str = [](const char* s) {
