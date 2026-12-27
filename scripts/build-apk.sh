@@ -54,7 +54,7 @@ GEN_ABH="$GEN_OUT/dev/idroid/panel/ApprovedBuildHashes.java"
 mkdir -p "$(dirname "$GEN_ABH")"
 python3 scripts/generate-approved-build-hashes.py --kernel build/android/ikernel \
   --manifest build/kernel-android/kernel-build-config.json --output "$GEN_ABH"
-JAVA_SOURCES=$(find app/src experimental/host/java "$GEN_OUT" -name '*.java' \
+JAVA_SOURCES=$(find app/src experimental/host/java "$O/gen" "$GEN_OUT" -name '*.java' \
   ! -path 'experimental/host/java/dev/idroid/panel/ApprovedBuildHashes.java')
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $JAVA_SOURCES
 "$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
