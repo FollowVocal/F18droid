@@ -45,7 +45,10 @@ final class HeifExifInjector {
             byte[] exifItem = new byte[4 + tiff.length];
             System.arraycopy(tiff, 0, exifItem, 4, tiff.length);
             byte[] out = injectBytes(original, exifItem);
-            if (out == null) return false;
+            if (out == null) {
+                Log.w(TAG, "camera-metadata heic inject unsupported layout size=" + original.length);
+                return false;
+            }
             try (FileOutputStream fos = new FileOutputStream(file)) {
                 fos.write(out);
             }
@@ -222,7 +225,7 @@ final class HeifExifInjector {
             metaBody.write(box, 0, box.length);
         }
         if (usedGrowth != META_GROWTH) return null;
-        if (metaBody.size() != metaSize) return null;
+        if (metaBody.size() != metaSize - 8) return null;
 
         byte[] out = new byte[d.length + newMdat.length];
         System.arraycopy(d, 0, out, 0, metaStart);
