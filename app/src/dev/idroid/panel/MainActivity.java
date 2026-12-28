@@ -37,6 +37,7 @@ public final class MainActivity extends Activity {
     private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private CameraZoomBar zoomBar;
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
@@ -117,6 +118,7 @@ public final class MainActivity extends Activity {
         homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
         fpsOverlayEnabled = Ui.showIosFps(this);
         setContentView(panelContainer(panel, fpsOverlayEnabled));
+        zoomBar = new CameraZoomBar(this);
         if (hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -603,11 +605,14 @@ public final class MainActivity extends Activity {
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
 
+    CameraLink cameraLink() { return camera; }
+
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
+        if (zoomBar != null) zoomBar.setActive(resumed && !small);
         if (fpsOverlay != null) fpsOverlay.setForeground(resumed && !small, small);
         bluetooth.focus(resumed && hasWindowFocus() && !small);
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
@@ -650,6 +655,7 @@ public final class MainActivity extends Activity {
             syncFpsOverlay();
         }
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
+        if (zoomBar != null) zoomBar.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
@@ -671,6 +677,7 @@ public final class MainActivity extends Activity {
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
         if (quickActions != null) quickActions.setActive(false);
+        if (zoomBar != null) zoomBar.setActive(false);
         if (fpsOverlay != null) fpsOverlay.setForeground(false, false);
         super.onPause();
     }

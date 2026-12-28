@@ -121,7 +121,7 @@ final class CameraLink implements Closeable {
     private boolean requestingPermission; // UI thread only
     /** Android's camera went from under an open stream: open it again on the next resume. */
     private volatile boolean lost;
-    private Client activeClient;
+    private volatile Client activeClient;
     /** Camera handler only. Counts the opens and releases: a callback of an earlier one is stale. */
     private int generation;
     /** Timed retries, and hardware errors, since the last frame or resume. */
@@ -1067,6 +1067,26 @@ final class CameraLink implements Closeable {
             toClose = new ArrayList<>(zoomPeers);
         }
         for (LocalSocket zoomPeer : toClose) disconnect(zoomPeer);
+    }
+
+    /** Production UI: true while the rear Guest camera preview is live. */
+    boolean hasRearPreviewForUi() {
+        Client client = current;
+        return !closed && !paused && client != null && client == activeClient
+                && !client.front && camera != null && session != null && reader != null;
+    }
+
+    /** Production UI: last Guest-visible zoom factor for the rear camera, 1x by default. */
+    float uiZoom() {
+        Client client = current;
+        return client != null && client.userGuestZoom != null ? client.userGuestZoom : 1.0f;
+    }
+
+    /** Production UI: set the rear zoom through the same path as the Guest zoom socket. */
+    void setUiZoom(float guestZoom) {
+        if (!Float.isFinite(guestZoom) || guestZoom <= 0f) return;
+        diag("camera-zoom ui command zoom=" + guestZoom);
+        setZoomRatio(guestZoom, currentZoomEpoch);
     }
 
     private void setZoomRatio(float targetZoom, long peerEpoch) {
