@@ -40,27 +40,12 @@ static double wideFactor(id self, SEL cmd, NSInteger position) {
 }
 
 static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
-static const char *shortStack(void) {
-  static __thread char buf[1024];
-  NSArray *frames = [NSThread callStackSymbols];
-  NSUInteger limit = frames.count < 10 ? frames.count : 10;
-  size_t used = 0;
-  for (NSUInteger i = 0; i < limit && used + 4 < sizeof(buf); ++i) {
-    const char *s = [frames[i] UTF8String];
-    int n = snprintf(buf + used, sizeof(buf) - used, "%s | ", s);
-    if (n < 0) break;
-    used += (size_t)n;
-    if (used >= sizeof(buf)) { used = sizeof(buf) - 1; break; }
-  }
-  buf[used] = 0;
-  return buf;
-}
-
 static double probeWideFactor(id self, SEL cmd, NSInteger position) {
   double factor = originalFactor(self, cmd, position);
-  cameraZoomLog("superWideToWide position=%ld raw=%.3f stack=%s",
-                (long)position, factor, shortStack());
-  return factor;
+  double adjusted = wideFactor(self, cmd, position);
+  cameraZoomLog("superWideToWide position=%ld raw=%.3f adjusted=%.3f",
+                (long)position, factor, adjusted);
+  return adjusted;
 }
 
 static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -634,7 +619,7 @@ static BOOL hookedIsRampingVideoZoom(id self, SEL cmd) {
 
 static void hookedSetVideoZoomFactor(id self, SEL cmd, double factor) {
   if (isRearDevice(self)) {
-    cameraZoomLog("setVideoZoomFactor factor=%.3f stack=%s", factor, shortStack());
+    cameraZoomLog("setVideoZoomFactor factor=%.3f", factor);
     pthread_mutex_lock(&rampLock);
     uint64_t opGen = ++activeOpGen;
     pthread_mutex_unlock(&rampLock);

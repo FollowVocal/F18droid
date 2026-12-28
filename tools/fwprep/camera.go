@@ -164,8 +164,17 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 	seen := map[string]bool{}
 	// The back camera's preset names, which the ultra wide device takes where it has none.
 	backPresets := map[string]any{}
+	// D93's original profile advertises logical zoom through the "Back Dual Wide Camera"
+	// virtual device (its synchronizedStreamsClientBaseZoomFactorsByPortType gives the 2x
+	// wide/superwide ratio). Keep that device as the single back camera and let CameraZoom
+	// forward its native 0.5x request to Android's logical CONTROL_ZOOM_RATIO.
+	useVirtualBack := false
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
+		if unique, _ := device["uniqueName"].(string); unique == "Back Dual Wide Camera" &&
+			device["synchronizedStreamsClientBaseZoomFactorsByPortType"] != nil {
+			useVirtualBack = true
+		}
 		if unique, _ := device["uniqueName"].(string); unique == "Back Camera" {
 			multi, _ := device["MultiStream"].(map[string]any)
 			backPresets, _ = multi["AVCaptureSessionPresets"].(map[string]any)
@@ -178,7 +187,15 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			microphone = device
 			continue
 		}
+		if useVirtualBack && unique == "Back Camera" {
+			continue
+		}
 		name := profileLensName(unique)
+		if useVirtualBack && unique == "Back Dual Wide Camera" {
+			name = "Back Camera"
+			// The virtual device is now the top-level back camera, not a constituent.
+			delete(device, "baseCaptureDeviceUniqueName")
+		}
 		lens, ok := lenses[name]
 		if !ok || seen[name] {
 			continue
