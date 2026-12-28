@@ -86,9 +86,10 @@ var d93DeviceProfile = DeviceModelProfile{
 	ChipID:          0x8140,
 	BoardID:         0x0C,
 	ModelName:       "iPhone 16 Pro",
-	ModelNumber:     "", // UNKNOWN: do not fabricate Apple factory model number
-	RegulatoryModel: "", // UNKNOWN: do not fabricate Apple regulatory model
-	RegionInfo:      "",
+	ModelNumber:       "MYLN3",
+	ModelNumberSource: "Apple regulatory model A3294 (China/HK/Macau iPhone 16 Pro); retail listing ehsy.com/product-NZX542 and JD A3294 SKUs: iPhone 16 Pro 128GB Black Titanium CN part number MYLN3CH/A; regional/color/storage part numbers vary.",
+	RegulatoryModel:   "A3294",
+	RegionInfo:        "CH/A",
 	IMEIStatus:      "unavailable: no baseband/IMEI hardware in this Guest",
 	PanelWidth:      1206,
 	PanelHeight:     2622,

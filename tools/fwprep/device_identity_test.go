@@ -109,8 +109,8 @@ func TestR1175IdentityMatrix(t *testing.T) {
 		if !d93.Enabled || d93.ChipID != 0x8140 || d93.BoardID != 0x0C {
 			t.Fatalf("D93 must be enabled with verified chip/board ids: %+v", d93)
 		}
-		if d93.ModelNumber != "" || d93.RegulatoryModel != "" || d93.RegionInfo != "" {
-			t.Fatalf("D93 unverified model/regulatory/region must stay empty: %+v", d93)
+		if d93.ModelNumberDisplay() != "MYLN3CH/A" || d93.RegulatoryModel != "A3294" || d93.RegionInfo != "CH/A" {
+			t.Fatalf("D93 verified model/regulatory/region mismatch: %+v", d93)
 		}
 		if p.identityRelPath() == d93.identityRelPath() {
 			t.Fatal("D27 and D93 identity paths must not be shared")
