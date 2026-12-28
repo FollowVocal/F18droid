@@ -49,6 +49,7 @@ final class LivePhotoCompat {
   private final ArrayDeque<byte[]> ring = new ArrayDeque<>();
   private final ArrayDeque<AudioChunk> audioRing = new ArrayDeque<>();
   private Pending pending;
+  private final ArrayDeque<Burst> bursts = new ArrayDeque<>();
   private volatile boolean liveEnabled = false;
   private volatile boolean cameraActive = false;
   private volatile boolean audioRunning = false;
@@ -63,9 +64,24 @@ final class LivePhotoCompat {
     AudioChunk(long endMs, byte[] data) { this.endMs = endMs; this.data = data; }
   }
 
+  private static final class Burst {
+    final List<byte[]> frames;
+    final int generation;
+    volatile long shutterElapsedMs;
+    volatile boolean audioStarted;
+    final CountDownLatch audioDone = new CountDownLatch(1);
+    volatile byte[] pcm;
+    Burst(List<byte[]> frames, long shutterElapsedMs, int generation) {
+      this.frames = frames;
+      this.shutterElapsedMs = shutterElapsedMs;
+      this.generation = generation;
+    }
+  }
+
   private static final class Pending {
     final byte[] jpeg;
     final int generation;
+    final Burst burst;
     final long captureTimeMillis;
     final String suffix;
     final List<byte[]> frames;
@@ -74,18 +90,16 @@ final class LivePhotoCompat {
     final int exifOrientation;
     final String model;
     final String productType;
-    final CountDownLatch audioDone = new CountDownLatch(1);
-    volatile byte[] pcm;
-    Pending(byte[] jpeg, long captureTimeMillis, String suffix, List<byte[]> pre,
-            long shutterElapsedMs, int exifOrientation, String model, String productType,
-            int generation) {
+    Pending(byte[] jpeg, long captureTimeMillis, String suffix, Burst burst,
+            int exifOrientation, String model, String productType) {
       this.jpeg = jpeg;
-      this.generation = generation;
+      this.generation = burst.generation;
+      this.burst = burst;
       this.captureTimeMillis = captureTimeMillis;
       this.suffix = suffix;
-      this.frames = pre;
-      this.preCount = pre.size();
-      this.shutterElapsedMs = shutterElapsedMs;
+      this.frames = new ArrayList<>(burst.frames);
+      this.preCount = burst.frames.size();
+      this.shutterElapsedMs = burst.shutterElapsedMs;
       this.exifOrientation = exifOrientation;
       this.model = model;
       this.productType = productType;
@@ -109,7 +123,9 @@ final class LivePhotoCompat {
     Log.i(TAG, "camera-live state enabled=" + on + " camera_active=" + cameraActive
         + " supported=" + enabled);
     if (!on) {
-      synchronized (this) { ring.clear(); pending = null; }
+      synchronized (this) {
+        ring.clear(); bursts.clear(); pending = null;
+      }
     }
     if (enabled) {
       if (on && cameraActive) startAudio();
@@ -122,7 +138,7 @@ final class LivePhotoCompat {
     synchronized (this) {
       cameraGeneration++;
       ring.clear();
-      if (!active) pending = null;
+      if (!active) { pending = null; bursts.clear(); }
     }
     cameraActive = active;
     Log.i(TAG, "camera-live session active=" + active + " generation=" + cameraGeneration
@@ -167,6 +183,56 @@ final class LivePhotoCompat {
     if (write != null) writeJob(write);
   }
 
+  /** Snapshot the pre-roll frame ring at the shutter request, before JPEG encode. */
+  synchronized void noteShutter(long requestElapsedMs) {
+    if (!enabled || !liveEnabled) return;
+    Burst burst = new Burst(new ArrayList<>(ring), requestElapsedMs, cameraGeneration);
+    ring.clear();
+    bursts.addLast(burst);
+    while (bursts.size() > 4) {
+      Burst dropped = bursts.removeFirst();
+      dropped.audioDone.countDown();
+    }
+    Log.i(TAG, "camera-live shutter-request frames=" + burst.frames.size()
+        + " audio_ring=" + audioRunning + " generation=" + burst.generation);
+  }
+
+  /** Refine the shutter timeline with Camera2 onCaptureStarted / SENSOR_TIMESTAMP. */
+  synchronized void markShutterStarted(long shutterElapsedMs) {
+    Burst burst = bursts.peekFirst();
+    if (burst == null || burst.audioStarted) return;
+    burst.shutterElapsedMs = shutterElapsedMs;
+    startBurstAudio(burst);
+  }
+
+  synchronized void cancelShutter() {
+    Burst burst = bursts.pollFirst();
+    if (burst != null) {
+      burst.audioDone.countDown();
+      Log.i(TAG, "camera-live shutter cancelled frames=" + burst.frames.size());
+    }
+  }
+
+  private void startBurstAudio(final Burst burst) {
+    if (burst.audioStarted) return;
+    burst.audioStarted = true;
+    final boolean audioReady = audioRunning;
+    new Thread(() -> {
+      try {
+        if (!audioReady) return;
+        long target = burst.shutterElapsedMs + WINDOW_MS + 120L;
+        long wait = target - SystemClock.elapsedRealtime();
+        if (wait > 0) {
+          try { Thread.sleep(wait); } catch (InterruptedException ignored) {}
+        }
+        burst.pcm = collectAudio(burst.shutterElapsedMs - WINDOW_MS,
+            burst.shutterElapsedMs + WINDOW_MS);
+      } finally {
+        burst.audioDone.countDown();
+      }
+    }, "live-photo-audio").start();
+  }
+
   /**
    * Called when a Camera2 JPEG still arrives; never blocks the capture path.
    * Returns true only when a Live pair will be produced for this shutter, so the caller
@@ -179,43 +245,30 @@ final class LivePhotoCompat {
       return false;
     }
     String suffix = suffixOf(captureId);
+    Pending next;
     synchronized (this) {
       if (pending != null) {
         Log.i(TAG, "camera-live skip pending suffix=" + suffix);
         return false;
       }
-      if (ring.size() < MIN_PRE) {
-        Log.i(TAG, "camera-live skip ring=" + ring.size() + " suffix=" + suffix);
+      Burst burst = bursts.peekFirst();
+      if (burst == null || burst.frames.size() < MIN_PRE) {
+        Log.i(TAG, "camera-live skip pre=" + (burst == null ? 0 : burst.frames.size())
+            + " suffix=" + suffix);
+        if (burst != null) bursts.pollFirst();
         return false;
       }
+      bursts.pollFirst();
+      if (!burst.audioStarted) startBurstAudio(burst);
       Device guest = Device.current(context);
-      final int generation = cameraGeneration;
-      final Pending next = new Pending(jpeg, captureTimeMillis, suffix,
-          new ArrayList<>(ring), SystemClock.elapsedRealtime(), exifOrientation,
-          VirtualCameraMetadata.model(guest), VirtualCameraMetadata.productType(guest),
-          generation);
+      next = new Pending(jpeg, captureTimeMillis, suffix, burst,
+          exifOrientation, VirtualCameraMetadata.model(guest),
+          VirtualCameraMetadata.productType(guest));
       pending = next;
-      ring.clear();
-      final boolean audioReady = audioRunning;
-      new Thread(() -> {
-        try {
-          if (!audioReady) return;
-          // wait until the post-roll window has fully elapsed in the shared real clock
-          long target = next.shutterElapsedMs + WINDOW_MS + 120L;
-          long wait = target - SystemClock.elapsedRealtime();
-          if (wait > 0) {
-            try { Thread.sleep(wait); } catch (InterruptedException ignored) {}
-          }
-          next.pcm = collectAudio(next.shutterElapsedMs - WINDOW_MS,
-              next.shutterElapsedMs + WINDOW_MS);
-        } finally {
-          next.audioDone.countDown();
-        }
-      }, "live-photo-audio").start();
     }
-    Log.i(TAG, "camera-live trigger suffix=" + suffix + " pre=" + ring.size()
+    Log.i(TAG, "camera-live trigger suffix=" + suffix + " pre=" + next.preCount
         + " window_ms=" + (2 * WINDOW_MS) + " audio_ring=" + audioRunning
-        + " orientation=" + exifOrientation);
+        + " orientation=" + exifOrientation + " shutter_ms=" + next.burst.shutterElapsedMs);
     return true;
   }
 
@@ -354,7 +407,7 @@ final class LivePhotoCompat {
       File metaTmp = new File(inbox, "." + base + ".meta.tmp");
       File metaDst = new File(inbox, base + ".meta");
       try {
-        try { job.audioDone.await(2400, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+        try { job.burst.audioDone.await(2400, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
         try (FileOutputStream out = new FileOutputStream(rawTmp)) {
           // Header v2 (28 bytes): legacy 24-byte header + EXIF orientation of the paired JPEG.
           ByteBuffer header = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN);
@@ -371,7 +424,7 @@ final class LivePhotoCompat {
               + "\norientation=" + job.exifOrientation + "\n";
           out.write(meta.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
-        byte[] pcm = job.pcm;
+        byte[] pcm = job.burst.pcm;
         if (pcm != null && pcm.length > 0) {
           try (FileOutputStream out = new FileOutputStream(pcmTmp)) { out.write(pcm); }
         }

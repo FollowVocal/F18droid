@@ -1882,7 +1882,20 @@ final class CameraLink implements Closeable {
             diag("camera-jpeg lifecycle state=CAPTURE_REQUESTED request=shot-" + requestSeq
                     + " flash=" + flashMode + " ae=" + lastAeState
                     + " jpeg=" + stillReaderIsJpeg + " pendingStill=" + client.pendingStillShots.size());
+            livePhotos.noteShutter(SystemClock.elapsedRealtime());
             session.capture(shot, new CameraCaptureSession.CaptureCallback() {
+                @Override public void onCaptureStarted(CameraCaptureSession s, CaptureRequest req,
+                                                       long timestamp, long frameNumber) {
+                    Integer source = cameraInfo == null ? null
+                            : cameraInfo.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+                    long elapsedMs = (source != null
+                            && source == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+                            ? timestamp / 1_000_000L : SystemClock.elapsedRealtime();
+                    livePhotos.markShutterStarted(elapsedMs);
+                    diag("camera-live shutter-start request=shot-" + requestSeq
+                            + " sensorTimestamp=" + timestamp + " elapsedMs=" + elapsedMs
+                            + " source=" + source);
+                }
                 @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest req,
                                                          TotalCaptureResult result) {
                     if (finishFlash && s == session && s == activeSession)
@@ -1900,6 +1913,7 @@ final class CameraLink implements Closeable {
                                                       CaptureFailure failure) {
                     diag("camera-jpeg lifecycle state=CAPTURE_FAILED request=shot-" + requestSeq
                             + " reason=camera2_capture_failed");
+                    livePhotos.cancelShutter();
                     if (finishFlash) finishFlashCapture(client);
                     // A single failed still must not cut the stream or the live preview.
                     if (client.inFlightJpegStills == 0 && client == activeClient && current == client
@@ -1909,6 +1923,7 @@ final class CameraLink implements Closeable {
                 }
             }, handler);
         } catch (CameraAccessException | IllegalStateException e) {
+            livePhotos.cancelShutter();
             activeFlashCaptureMode = 0;
             waitingForAePrecapture = false;
             lose();
