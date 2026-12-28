@@ -599,7 +599,7 @@ public final class MainActivity extends Activity {
 
     private void openCameraLink() {
         if (camera != null) return;
-        try { camera = new CameraLink(this); }
+        try { camera = new CameraLink(this, panel); }
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
 

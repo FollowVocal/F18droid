@@ -31,6 +31,7 @@ final class LivePhotoCompat {
   private final boolean enabled;
   private final ArrayDeque<byte[]> ring = new ArrayDeque<>();
   private Pending pending;
+  private volatile boolean liveEnabled = true;
 
 
   private static final class Pending {
@@ -56,6 +57,9 @@ final class LivePhotoCompat {
 
   boolean isEnabled() { return enabled; }
 
+  /** Updated from the Guest Camera UI glyph sampled when the shutter byte arrives. */
+  void setLiveEnabled(boolean on) { liveEnabled = on; }
+
   /** Called on the Camera handler thread for every preview frame. */
   void offerPreview(byte[] frame, int payloadOffset, int srcW, int srcH) {
     if (!enabled || frame == null || srcW <= 0 || srcH <= 0) return;
@@ -66,7 +70,8 @@ final class LivePhotoCompat {
       if (pending != null) {
         pending.frames.add(small);
         if (pending.frames.size() >= PRE + POST) {
-          write = pending;
+          write = liveEnabled ? pending : null;
+          if (!liveEnabled) Log.i(TAG, "camera-live skip guest_toggle=off");
           pending = null;
         }
       } else {
