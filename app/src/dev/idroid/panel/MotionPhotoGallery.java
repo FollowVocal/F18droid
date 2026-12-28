@@ -124,7 +124,13 @@ final class MotionPhotoGallery {
                 mime = "video/quicktime";
             }
             long presentationUs = info.durationMs > 0 ? info.durationMs * 1000L / 2L : 1_500_000L;
-            byte[] motion = buildMotionPhotoJpeg(jpeg, video, mime, presentationUs);
+            Device guest = Device.current(app);
+            long stillMillis = info.creationTimeMs > 0 ? info.creationTimeMs : jpg.lastModified();
+            int stillOrientation = CameraGallery.exifOrientation(jpeg);
+            int[] stillDims = CameraGallery.jpegDimensions(jpeg);
+            byte[] normalizedJpeg = CameraGallery.applyGuestDeviceMetadata(app, jpeg, guest.name,
+                    guest.version, stillMillis, stillOrientation, stillDims[0], stillDims[1]);
+            byte[] motion = buildMotionPhotoJpeg(normalizedJpeg, video, mime, presentationUs);
             if (motion == null) {
                 Log.w(TAG, "skip pair build failed stem=" + stem(jpg.getName()));
                 return;
@@ -143,7 +149,8 @@ final class MotionPhotoGallery {
                     + " jpeg=" + jpeg.length + " video=" + video.length + " mime=" + mime
                     + " sourceMov=" + info.mimeType + " rotation=" + info.rotationDegrees
                     + " durationMs=" + info.durationMs
-                    + " presentationUs=" + presentationUs + " bytes=" + motion.length);
+                    + " presentationUs=" + presentationUs + " bytes=" + motion.length
+                    + " virtual_exif=" + (normalizedJpeg != jpeg ? "rewritten" : "unchanged"));
         } catch (Exception e) {
             Log.w(TAG, "motion sync failed stem=" + stem(jpg.getName()) + " err=" + e);
         } finally {

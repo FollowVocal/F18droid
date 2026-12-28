@@ -19,6 +19,7 @@ import android.view.Display;
 import android.util.DisplayMetrics;
 import android.util.Size;
 import android.util.SizeF;
+import android.media.ExifInterface;
 import android.media.Image;
 import android.media.ImageReader;
 import android.net.LocalServerSocket;
@@ -1579,6 +1580,8 @@ final class CameraLink implements Closeable {
                     + " error=" + r.error + " elapsed_ms=" + elapsed);
             return;
         }
+        boolean tagged = CameraGallery.applyFileDeviceMetadata(tmp, Device.current(activity),
+                captureTimeMillis, ExifInterface.ORIENTATION_NORMAL, "heic");
         if (!tmp.renameTo(dst)) {
             tmp.delete();
             diag("camera-heif rename failed captureId=" + captureId + " path=" + dst);
@@ -1586,7 +1589,8 @@ final class CameraLink implements Closeable {
         }
         diag("camera-heif exported captureId=" + captureId + " path=" + dst
                 + " bytes=" + r.bytes + " size=" + encW + "x" + encH + " exif=" + exifOrientation
-                + " rotate=" + degrees + " elapsed_ms=" + elapsed);
+                + " rotate=" + degrees + " virtual_exif=" + (tagged ? "ok" : "failed")
+                + " elapsed_ms=" + elapsed);
     }
 
     private void mirrorToGallery(byte[] jpeg, long timestampNs, int rotation, String captureId,
