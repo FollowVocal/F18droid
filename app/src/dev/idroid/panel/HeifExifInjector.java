@@ -179,15 +179,13 @@ final class HeifExifInjector {
         newItemId += 1;
         if (newItemId > 0xFFFF) return null;
 
-        int freeIndex = -1;
-        for (int i = 0; i < children.size(); i++) {
-            int off = children.get(i)[0], size = children.get(i)[1];
-            if (fourcc(d, off + 4) == fourcc("free") && size >= META_GROWTH + 8) {
-                freeIndex = i;
-                break;
-            }
-        }
-        if (freeIndex < 0) return null;
+        // MediaMuxer places a top-level free box directly after meta. Consume META_GROWTH bytes
+        // from that box so the original mdat stays at the same absolute file offset and every
+        // existing iloc extent offset remains valid.
+        if (metaEnd + 8 > d.length) return null;
+        int freeSize = (int) u32(d, metaEnd);
+        if (freeSize < META_GROWTH + 8 || metaEnd + freeSize > d.length
+                || fourcc(d, metaEnd + 4) != fourcc("free")) return null;
 
         byte[] newMdat = new byte[8 + exifItem.length];
         putU32(newMdat, 0, newMdat.length);
@@ -212,12 +210,6 @@ final class HeifExifInjector {
             } else if (type == fourcc("iref")) {
                 box = growIref(d, off, size, primaryId, newItemId);
                 usedGrowth += box.length - size;
-            } else if (i == freeIndex) {
-                int shrunk = size - (META_GROWTH);
-                box = new byte[shrunk];
-                putU32(box, 0, shrunk);
-                box[4] = 'f'; box[5] = 'r'; box[6] = 'e'; box[7] = 'e';
-                if (shrunk > 8) System.arraycopy(d, off + 8, box, 8, shrunk - 8);
             } else {
                 box = new byte[size];
                 System.arraycopy(d, off, box, 0, size);
@@ -225,18 +217,27 @@ final class HeifExifInjector {
             metaBody.write(box, 0, box.length);
         }
         if (usedGrowth != META_GROWTH) return null;
-        if (metaBody.size() != metaSize - 8) return null;
+        if (metaBody.size() != metaSize - 8 + META_GROWTH) return null;
 
+        int newMetaSize = metaSize + META_GROWTH;
+        int newFreeSize = freeSize - META_GROWTH;
         byte[] out = new byte[d.length + newMdat.length];
         System.arraycopy(d, 0, out, 0, metaStart);
         byte[] metaHeader = new byte[8];
-        putU32(metaHeader, 0, metaSize);
+        putU32(metaHeader, 0, newMetaSize);
         metaHeader[4] = 'm'; metaHeader[5] = 'e'; metaHeader[6] = 't'; metaHeader[7] = 'a';
         System.arraycopy(metaHeader, 0, out, metaStart, 8);
         byte[] body = metaBody.toByteArray();
         System.arraycopy(body, 0, out, metaStart + 8, body.length);
-        System.arraycopy(d, metaStart + metaSize, out, metaStart + metaSize,
-                d.length - (metaStart + metaSize));
+        int newFreeStart = metaStart + newMetaSize;
+        putU32(out, newFreeStart, newFreeSize);
+        out[newFreeStart + 4] = 'f'; out[newFreeStart + 5] = 'r';
+        out[newFreeStart + 6] = 'e'; out[newFreeStart + 7] = 'e';
+        if (newFreeSize > 8) {
+            System.arraycopy(d, metaEnd + 8, out, newFreeStart + 8, newFreeSize - 8);
+        }
+        int tailStart = metaEnd + freeSize;
+        System.arraycopy(d, tailStart, out, tailStart, d.length - tailStart);
         System.arraycopy(newMdat, 0, out, d.length, newMdat.length);
         return out;
     }
