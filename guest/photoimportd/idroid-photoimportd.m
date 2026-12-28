@@ -189,10 +189,12 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
   if (![writer startWriting]) { [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; return nil; }
   [writer startSessionAtSourceTime:kCMTimeZero];
   int appended = 0;
+  const char *why = "ok";
   for (int i = 0; i < count; i++) {
-    if (!waitUntil(^BOOL{ return in.readyForMoreMediaData; }, 3.0)) break;
+    if (!waitUntil(^BOOL{ return in.readyForMoreMediaData; }, 5.0)) { why = "input_not_ready"; break; }
     CVPixelBufferRef pb = NULL;
-    if (CVPixelBufferPoolCreatePixelBuffer(NULL, ad.pixelBufferPool, &pb) != kCVReturnSuccess || !pb) break;
+    CVReturn cvr = CVPixelBufferPoolCreatePixelBuffer(NULL, ad.pixelBufferPool, &pb);
+    if (cvr != kCVReturnSuccess || !pb) { why = "pixel_buffer_pool"; break; }
     CVPixelBufferLockBaseAddress(pb, 0);
     uint8_t *dst = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
     size_t stride = CVPixelBufferGetBytesPerRow(pb);
@@ -218,6 +220,7 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     CVPixelBufferUnlockBaseAddress(pb, 0);
     if (![ad appendPixelBuffer:pb withPresentationTime:CMTimeMake(i, fps)]) {
       CVPixelBufferRelease(pb);
+      why = "append_failed";
       break;
     }
     CVPixelBufferRelease(pb);
@@ -254,8 +257,8 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     return nil;
   }
-  appendStatus([NSString stringWithFormat:@"%@ live-movie ok frames=%d appended=%d still_frame=%d meta=%s audio=%s pcm=%lu bytes=%@",
-                timestamp(), count, appended, pre, metaIn ? "yes" : "no", audioOk ? "aac" : "none",
+  appendStatus([NSString stringWithFormat:@"%@ live-movie ok frames=%d appended=%d stop=%s still_frame=%d meta=%s audio=%s pcm=%lu bytes=%@",
+                timestamp(), count, appended, why, pre, metaIn ? "yes" : "no", audioOk ? "aac" : "none",
                 (unsigned long)pcm.length, size]);
   return path;
 }
@@ -306,7 +309,7 @@ static void importLive(NSString *rawName, NSString *jpgName) {
   uint32_t magic = rd32(h), w = rd32(h + 4), ht = rd32(h + 8), fps = rd32(h + 12), count = rd32(h + 16);
   int pre = (int)rd32(h + 20);
   if (pre < 0 || pre >= (int)count) pre = (int)count / 2;
-  if (magic != 0x4556494c || w != 640 || ht != 480 || fps != 30 || count < 6 || count > 120) {
+  if (magic != 0x4556494c || w != 480 || ht != 360 || fps != 24 || count < 6 || count > 120) {
     appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=bad_header", timestamp(), rawName]);
     importing = NO;
     return;

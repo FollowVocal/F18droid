@@ -50,22 +50,27 @@ final class MotionPhotoGallery {
     static void pollOnce(Context context, File dcimDir) {
         if (context == null || dcimDir == null || !dcimDir.isDirectory()) return;
         if (!CameraVideoGallery.isSyncEnabled(context)) return;
-        File[] entries = dcimDir.listFiles();
+        pollDir(context, dcimDir, 0);
+    }
+
+    private static void pollDir(Context context, File dir, int depth) {
+        if (depth > 3) return;
+        File[] entries = dir.listFiles();
         if (entries == null) return;
         Map<String, File> jpgs = new HashMap<>();
+        java.util.List<File> movs = new java.util.ArrayList<>();
+        java.util.List<File> subdirs = new java.util.ArrayList<>();
         for (File f : entries) {
-            if (!f.isFile()) continue;
+            if (f.isDirectory()) { subdirs.add(f); continue; }
             String n = f.getName().toLowerCase(Locale.US);
-            if (n.endsWith(".jpg") || n.endsWith(".jpeg")) {
-                jpgs.put(stem(f.getName()), f);
-            }
+            if (n.endsWith(".jpg") || n.endsWith(".jpeg")) jpgs.put(stem(f.getName()), f);
+            else if (n.endsWith(".mov")) movs.add(f);
         }
-        for (File mov : entries) {
-            if (!mov.isFile() || !mov.getName().toLowerCase(Locale.US).endsWith(".mov")) continue;
+        for (File mov : movs) {
             File jpg = jpgs.get(stem(mov.getName()));
-            if (jpg == null) continue;
-            syncPair(context, jpg, mov);
+            if (jpg != null) syncPair(context, jpg, mov);
         }
+        for (File d : subdirs) pollDir(context, d, depth + 1);
     }
 
     static boolean hasPairedJpeg(File mov) {
@@ -289,9 +294,7 @@ final class MotionPhotoGallery {
 
     private static String insertImage(Context context, String displayName, byte[] data, long dateTaken) {
         ContentResolver resolver = context.getContentResolver();
-        Uri collection = Build.VERSION.SDK_INT >= 29
-                ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        Uri collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
         ContentValues v = new ContentValues();
         v.put(MediaStore.Images.Media.DISPLAY_NAME, displayName);
         v.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");

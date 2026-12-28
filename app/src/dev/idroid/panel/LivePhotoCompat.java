@@ -33,9 +33,9 @@ import java.util.concurrent.TimeUnit;
  */
 final class LivePhotoCompat {
   private static final String TAG = "iDroidCamera";
-  static final int OUT_W = 640, OUT_H = 480, FPS = 30;
-  static final int PRE = 45, POST = 45;            // 1.5 s before + 1.5 s after shutter
-  static final int MIN_PRE = 15;                   // fall back to a still if preview just started
+  static final int OUT_W = 480, OUT_H = 360, FPS = 24;
+  static final int PRE = 36, POST = 36;            // 1.5 s before + 1.5 s after shutter @ 24 fps
+  static final int MIN_PRE = 12;                   // fall back to a still if preview just started
   static final int WINDOW_MS = 1500;
   private static final int FRAME_BYTES = OUT_W * OUT_H * 3 / 2;
   private static final int MAGIC = 0x4556494c; // 'LIVE'
