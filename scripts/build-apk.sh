@@ -156,6 +156,15 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns b
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+# VideoToolbox system encoder plug-in, installed by GuestFiles into System/Library/VideoEncoders.
+if [ -f build/camera/H264H7.videoencoder ]; then
+  mkdir -p "$O/assets/airplay"
+  cp build/camera/H264H7.videoencoder "$O/assets/airplay/"
+  (cd "$O" && zip -q -r base.apk assets/airplay)
+else
+  echo "build-apk.sh: no build/camera/H264H7.videoencoder: generic video encoding unavailable"
+fi
+
 if [ -d build/guest-installer/share ]; then
   mkdir -p "$O/assets/share"
   cp -R build/guest-installer/share/Payload "$O/assets/share/"

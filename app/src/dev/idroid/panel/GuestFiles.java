@@ -40,6 +40,7 @@ final class GuestFiles {
         MicLink.prepare(c, root.getParentFile());
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        copy(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root);

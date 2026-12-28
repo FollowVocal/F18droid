@@ -265,6 +265,7 @@ def verify_apk(out: Path, *, bt: Path, code: int, vn: str, logs_dir: Path,
             "assets/gpu/reims-graphics.bundle/reims-graphics",
             "assets/gpu/reims-graphics.bundle/Info.plist",
             "assets/camera/H13ISP.mediacapture",
+            "assets/airplay/H264H7.videoencoder",
             "assets/audio/iDroidAudio.driver/iDroidAudio",
             "assets/daemons/idroid-installd", "assets/daemons/idroid-dns",
             "assets/daemons/idroid-camera-zoom.dylib", "assets/daemons/idroid-h13isp.dylib",
@@ -323,7 +324,7 @@ def classify_origin(path: str, prebuilt_by_apk: dict) -> str:
     if path == "assets/LICENSE":
         return "repo-license"
     if path in ("assets/camera/H13ISP.mediacapture", "assets/daemons/idroid-h13isp.dylib",
-                "assets/daemons/idroid-camera-zoom.dylib"):
+                "assets/daemons/idroid-camera-zoom.dylib", "assets/airplay/H264H7.videoencoder"):
         return "rebuilt-camera-current-source"
     return "unknown"
 

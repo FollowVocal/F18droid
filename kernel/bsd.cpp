@@ -250,6 +250,13 @@ Sys open_camera(int flags, uint8_t stream) {
   return open_camera_bridge(flags, stream);
 }
 
+// Generic VideoToolbox encoders exposed by H264H7.videoencoder. Any Guest process may hold
+// these: they only encode pixel buffers the caller supplies (no camera capture capability).
+Sys open_video_encoder(int flags, uint8_t stream) {
+  if ((flags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+  return open_camera_bridge(flags, stream);
+}
+
 // Rear zoom channel opened by guest CameraZoom.m in Camera.app (or cameracaptured).
 Sys open_camera_zoom(int flags) {
   bool allowed = !strcmp(g_exe_path, "/usr/libexec/cameracaptured") ||
@@ -394,7 +401,8 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     return open_avc_bridge(lflags | O_CLOEXEC, codec);
   }
-  if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
+  if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_video_encoder(lflags, 8);
+  if (!strcmp(host_path, "/dev/idroid-screen-encoder")) return open_video_encoder(lflags, 9);
   if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);

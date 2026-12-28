@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -49,6 +50,7 @@ final class VideoEncoderLink {
     private byte[] encoded = new byte[65536];
     private final LinkedBlockingQueue<Long> queued = new LinkedBlockingQueue<>();
     private final int rate;
+    private int minBits, maxBits;
     private volatile Throwable writerFailure;
     private volatile boolean eosDrained;
 
@@ -129,7 +131,7 @@ final class VideoEncoderLink {
         VideoEncoderLink link = null;
         try {
             link = new VideoEncoderLink(codec, codecName, w, h, rate);
-            frames = link.record(socket, in, out);
+            frames = link.record(socket, in, out, false);
         } catch (IOException e) {
             // Mid-session input/output failure: contained here with full stack; the
             // codec is still released exactly once below. Pre-session socket setup
@@ -148,6 +150,119 @@ final class VideoEncoderLink {
             Log.i(TAG, "camera-avc release codec=" + codecName + " frames=" + frames
                     + " released=" + (link == null || link.isReleased()));
         }
+    }
+
+    /**
+     * Screen/HEVC protocol (mode 9), used by the generic H264H7.videoencoder plug-in for HEIF
+     * and HEVC. Wire format matches guest/camera/encoder.m: host writes a ready int, then the
+     * guest sends width/height/rate/bitrate, receives VPS/SPS/PPS, and then sends
+     * [sync][new bitrate][NV12] per frame.
+     */
+    static void serveHevc(LocalSocket socket) throws IOException {
+        if (Build.VERSION.SDK_INT < 29) return;
+        DataInputStream in = new DataInputStream(new LocalSocketInput(socket.getInputStream()));
+        DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+        String mime = MediaFormat.MIMETYPE_VIDEO_HEVC;
+        MediaCodecInfo[] infos;
+        try {
+            infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Hardware " + mime + " unavailable", e);
+            return;
+        }
+        boolean any = false;
+        for (MediaCodecInfo entry : infos) {
+            try {
+                if (isHardware(entry, mime)) { any = true; break; }
+            } catch (RuntimeException ignored) { }
+        }
+        if (!any) {
+            Log.w(TAG, "camera-hevc no hardware encoder mime=" + mime);
+            return;
+        }
+        out.writeInt(1);
+        out.flush();
+        int w, h, rate, bits;
+        try {
+            w = in.readInt(); h = in.readInt(); rate = in.readInt(); bits = in.readInt();
+        } catch (EOFException e) {
+            return;
+        }
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || ((w | h) & 1) != 0) return;
+        if (rate < 1 || rate > 120) rate = 30;
+        if (bits <= 0) bits = w * h * 4;
+        MediaCodec codec = null;
+        String codecName = null;
+        int chosenBits = bits;
+        for (MediaCodecInfo entry : infos) {
+            MediaCodec candidate = null;
+            String candidateName = null;
+            try {
+                if (!isHardware(entry, mime)) continue;
+                MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(mime);
+                MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+                if (video != null && !video.isSizeSupported(w, h)) continue;
+                int cMin = 0, cMax = 0;
+                if (video != null) {
+                    android.util.Range<Integer> range = video.getBitrateRange();
+                    if (range != null) { cMin = range.getLower(); cMax = range.getUpper(); }
+                }
+                int candidateBits = clampBitrate(bits, cMin, cMax);
+                MediaFormat format = makeHevcFormat(mime, w, h, rate, candidateBits, caps);
+                if (!caps.isFormatSupported(format)) continue;
+                candidate = MediaCodec.createByCodecName(entry.getName());
+                candidateName = candidate.getName();
+                candidate.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                candidate.start();
+                codec = candidate;
+                codecName = candidateName;
+                chosenBits = candidateBits;
+                candidate = null;
+                Log.i(TAG, "camera-hevc negotiate codec=" + codecName + " size=" + w + "x" + h
+                        + " rate=" + rate + " bitrate=" + candidateBits + " requested=" + bits);
+                break;
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "Hardware " + entry.getName() + " HEVC unavailable", e);
+                if (candidate != null) releaseOnce(candidate, candidateName);
+            }
+        }
+        if (codec == null) {
+            Log.w(TAG, "camera-hevc negotiate failed size=" + w + "x" + h);
+            return;
+        }
+        int frames = 0;
+        VideoEncoderLink link = null;
+        try {
+            link = new VideoEncoderLink(codec, codecName, w, h, rate);
+            link.minBits = 0;
+            link.maxBits = Math.max(chosenBits, bits);
+            frames = link.record(socket, in, out, true);
+        } catch (IOException e) {
+            Log.w(TAG, "camera-hevc io failed codec=" + codecName, e);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "camera-hevc failed codec=" + codecName, e);
+        } finally {
+            if (link != null) link.release();
+            else releaseOnce(codec, codecName);
+            Log.i(TAG, "camera-hevc release codec=" + codecName + " frames=" + frames
+                    + " released=" + (link == null || link.isReleased()));
+        }
+    }
+
+    private static MediaFormat makeHevcFormat(String mime, int w, int h, int rate, int bits,
+                                              MediaCodecInfo.CodecCapabilities caps) {
+        MediaFormat format = makeFormat(mime, w, h, rate, bits);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+        try {
+            MediaCodecInfo.EncoderCapabilities ec = caps.getEncoderCapabilities();
+            if (ec != null && ec.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
+                format.setInteger(MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+            }
+        } catch (RuntimeException ignored) { }
+        return format;
     }
 
     private static void releaseOnce(MediaCodec codec, String cachedName) {
@@ -249,7 +364,8 @@ final class VideoEncoderLink {
         }
     }
 
-    private int record(LocalSocket socket, DataInputStream in, DataOutputStream out) throws IOException {
+    private int record(LocalSocket socket, DataInputStream in, DataOutputStream out,
+                       boolean screen) throws IOException {
         // Admit only a codec that actually returns a frame without looking ahead.
         // The guest can still select its software encoder until it receives SPS/PPS.
         Arrays.fill(pixels, 0, width * height, (byte) 16);
@@ -262,24 +378,30 @@ final class VideoEncoderLink {
             throw e;
         }
         MediaFormat output = codec.getOutputFormat();
-        byte[][] sets = encoderParameterSets(output.getByteBuffer("csd-0"), output.getByteBuffer("csd-1"));
+        byte[][] sets = screen ? hevcParameterSets(output)
+                : encoderParameterSets(output.getByteBuffer("csd-0"), output.getByteBuffer("csd-1"));
         for (byte[] set : sets) out.writeInt(set.length);
         for (byte[] set : sets) out.write(set);
-        Log.i(TAG, "camera-avc parameter-sets codec=" + codecName + " count=" + sets.length
-                + (sets.length > 0 ? " sps=" + sets[0].length : "")
-                + (sets.length > 1 ? " pps=" + sets[1].length : ""));
+        Log.i(TAG, (screen ? "camera-hevc parameter-sets" : "camera-avc parameter-sets")
+                + " codec=" + codecName + " count=" + sets.length
+                + (sets.length > 0 ? " p0=" + sets[0].length : "")
+                + (sets.length > 1 ? " p1=" + sets[1].length : "")
+                + (sets.length > 2 ? " p2=" + sets[2].length : ""));
         socket.setSoTimeout(0);
-        Log.i(TAG, codecName + " ready " + width + "x" + height);
+        Log.i(TAG, codecName + " ready " + width + "x" + height + (screen ? " (HEVC)" : ""));
         // Let the next input reach MediaCodec while the previous frame is encoding.
-        Thread writer = new Thread(() -> drain(socket, out), "video-encoder");
+        Thread writer = new Thread(() -> drain(socket, out, screen), "video-encoder");
         writer.start();
         int frames = 0;
         boolean inputEnded = false;
         try {
             int request;
             while ((request = in.read()) >= 0) {
+                int bits = screen ? in.readInt() : 0;
                 Bundle change = new Bundle();
                 if (frames == 0 || request != 0) change.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                if (bits > 0) change.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,
+                        clampBitrate(bits, minBits, maxBits));
                 if (!change.isEmpty()) codec.setParameters(change);
                 in.readFully(pixels);
                 long pts = ++frames * 1000000L / rate;
@@ -287,7 +409,7 @@ final class VideoEncoderLink {
                 queued.add(pts);
             }
             inputEnded = true;
-            Log.i(TAG, "camera-avc input-eos frames=" + frames);
+            Log.i(TAG, (screen ? "camera-hevc" : "camera-avc") + " input-eos frames=" + frames);
         } catch (IOException | RuntimeException e) {
             markFailed();
             Log.w(TAG, "camera-avc input failed codec=" + codecName + " frames=" + frames, e);
@@ -320,13 +442,14 @@ final class VideoEncoderLink {
         return frames;
     }
 
-    private void drain(LocalSocket socket, DataOutputStream out) {
+    private void drain(LocalSocket socket, DataOutputStream out, boolean screen) {
         int frames = 0;
+        final String kind = screen ? "camera-hevc" : "camera-avc";
         try {
             while (true) {
                 Long next = queued.take();
                 if (next == EOS_MARK) {
-                    eosDrained = drainEos(out);
+                    eosDrained = drainEos(out, kind);
                     break;
                 }
                 long pts = next;
@@ -335,13 +458,13 @@ final class VideoEncoderLink {
                 if (frames == 0 && !key) throw new IOException("The stream needs an IDR");
                 frames++;
                 if (key && (frames == 1 || frames % 30 == 0)) {
-                    Log.i(TAG, "camera-avc keyframe codec=" + codecName + " frame=" + frames + " bytes=" + info.size
+                    Log.i(TAG, kind + " keyframe codec=" + codecName + " frame=" + frames + " bytes=" + info.size
                             + " ptsUs=" + info.presentationTimeUs);
                 }
                 out.writeInt(key ? info.size : -info.size);
                 out.write(encoded, 0, info.size);
                 if (frames % 30 == 0) {
-                    Log.i(TAG, "camera-avc output codec=" + codecName + " frame=" + frames + " key=" + key
+                    Log.i(TAG, kind + " output codec=" + codecName + " frame=" + frames + " key=" + key
                             + " bytes=" + info.size + " ptsUs=" + info.presentationTimeUs);
                 }
             }
@@ -350,17 +473,17 @@ final class VideoEncoderLink {
             writerFailure = done;
         } catch (IOException | RuntimeException e) {
             writerFailure = e;
-            Log.w(TAG, "camera-avc output failed codec=" + codecName + " frames=" + frames, e);
+            Log.w(TAG, kind + " output failed codec=" + codecName + " frames=" + frames, e);
             try { socket.shutdownInput(); } catch (IOException ignored) {}
         } finally {
             // No codec.getName() here: the codec may already be releasing in another path.
-            Log.i(TAG, "camera-avc encoded codec=" + codecName + " frames=" + frames
+            Log.i(TAG, kind + " encoded codec=" + codecName + " frames=" + frames
                     + " eos_drained=" + eosDrained);
         }
     }
 
     /** Drain remaining codec output up to and including the EOS output buffer. */
-    private boolean drainEos(DataOutputStream out) {
+    private boolean drainEos(DataOutputStream out, String kind) {
         long deadline = System.nanoTime() + EOS_DRAIN_TIMEOUT_NS;
         int extra = 0;
         while (System.nanoTime() < deadline) {
@@ -368,7 +491,7 @@ final class VideoEncoderLink {
             try {
                 index = codec.dequeueOutputBuffer(info, 50_000);
             } catch (RuntimeException e) {
-                Log.w(TAG, "camera-avc eos dequeue failed codec=" + codecName, e);
+                Log.w(TAG, kind + " eos dequeue failed codec=" + codecName, e);
                 return false;
             }
             if (index == MediaCodec.INFO_TRY_AGAIN_LATER) continue;
@@ -385,20 +508,20 @@ final class VideoEncoderLink {
                         out.writeInt(key ? info.size : -info.size);
                         out.write(encoded, 0, info.size);
                     } catch (IOException e) {
-                        Log.w(TAG, "camera-avc eos tail write failed codec=" + codecName, e);
+                        Log.w(TAG, kind + " eos tail write failed codec=" + codecName, e);
                     }
                     extra++;
                 }
             } finally {
                 try { codec.releaseOutputBuffer(index, false); }
-                catch (RuntimeException e) { Log.w(TAG, "camera-avc eos release-output failed codec=" + codecName, e); }
+                catch (RuntimeException e) { Log.w(TAG, kind + " eos release-output failed codec=" + codecName, e); }
             }
             if (eos) {
-                Log.i(TAG, "camera-avc eos-drained codec=" + codecName + " extra=" + extra);
+                Log.i(TAG, kind + " eos-drained codec=" + codecName + " extra=" + extra);
                 return true;
             }
         }
-        Log.w(TAG, "camera-avc eos-drain timeout codec=" + codecName);
+        Log.w(TAG, kind + " eos-drain timeout codec=" + codecName);
         return false;
     }
 
@@ -474,5 +597,48 @@ final class VideoEncoderLink {
         data.get(result);
         if (pos == end) data.position(end);  // discard trailing padding at the end of the buffer
         return result;
+    }
+
+    /** HEVC VPS, SPS and PPS from MediaCodec output format (csd-0..2, Annex B). */
+    private static byte[][] hevcParameterSets(MediaFormat output) throws IOException {
+        ByteArrayOutputStream joined = new ByteArrayOutputStream();
+        boolean any = false;
+        for (int i = 0; i < 3; i++) {
+            ByteBuffer buf = output.getByteBuffer("csd-" + i);
+            if (buf == null || !buf.hasRemaining()) continue;
+            ByteBuffer dup = buf.duplicate();
+            byte[] part = new byte[dup.remaining()];
+            dup.get(part);
+            // Separate buffers with a start code in case a codec emits one NAL per csd buffer.
+            joined.write(new byte[]{0, 0, 0, 1});
+            joined.write(part);
+            any = true;
+        }
+        if (!any) throw new IOException("No HEVC parameter sets");
+        byte[] all = joined.toByteArray();
+        int[] types = {32, 33, 34};  // VPS, SPS, PPS
+        byte[][] sets = new byte[types.length][];
+        for (int at = startCode(all, 0); at < all.length; ) {
+            int begin = at + 3;
+            int next = startCode(all, begin);
+            int end = next;
+            while (end > begin && all[end - 1] == 0) --end;  // 4-byte start code's leading zero
+            at = next;
+            if (end <= begin) continue;
+            int type = (all[begin] >> 1) & 63;
+            for (int i = 0; i < types.length; i++) {
+                if (type == types[i] && sets[i] == null)
+                    sets[i] = Arrays.copyOfRange(all, begin, end);
+            }
+        }
+        for (byte[] set : sets) if (set == null) throw new IOException("Incomplete HEVC parameter sets");
+        return sets;
+    }
+
+    private static int startCode(byte[] bytes, int from) {
+        for (int i = from; i + 3 <= bytes.length; i++) {
+            if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1) return i;
+        }
+        return bytes.length;
     }
 }

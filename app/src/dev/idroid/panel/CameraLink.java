@@ -261,6 +261,7 @@ final class CameraLink implements Closeable {
                 case 6: modeName = "wide"; break;
                 case 7: modeName = "front"; break;
                 case 8: modeName = "video-encoder"; break;
+                case 9: modeName = "video-encoder-hevc"; break;
                 case 10: modeName = "camera-zoom"; break;
                 default: modeName = "invalid"; break;
             }
@@ -286,9 +287,18 @@ final class CameraLink implements Closeable {
                 return;
             }
             if (mode == 9) {
-                // HEVC mode 9 is kept out of the camera test build: it is the AirPlay/display
-                // encoder path and must stay isolated from the camera pipeline.
-                diag("camera-video client reject mode=9 kind=invalid hevc=disabled");
+                // HEVC mode 9: generic encoder used by H264H7.videoencoder for HEIF/HEVC.
+                synchronized (this) {
+                    if (closed) return;
+                    encoders.add(socket);
+                }
+                try {
+                    VideoEncoderLink.serveHevc(socket);
+                } catch (IOException | RuntimeException e) {
+                    Log.e(TAG, "camera-hevc peer failed; Host stays alive", e);
+                } finally {
+                    synchronized (this) { encoders.remove(socket); }
+                }
                 return;
             }
             if (mode == 10) {
