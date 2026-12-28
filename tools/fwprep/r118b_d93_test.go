@@ -26,8 +26,8 @@ func TestR118BD93ProfileAndFills(t *testing.T) {
 	if p.ChipID != 0x8140 || p.BoardID != 0x0C {
 		t.Fatalf("D93 chip/board id = %#x/%#x, want 0x8140/0x0C", p.ChipID, p.BoardID)
 	}
-	if p.ModelNumber != "" || p.RegulatoryModel != "" || p.RegionInfo != "" {
-		t.Fatalf("D93 unverified identity values must stay empty: %+v", p)
+	if p.ModelNumber != "MYLN3" || p.RegulatoryModel != "A3294" || p.RegionInfo != "CH/A" {
+		t.Fatalf("D93 verified identity values mismatch: %+v", p)
 	}
 	if p.PanelWidth != 1206 || p.PanelHeight != 2622 || p.PanelPPI != 460 {
 		t.Fatalf("D93 panel mismatch: %dx%d@%d", p.PanelWidth, p.PanelHeight, p.PanelPPI)
@@ -55,9 +55,9 @@ func TestR118BD93ProfileAndFills(t *testing.T) {
 	for key, want := range map[string][]byte{
 		"serial-number":           []byte("D93PLACEH000\x00"),
 		"mlb-serial-number":       []byte("D93PLACEHOLDER000\x00"),
-		"model-number":            {0},
-		"regulatory-model-number": {0},
-		"region-info":             {0},
+		"model-number":            []byte("MYLN3\x00"),
+		"regulatory-model-number": []byte("A3294\x00"),
+		"region-info":             []byte("CH/A\x00"),
 		"chip-id":                 u32(0x8140),
 		"board-id":                u32(0x0C),
 		"unique-chip-id":          u64(0x00D93A0000000001),
@@ -635,9 +635,9 @@ func TestR118BD93RealDeviceTreeAndRegistry(t *testing.T) {
 	}{
 		{"serial-number", append([]byte(id.Serial), 0)},
 		{"mlb-serial-number", append([]byte(id.MLB), 0)},
-		{"model-number", []byte{0}},
-		{"regulatory-model-number", []byte{0}},
-		{"region-info", []byte{0}},
+		{"model-number", []byte("MYLN3\x00")},
+		{"regulatory-model-number", []byte("A3294\x00")},
+		{"region-info", []byte("CH/A\x00")},
 		{"chip-id", u32(0x8140)},
 		{"board-id", u32(0x0C)},
 		{"unique-chip-id", u64(id.ECID)},
