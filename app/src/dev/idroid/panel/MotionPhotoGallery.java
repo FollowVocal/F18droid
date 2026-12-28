@@ -117,7 +117,7 @@ final class MotionPhotoGallery {
             Set<String> seen = prefs.getStringSet(DEDUP_KEY, new HashSet<String>());
             if (seen.contains(captureId)) return;
 
-            byte[] video = remuxToMp4(app, movBytes);
+            byte[] video = remuxToMp4(app, movBytes, info.rotationDegrees);
             String mime = "video/mp4";
             if (video == null) {
                 video = movBytes;
@@ -141,7 +141,8 @@ final class MotionPhotoGallery {
             prefs.edit().putStringSet(DEDUP_KEY, updated).apply();
             Log.i(TAG, "motion synced file=" + displayName + " uri=" + uri
                     + " jpeg=" + jpeg.length + " video=" + video.length + " mime=" + mime
-                    + " sourceMov=" + info.mimeType + " durationMs=" + info.durationMs
+                    + " sourceMov=" + info.mimeType + " rotation=" + info.rotationDegrees
+                    + " durationMs=" + info.durationMs
                     + " presentationUs=" + presentationUs + " bytes=" + motion.length);
         } catch (Exception e) {
             Log.w(TAG, "motion sync failed stem=" + stem(jpg.getName()) + " err=" + e);
@@ -205,7 +206,7 @@ final class MotionPhotoGallery {
     }
 
     /** Lossless remux MOV (H.264 + AAC) to MP4 for Android gallery Motion Photo support. */
-    static byte[] remuxToMp4(Context context, byte[] mov) {
+    static byte[] remuxToMp4(Context context, byte[] mov, int rotationDegrees) {
         File in = null, out = null;
         MediaExtractor extractor = null;
         MediaMuxer muxer = null;
@@ -227,6 +228,9 @@ final class MotionPhotoGallery {
             }
             if (videoTrack < 0) return null;
             muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            if (rotationDegrees == 90 || rotationDegrees == 180 || rotationDegrees == 270) {
+                muxer.setOrientationHint(rotationDegrees);
+            }
             int outVideo = muxer.addTrack(extractor.getTrackFormat(videoTrack));
             int outAudio = audioTrack >= 0 ? muxer.addTrack(extractor.getTrackFormat(audioTrack)) : -1;
             int[] src = {videoTrack, audioTrack};

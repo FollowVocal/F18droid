@@ -95,6 +95,7 @@ final class CameraVideoGallery {
         int ppsCount;
         int lengthSize;
         String firstError;
+        int rotationDegrees;   // Android clockwise display rotation from tkhd matrix (0/90/180/270)
 
         boolean valid() { return firstError == null; }
     }
@@ -405,12 +406,14 @@ final class CameraVideoGallery {
         boolean video = false;
         long trackDurationMs = 0;
         int mdia = -1, mdiaEnd = -1;
+        int tkhd = -1, tkhdEnd = -1;
         while (q < end) {
             long[] b = box(buf, q, end, "trak");
             String type = fourcc(buf, q + 4);
             int payload = q + 8;
             int boxEnd = q + (int) b[0];
             if ("mdia".equals(type)) { mdia = payload; mdiaEnd = boxEnd; }
+            else if ("tkhd".equals(type)) { tkhd = payload; tkhdEnd = boxEnd; }
             q = boxEnd;
         }
         if (mdia < 0) return false;
@@ -434,6 +437,7 @@ final class CameraVideoGallery {
             r = boxEnd;
         }
         if (!video || minf < 0) return false;
+        if (tkhd >= 0) out.rotationDegrees = parseTkhdRotation(buf, tkhd, tkhdEnd);
         int stbl = -1, stblEnd = -1;
         int s = minf;
         while (s < minfEnd) {
@@ -464,6 +468,37 @@ final class CameraVideoGallery {
         }
         if (timescale == 0) throw new MovFormatException("mdhd timescale is zero");
         return duration * 1000L / timescale;
+    }
+
+    /**
+     * Converts the 3x3 tkhd display matrix to the clockwise rotation expected by
+     * MediaMuxer.setOrientationHint(). QuickTime portrait MOVs typically carry
+     * [0 1 0; -1 0 0], i.e. 90 degrees counter-clockwise, which is 270 clockwise.
+     */
+    private static int parseTkhdRotation(ByteBuffer buf, int p, int end) throws MovFormatException {
+        if (end - p < 16) throw new MovFormatException("tkhd too short");
+        int version = buf.get(p) & 0xFF;
+        int matrix = p + (version == 1 ? 52 : 40);
+        if (matrix + 36 > end) throw new MovFormatException("tkhd matrix truncated");
+        int a = buf.getInt(matrix);
+        int b = buf.getInt(matrix + 4);
+        int c = buf.getInt(matrix + 12);
+        int d = buf.getInt(matrix + 16);
+        int one = 65536;
+        if (nearFixed(a, one) && nearFixed(d, one) && nearFixed(b, 0) && nearFixed(c, 0)) return 0;
+        if (nearFixed(a, 0) && nearFixed(d, 0)
+                && nearFixed(b, -one) && nearFixed(c, one)) return 90;
+        if (nearFixed(a, -one) && nearFixed(d, -one)
+                && nearFixed(b, 0) && nearFixed(c, 0)) return 180;
+        if (nearFixed(a, 0) && nearFixed(d, 0)
+                && nearFixed(b, one) && nearFixed(c, -one)) return 270;
+        // Unsupported/rotated-with-skew or mirrored transform: do not guess a rotation.
+        return 0;
+    }
+
+    private static boolean nearFixed(int value, int target) {
+        long diff = Math.abs((long) value - target);
+        return diff <= 2048; // about 3% of 16.16 fixed point 1.0
     }
 
     private static void parseStbl(ByteBuffer buf, int p, int end, int mdatPayloadStart,
