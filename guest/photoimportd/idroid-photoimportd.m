@@ -211,7 +211,7 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     CFRelease(metaFD);
   }
   AVAssetWriterInput *audioIn = nil;
-  if (0 && pcm.length >= 2) {
+  if (pcm.length >= 2) {
     NSDictionary *audioSettings = @{
       AVFormatIDKey : @(kAudioFormatMPEG4AAC),
       AVSampleRateKey : @48000,
@@ -238,6 +238,14 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
   BOOL audioOk = audioIn != NULL;
   BOOL metaOk = NO;
   BOOL metaTried = NO;
+  // Write all audio before video and finish the audio input: the Guest AVAssetWriter stalls
+  // video input readyForMoreMediaData after ~1.3 s when audio is interleaved/scheduled later.
+  while (audioIn && pcmFmt && audioOk && audioFrame < totalAudio) {
+    if (!appendLivePcmChunk(audioIn, pcmFmt, pcm, audioFrame, totalAudio)) { audioOk = NO; break; }
+    audioFrame += MIN((NSUInteger)4800, totalAudio - audioFrame);
+  }
+  if (audioIn && audioFrame == 0 && totalAudio > 0) audioOk = NO;
+  if (audioIn && audioOk) [audioIn markAsFinished];
   for (int i = 0; i < count; i++) {
     if (!waitUntil(^BOOL{ return in.readyForMoreMediaData; }, 5.0)) { why = "input_not_ready"; break; }
     CVPixelBufferRef pb = NULL;
@@ -273,14 +281,6 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     }
     CVPixelBufferRelease(pb);
     appended++;
-    // Append audio chunks due up to +150 ms of the video timeline to satisfy writer interleaving.
-    double videoTime = (double)(i + 1) / fps;
-    while (audioIn && pcmFmt && audioFrame < totalAudio) {
-      double audioEnd = (double)(audioFrame + 4800) / 48000.0;
-      if (audioEnd > videoTime + 0.15) break;
-      if (!appendLivePcmChunk(audioIn, pcmFmt, pcm, audioFrame, totalAudio)) { audioOk = NO; break; }
-      audioFrame += MIN((NSUInteger)4800, totalAudio - audioFrame);
-    }
     if (metaAd && metaIn && !metaTried && pre >= 0 && pre < count && i == 0) {
       metaTried = YES;
       AVMutableMetadataItem *ti = [AVMutableMetadataItem metadataItem];
@@ -300,12 +300,6 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
       }
     }
   }
-  // Flush remaining audio chunks after the video loop.
-  while (audioIn && pcmFmt && audioOk && audioFrame < totalAudio) {
-    if (!appendLivePcmChunk(audioIn, pcmFmt, pcm, audioFrame, totalAudio)) { audioOk = NO; break; }
-    audioFrame += MIN((NSUInteger)4800, totalAudio - audioFrame);
-  }
-  if (audioIn && audioFrame == 0 && totalAudio > 0) audioOk = NO;
   if (pcmFmt) CFRelease(pcmFmt);
   if (metaAd && metaIn && !metaTried && pre >= 0 && pre < count) {
     AVMutableMetadataItem *ti = [AVMutableMetadataItem metadataItem];
@@ -326,7 +320,6 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
   }
   if (audioFrame < totalAudio) audioOk = NO;
   [in markAsFinished];
-  if (audioIn) [audioIn markAsFinished];
   if (metaIn) [metaIn markAsFinished];
   __block BOOL done = NO;
   [writer finishWritingWithCompletionHandler:^{ done = YES; }];
