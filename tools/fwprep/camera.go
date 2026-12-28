@@ -290,6 +290,17 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 	// Camera needs the firmware audio presets to create its AVCaptureDeviceInput.
 	// With no HAL input, advertising it stalls video capture at audio session startup.
 	if withMic && microphone != nil {
+		// D93's firmware Microphone entry opts into decoupled IO and the iPhone 16
+		// cinematic/wind audio graphs. The guest HAL (DigitalMic) is a plain 2-channel
+		// PCM input, and with those options the movie file sink's audio input never
+		// receives its stop marker, leaving recordings unfinalized (no moov). Use the
+		// simpler coupled microphone path that D27 already records audio through.
+		// D27's profile lacks these D93-only keys, so its configuration is unchanged.
+		if _, ok := microphone["cinematicAudioCaptureSupported"]; ok {
+			delete(microphone, "cinematicAudioCaptureSupported")
+			delete(microphone, "windNoiseRemovalSupported")
+			microphone["prefersDecoupledIO"] = false
+		}
 		active = append(active, microphone)
 	}
 	profile["AVCaptureDevices"] = active
