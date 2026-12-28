@@ -1344,7 +1344,7 @@ final class CameraLink implements Closeable {
                                 mirrorToGallery(jpeg, ts, rotation, captureId,
                                         wireW, wireH, captureMetadata);
                                 exportHostHeic(frame, wireW, wireH, captureId,
-                                        captureMetadata.captureTimeMillis);
+                                        captureMetadata.captureTimeMillis, exifOrientation);
                             });
                         }
                         handler.post(() -> {
@@ -1412,7 +1412,7 @@ final class CameraLink implements Closeable {
      * idroid-photoimportd daemon, which imports it through PHPhotoLibrary.
      */
     private void exportHostHeic(byte[] frame, int wireW, int wireH, String captureId,
-                                long captureTimeMillis) {
+                                long captureTimeMillis, int exifOrientation) {
         if (frame == null || !CameraEncodingPrefs.isHighEfficiency(activity)) return;
         if (!StillHeifEncoder.isAvailable()) {
             diag("camera-heif skip captureId=" + captureId + " reason=no_android_heif_encoder");
@@ -1429,8 +1429,13 @@ final class CameraLink implements Closeable {
         File tmp = new File(inbox, "." + name + ".tmp");
         File dst = new File(inbox, name);
         long start = SystemClock.elapsedRealtime();
-        StillHeifEncoder.Result r = StillHeifEncoder.encodeNv12(frame, 1 + Long.BYTES,
-                wireW, wireH, 90, tmp);
+        int degrees = CameraYuv.exifRotationDegrees(exifOrientation);
+        byte[] rotated = StillHeifEncoder.rotateNv12(frame, 1 + Long.BYTES, wireW, wireH, degrees);
+        int encW = (degrees == 90 || degrees == 270) ? wireH : wireW;
+        int encH = (degrees == 90 || degrees == 270) ? wireW : wireH;
+        StillHeifEncoder.Result r = rotated != null
+                ? StillHeifEncoder.encodeNv12(rotated, 0, encW, encH, 90, tmp)
+                : StillHeifEncoder.encodeNv12(frame, 1 + Long.BYTES, wireW, wireH, 90, tmp);
         long elapsed = SystemClock.elapsedRealtime() - start;
         if (!r.ok) {
             tmp.delete();
@@ -1444,7 +1449,8 @@ final class CameraLink implements Closeable {
             return;
         }
         diag("camera-heif exported captureId=" + captureId + " path=" + dst
-                + " bytes=" + r.bytes + " size=" + wireW + "x" + wireH + " elapsed_ms=" + elapsed);
+                + " bytes=" + r.bytes + " size=" + encW + "x" + encH + " exif=" + exifOrientation
+                + " rotate=" + degrees + " elapsed_ms=" + elapsed);
     }
 
     private void mirrorToGallery(byte[] jpeg, long timestampNs, int rotation, String captureId,

@@ -167,6 +167,69 @@ final class StillHeifEncoder {
         }
     }
 
+    /**
+     * Rotates the NV12 payload at {@code offset} clockwise by 90, 180 or 270 degrees.
+     * Returns null for 0 degrees. Output has swapped dimensions for 90/270.
+     */
+    static byte[] rotateNv12(byte[] src, int offset, int width, int height, int degrees) {
+        int deg = ((degrees % 360) + 360) % 360;
+        if (deg == 0) return null;
+        if (deg != 90 && deg != 180 && deg != 270) return null;
+        boolean swap = deg == 90 || deg == 270;
+        int dstW = swap ? height : width, dstH = swap ? width : height;
+        int srcY = offset, srcUV = offset + width * height;
+        int dstUV = dstW * dstH;
+        byte[] dst = new byte[width * height * 3 / 2];
+        if (deg == 90) {
+            for (int y = 0; y < height; y++) {
+                int srcRow = srcY + y * width;
+                for (int x = 0; x < width; x++)
+                    dst[x * dstW + (height - 1 - y)] = src[srcRow + x];
+            }
+            int cw = width / 2, ch = height / 2;
+            for (int cy = 0; cy < ch; cy++) {
+                int srcRow = srcUV + cy * width;
+                for (int cx = 0; cx < cw; cx++) {
+                    int dstIdx = dstUV + (cx * ch + (ch - 1 - cy)) * 2;
+                    dst[dstIdx] = src[srcRow + cx * 2];
+                    dst[dstIdx + 1] = src[srcRow + cx * 2 + 1];
+                }
+            }
+        } else if (deg == 180) {
+            for (int y = 0; y < height; y++) {
+                int srcRow = srcY + y * width;
+                int dstRow = (height - 1 - y) * width;
+                for (int x = 0; x < width; x++)
+                    dst[dstRow + (width - 1 - x)] = src[srcRow + x];
+            }
+            int cw = width / 2, ch = height / 2;
+            for (int cy = 0; cy < ch; cy++) {
+                int srcRow = srcUV + cy * width;
+                for (int cx = 0; cx < cw; cx++) {
+                    int dstIdx = dstUV + ((ch - 1 - cy) * cw + (cw - 1 - cx)) * 2;
+                    dst[dstIdx] = src[srcRow + cx * 2];
+                    dst[dstIdx + 1] = src[srcRow + cx * 2 + 1];
+                }
+            }
+        } else { // 270 clockwise
+            for (int y = 0; y < height; y++) {
+                int srcRow = srcY + y * width;
+                for (int x = 0; x < width; x++)
+                    dst[(width - 1 - x) * dstW + y] = src[srcRow + x];
+            }
+            int cw = width / 2, ch = height / 2;
+            for (int cy = 0; cy < ch; cy++) {
+                int srcRow = srcUV + cy * width;
+                for (int cx = 0; cx < cw; cx++) {
+                    int dstIdx = dstUV + (((cw - 1 - cx) * ch) + cy) * 2;
+                    dst[dstIdx] = src[srcRow + cx * 2];
+                    dst[dstIdx + 1] = src[srcRow + cx * 2 + 1];
+                }
+            }
+        }
+        return dst;
+    }
+
     private static void fillNv12(Image image, byte[] nv12, int offset, int width, int height) {
         Image.Plane[] planes = image.getPlanes();
         int yBase = offset;
