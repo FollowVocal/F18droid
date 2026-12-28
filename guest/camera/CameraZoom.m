@@ -42,8 +42,10 @@ static double wideFactor(id self, SEL cmd, NSInteger position) {
 static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static double probeWideFactor(id self, SEL cmd, NSInteger position) {
   double factor = originalFactor(self, cmd, position);
-  cameraZoomLog("superWideToWide position=%ld raw=%.3f", (long)position, factor);
-  return factor;
+  double adjusted = wideFactor(self, cmd, position);
+  cameraZoomLog("superWideToWide position=%ld raw=%.3f adjusted=%.3f",
+                (long)position, factor, adjusted);
+  return adjusted;
 }
 
 static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));

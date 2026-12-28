@@ -894,19 +894,11 @@ final class CameraLink implements Closeable {
     }
 
     static JSONObject capabilities(Context context) throws CameraAccessException, JSONException {
-        // D93: the Android logical back camera exposes 0.6x CONTROL_ZOOM_RATIO, but the Guest
-        // Camera app switches to the separate "Back Ultra Wide Camera" stream (mode 6) and
-        // stalls with a frozen preview; the Host never receives the new preview connection.
-        // Do not advertise that device in the Guest capture profile until the switch path is
-        // fixed. This keeps the 0.5x button from entering a permanently wedged state.
-        // D93 uses the logical back camera's sub-1x CONTROL_ZOOM_RATIO (0.6..20.0)
-        // instead of a separate Back Ultra Wide Camera stream, which wedges when the
-        // Guest closes the old preview and does not open mode 6. Keep the separate
-        // ultra-wide device out of the profile so the Guest Camera UI drives 0.5x via
-        // videoZoomFactor; CameraZoom forwards <1x to the logical camera below.
-        // Keep the .5 entry visible on D93 while the logical zoom path is validated.
-        boolean noUltraWide = Device.current(context) == Device.IPHONE16PRO;
-        return capabilities(context, noUltraWide);
+        // D93 exposes its 0.6x logical back camera as the Guest's native "Back Ultra Wide
+        // Camera" stream (mode 6). Opening that stream requests CONTROL_ZOOM_RATIO 0.6 so
+        // Android's logical multi-camera switches to the physical ultra-wide sensor.
+        // Never hide the entry: the .5 button must stay usable on every iPhone profile.
+        return capabilities(context, false);
     }
 
     static JSONObject capabilities(Context context, boolean noUltraWide) throws CameraAccessException, JSONException {
