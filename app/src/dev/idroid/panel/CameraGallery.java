@@ -241,6 +241,12 @@ final class CameraGallery {
             exif.setAttribute(ExifInterface.TAG_MODEL, guestModel == null || guestModel.isEmpty()
                     ? VirtualCameraMetadata.model(guest) : guestModel);
             exif.setAttribute(ExifInterface.TAG_SOFTWARE, VirtualCameraMetadata.software(guest));
+            String rawLens = exif.getAttribute("LensModel");
+            String lens = VirtualCameraMetadata.lensModel(guest, rawLens);
+            if (lens != null && !lens.equals(rawLens)) {
+                exif.setAttribute("LensMake", VirtualCameraMetadata.MAKE);
+                exif.setAttribute("LensModel", lens);
+            }
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, normalized);
             exif.setAttribute(ExifInterface.TAG_DATETIME, stamp);
             exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp);
@@ -305,6 +311,12 @@ final class CameraGallery {
             exif.setAttribute(ExifInterface.TAG_MAKE, VirtualCameraMetadata.MAKE);
             exif.setAttribute(ExifInterface.TAG_MODEL, VirtualCameraMetadata.model(guest));
             exif.setAttribute(ExifInterface.TAG_SOFTWARE, VirtualCameraMetadata.software(guest));
+            String rawLens = exif.getAttribute("LensModel");
+            String lens = VirtualCameraMetadata.lensModel(guest, rawLens);
+            if (lens != null && !lens.equals(rawLens)) {
+                exif.setAttribute("LensMake", VirtualCameraMetadata.MAKE);
+                exif.setAttribute("LensModel", lens);
+            }
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(normalized));
             exif.setAttribute(ExifInterface.TAG_DATETIME, stamp);
             exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp);

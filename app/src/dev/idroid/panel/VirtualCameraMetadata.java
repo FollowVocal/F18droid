@@ -24,4 +24,20 @@ final class VirtualCameraMetadata {
     static String software(Device guest) {
         return SOFTWARE + " (" + productType(guest) + ")";
     }
+
+    /** Replace Host vendor lens identity (e.g. OPPO Find X9) with the Guest camera's identity. */
+    static boolean isHostVendorLens(String lens) {
+        if (lens == null) return false;
+        String lower = lens.toLowerCase(java.util.Locale.US);
+        return lower.contains("oppo") || lower.contains("oneplus") || lower.contains("realme")
+                || lower.contains("find x") || lower.contains("plj110");
+    }
+
+    static String lensModel(Device guest, String rawLens) {
+        if (rawLens == null || rawLens.trim().isEmpty()) return null;
+        String lower = rawLens.toLowerCase(java.util.Locale.US);
+        String side = lower.contains("front") ? " front camera" : " back camera";
+        if (isHostVendorLens(rawLens)) return model(guest) + side;
+        return rawLens;
+    }
 }

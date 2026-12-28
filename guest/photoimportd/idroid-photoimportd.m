@@ -398,6 +398,25 @@ static NSString *writeLiveJpeg(NSData *jpeg, NSString *dir, NSString *uuid, int 
   if (software.length) tiff[(id)kCGImagePropertyTIFFSoftware] = software;
   props[(id)kCGImagePropertyTIFFDictionary] = tiff;
   props[(id)kCGImagePropertyOrientation] = @(orientation >= 1 && orientation <= 8 ? orientation : 1);
+  // The Host JPEG carries the Android OEM lens string; keep exposure/focal tags but
+  // replace vendor lens identity with the virtual Guest camera's lens name.
+  NSMutableDictionary *exif = [NSMutableDictionary dictionary];
+  id existingExif = props[(id)kCGImagePropertyExifDictionary];
+  if ([existingExif isKindOfClass:[NSDictionary class]]) [exif addEntriesFromDictionary:existingExif];
+  NSString *rawLens = [exif[(id)kCGImagePropertyExifLensModel] isKindOfClass:[NSString class]]
+      ? exif[(id)kCGImagePropertyExifLensModel] : nil;
+  if (rawLens.length) {
+    NSString *lower = rawLens.lowercaseString;
+    if ([lower containsString:@"oppo"] || [lower containsString:@"oneplus"]
+        || [lower containsString:@"realme"] || [lower containsString:@"find x"]
+        || [lower containsString:@"plj110"]) {
+      exif[(id)kCGImagePropertyExifLensMake] = make.length ? make : @"Apple";
+      exif[(id)kCGImagePropertyExifLensModel] = [NSString stringWithFormat:@"%@%@",
+          model.length ? model : @"iPhone 16 Pro",
+          [lower containsString:@"front"] ? @" front camera" : @" back camera"];
+    }
+  }
+  if (exif.count) props[(id)kCGImagePropertyExifDictionary] = exif;
   NSMutableDictionary *apple = [NSMutableDictionary dictionary];
   id existingApple = props[(id)kCGImagePropertyMakerAppleDictionary];
   if ([existingApple isKindOfClass:[NSDictionary class]]) [apple addEntriesFromDictionary:existingApple];
