@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// idroid-photoimportd: imports stills encoded on the Android host (HEIC via
-// c2.mtk.heif.encoder) into the guest Photos library through PHPhotoLibrary's
-// public asset-creation API. The Camera app can only encode JPEG through the
-// guest ImageIO/CMPhoto stack; when the user selects High Efficiency the host
-// encodes the captured still to HEIC and drops it in iDroidPhotoInbox. This
-// daemon impersonates the same Photos "add only" path a normal app uses.
+// idroid-photoimportd: imports stills and Live Photo compatibility pairs produced on the Android
+// host into the guest Photos library through PHPhotoLibrary's public asset-creation API.
 //
 // Files are taken from /private/var/mobile/Media/iDroidPhotoInbox/:
 //   *.heic / *.jpg  -> PHAssetCreationRequest + PHAssetResourceTypePhoto
-// Files are atomically renamed into done/ after Photos accepted them, and every
-// outcome is appended to status.log so the host can verify the import.
+//   Live_*.raw + matching Live_*.jpg -> encode raw NV12 camera preview frames to a QuickTime MOV
+//       (AVAssetWriter, H.264 guest plugin), re-wrap the still JPEG with a shared MakerApple 17 /
+//       QuickTime content identifier and add Photo + PairedVideo resources as one Live Photo.
+// Files are atomically renamed into done/ after Photos accepted them, and every outcome is
+// appended to status.log so the host can verify the import.
 
 #import <Foundation/Foundation.h>
 #include <unistd.h>
 #import <Photos/Photos.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 static NSString *const kInbox = @"/private/var/mobile/Media/iDroidPhotoInbox";
 
@@ -54,7 +58,191 @@ static void ensureAuthorized(void (^done)(BOOL)) {
   }];
 }
 
+static uint32_t rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static BOOL waitUntil(BOOL (^cond)(void), double seconds) {
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
+  while (!cond()) {
+    if ([deadline timeIntervalSinceNow] <= 0) return NO;
+    [NSThread sleepForTimeInterval:0.01];
+  }
+  return YES;
+}
+
+static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fps, int count,
+                                NSString *uuid) {
+  const uint8_t *bytes = raw.bytes;
+  NSUInteger frameBytes = (NSUInteger)w * h * 3 / 2;
+  if (raw.length < 24 + frameBytes * (NSUInteger)count) return nil;
+  NSString *path = [dir stringByAppendingPathComponent:
+      [NSString stringWithFormat:@".live-%@.mov", [[NSUUID UUID] UUIDString]]];
+  NSError *e = nil;
+  AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:path]
+                                                   fileType:AVFileTypeQuickTimeMovie error:&e];
+  if (!writer) return nil;
+  NSDictionary *vs = @{AVVideoCodecKey: AVVideoCodecTypeH264,
+                       AVVideoWidthKey: @(w), AVVideoHeightKey: @(h),
+                       AVVideoCompressionPropertiesKey: @{AVVideoAverageBitRateKey: @1500000}};
+  AVAssetWriterInput *in = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                              outputSettings:vs];
+  in.expectsMediaDataInRealTime = NO;
+  in.transform = CGAffineTransformMakeRotation(M_PI_2);
+  NSDictionary *pba = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                        (id)kCVPixelBufferWidthKey: @(w), (id)kCVPixelBufferHeightKey: @(h)};
+  AVAssetWriterInputPixelBufferAdaptor *ad =
+      [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:in
+          sourcePixelBufferAttributes:pba];
+  if (![writer canAddInput:in]) return nil;
+  [writer addInput:in];
+  AVMutableMetadataItem *cid = [AVMutableMetadataItem metadataItem];
+  cid.identifier = AVMetadataIdentifierQuickTimeMetadataContentIdentifier;
+  cid.value = uuid;
+  writer.metadata = @[cid];
+  if (![writer startWriting]) { [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; return nil; }
+  [writer startSessionAtSourceTime:kCMTimeZero];
+  int appended = 0;
+  for (int i = 0; i < count; i++) {
+    if (!waitUntil(^BOOL{ return in.readyForMoreMediaData; }, 3.0)) break;
+    CVPixelBufferRef pb = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(NULL, ad.pixelBufferPool, &pb) != kCVReturnSuccess || !pb) break;
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t *dst = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(pb);
+    const uint8_t *frame = bytes + 24 + (NSUInteger)i * frameBytes;
+    const uint8_t *yplane = frame;
+    const uint8_t *uv = frame + w * h;
+    for (int y = 0; y < h; y++) {
+      uint8_t *row = dst + (size_t)y * stride;
+      for (int x = 0; x < w; x++) {
+        int Y = yplane[y * w + x];
+        int U = uv[(y / 2) * w + (x / 2) * 2] - 128;
+        int V = uv[(y / 2) * w + (x / 2) * 2 + 1] - 128;
+        int c = Y - 16;
+        int r = (298 * c + 409 * V + 128) >> 8;
+        int g = (298 * c - 100 * U - 208 * V + 128) >> 8;
+        int b = (298 * c + 516 * U + 128) >> 8;
+        row[x * 4 + 0] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+        row[x * 4 + 1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+        row[x * 4 + 2] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+        row[x * 4 + 3] = 255;
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    if (![ad appendPixelBuffer:pb withPresentationTime:CMTimeMake(i, fps)]) {
+      CVPixelBufferRelease(pb);
+      break;
+    }
+    CVPixelBufferRelease(pb);
+    appended++;
+  }
+  [in markAsFinished];
+  __block BOOL done = NO;
+  [writer finishWritingWithCompletionHandler:^{ done = YES; }];
+  waitUntil(^BOOL{ return done; }, 20.0);
+  NSNumber *size = [[[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil] objectForKey:NSFileSize];
+  if (writer.status != AVAssetWriterStatusCompleted || size.longLongValue <= 0) {
+    appendStatus([NSString stringWithFormat:@"%@ live-movie fail status=%ld err=%@ appended=%d",
+                  timestamp(), (long)writer.status, writer.error.localizedDescription ?: @"-", appended]);
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    return nil;
+  }
+  appendStatus([NSString stringWithFormat:@"%@ live-movie ok frames=%d appended=%d bytes=%@",
+                timestamp(), count, appended, size]);
+  return path;
+}
+
+static NSString *writeLiveJpeg(NSData *jpeg, NSString *dir, NSString *uuid) {
+  NSString *path = [dir stringByAppendingPathComponent:
+      [NSString stringWithFormat:@".live-%@.jpg", [[NSUUID UUID] UUIDString]]];
+  CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, NULL);
+  if (!src) return nil;
+  CGImageDestinationRef dest = CGImageDestinationCreateWithURL(
+      (__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.jpeg"), 1, NULL);
+  if (!dest) { CFRelease(src); return nil; }
+  NSDictionary *props = @{(id)kCGImageDestinationLossyCompressionQuality: @0.92,
+                          (id)kCGImagePropertyOrientation: @6,
+                          (id)kCGImagePropertyMakerAppleDictionary: @{@"17": uuid}};
+  CGImageDestinationAddImageFromSource(dest, src, 0, (__bridge CFDictionaryRef)props);
+  BOOL ok = CGImageDestinationFinalize(dest);
+  CFRelease(dest);
+  CFRelease(src);
+  if (!ok) { [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; return nil; }
+  return path;
+}
+
 static BOOL importing = NO;
+
+static void importLive(NSString *rawName, NSString *jpgName) {
+  NSString *rawPath = [kInbox stringByAppendingPathComponent:rawName];
+  NSString *jpgPath = [kInbox stringByAppendingPathComponent:jpgName];
+  NSData *raw = [NSData dataWithContentsOfFile:rawPath];
+  NSData *jpeg = [NSData dataWithContentsOfFile:jpgPath];
+  if (raw.length < 24 || jpeg.length == 0) { importing = NO; return; }
+  const uint8_t *h = raw.bytes;
+  uint32_t magic = rd32(h), w = rd32(h + 4), ht = rd32(h + 8), fps = rd32(h + 12), count = rd32(h + 16);
+  if (magic != 0x4556494c || w != 640 || ht != 480 || fps != 30 || count < 6 || count > 120) {
+    appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=bad_header", timestamp(), rawName]);
+    importing = NO;
+    return;
+  }
+  ensureAuthorized(^(BOOL allowed) {
+    if (!allowed) {
+      appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=not_authorized", timestamp(), rawName]);
+      importing = NO;
+      return;
+    }
+    NSString *uuid = [[NSUUID UUID] UUIDString];
+    NSString *movPath = writeLiveMovie(raw, kInbox, (int)w, (int)ht, (int)fps, (int)count, uuid);
+    NSString *stillPath = movPath ? writeLiveJpeg(jpeg, kInbox, uuid) : nil;
+    if (!movPath || !stillPath) {
+      appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=encode_failed", timestamp(), rawName]);
+      if (movPath) [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
+      if (stillPath) [[NSFileManager defaultManager] removeItemAtPath:stillPath error:nil];
+      importing = NO;
+      return;
+    }
+    NSString *stem = [rawName stringByDeletingPathExtension];
+    __block NSString *ident = nil;
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+      PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
+      PHAssetResourceCreationOptions *po = [PHAssetResourceCreationOptions new];
+      po.originalFilename = [stem stringByAppendingString:@".JPG"];
+      po.uniformTypeIdentifier = @"public.jpeg";
+      [req addResourceWithType:PHAssetResourceTypePhoto fileURL:[NSURL fileURLWithPath:stillPath] options:po];
+      PHAssetResourceCreationOptions *vo = [PHAssetResourceCreationOptions new];
+      vo.originalFilename = [stem stringByAppendingString:@".MOV"];
+      vo.uniformTypeIdentifier = @"com.apple.quicktime-movie";
+      [req addResourceWithType:PHAssetResourceTypePairedVideo fileURL:[NSURL fileURLWithPath:movPath] options:vo];
+      ident = req.placeholderForCreatedAsset.localIdentifier;
+    } completionHandler:^(BOOL success, NSError *error) {
+      NSString *doneDir = [kInbox stringByAppendingPathComponent:@"done"];
+      [[NSFileManager defaultManager] createDirectoryAtPath:doneDir withIntermediateDirectories:YES attributes:nil error:nil];
+      BOOL live = NO;
+      if (success && ident.length) {
+        PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:@[ident] options:nil].firstObject;
+        live = asset && (asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive) != 0;
+      }
+      if (success) {
+        [[NSFileManager defaultManager] moveItemAtPath:stillPath toPath:[doneDir stringByAppendingPathComponent:stillPath.lastPathComponent] error:nil];
+        [[NSFileManager defaultManager] moveItemAtPath:rawPath toPath:[doneDir stringByAppendingPathComponent:rawName] error:nil];
+        [[NSFileManager defaultManager] moveItemAtPath:jpgPath toPath:[doneDir stringByAppendingPathComponent:jpgName] error:nil];
+        [[NSFileManager defaultManager] moveItemAtPath:movPath toPath:[doneDir stringByAppendingPathComponent:movPath.lastPathComponent] error:nil];
+        appendStatus([NSString stringWithFormat:@"%@ ok live file=%@ frames=%u jpeg=%lu mov=%llu live=%d asset=%@",
+                      timestamp(), rawName, count, (unsigned long)jpeg.length,
+                      [[[NSFileManager defaultManager] attributesOfItemAtPath:[doneDir stringByAppendingPathComponent:movPath.lastPathComponent] error:nil][NSFileSize] unsignedLongLongValue],
+                      live ? 1 : 0, ident ?: @"-"]);
+      } else {
+        [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:stillPath error:nil];
+        appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ error=%@", timestamp(), rawName,
+                      error.localizedDescription ?: @"unknown"]);
+      }
+      importing = NO;
+    }];
+  });
+}
 
 static void pollInbox(void) {
   if (importing) return;
@@ -64,31 +252,43 @@ static void pollInbox(void) {
   if (!names) return;
   names = [names sortedArrayUsingSelector:@selector(compare:)];
   NSMutableArray<NSString *> *ready = [NSMutableArray array];
+  NSString *liveRaw = nil, *liveJpg = nil;
   for (NSString *name in names) {
     if ([name hasPrefix:@"."] || [name isEqualToString:@"status.log"] || [name isEqualToString:@"daemon.ready"])
       continue;
     NSString *lower = name.lowercaseString;
-    if (![lower hasSuffix:@".heic"] && ![lower hasSuffix:@".jpg"] && ![lower hasSuffix:@".jpeg"]
-        && ![lower hasSuffix:@".mov"])
-      continue;
     NSString *path = [kInbox stringByAppendingPathComponent:name];
     NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
     if (!attrs || [attrs[NSFileSize] longLongValue] <= 0) continue;
-    // Stable for one poll: waits out an in-progress host write.
     NSDate *mtime = attrs[NSFileModificationDate];
     if (mtime && -[mtime timeIntervalSinceNow] < 0.3) continue;
-    if ([lower hasSuffix:@".mov"]) continue; // movies are finalized by the guest sink
-    [ready addObject:name];
+    if ([lower hasSuffix:@".raw"]) {
+      if (![lower hasPrefix:@"live_"]) continue;
+      NSString *jpg = [[name stringByDeletingPathExtension] stringByAppendingString:@".jpg"];
+      if ([fm fileExistsAtPath:[kInbox stringByAppendingPathComponent:jpg]]) {
+        liveRaw = name; liveJpg = jpg; break;
+      }
+      continue;
+    }
+    if ([lower hasSuffix:@".heic"] || [lower hasSuffix:@".jpg"] || [lower hasSuffix:@".jpeg"]) {
+      // A Live pair jpg is owned by its .raw clip; a raw-only partial waits for the jpg.
+      NSString *rawName = [[name stringByDeletingPathExtension] stringByAppendingString:@".raw"];
+      if ([lower hasPrefix:@"live_"] && [fm fileExistsAtPath:[kInbox stringByAppendingPathComponent:rawName]])
+        continue;
+      [ready addObject:name];
+    }
+  }
+  if (liveRaw && liveJpg) {
+    importing = YES;
+    importLive(liveRaw, liveJpg);
+    return;
   }
   if (ready.count == 0) return;
   importing = YES;
   NSString *name = ready.firstObject;
   NSString *path = [kInbox stringByAppendingPathComponent:name];
   NSData *data = [NSData dataWithContentsOfFile:path];
-  if (!data.length) {
-    importing = NO;
-    return;
-  }
+  if (!data.length) { importing = NO; return; }
   NSString *lower = name.lowercaseString;
   NSString *uti = [lower hasSuffix:@".heic"] ? @"public.heic" : @"public.jpeg";
   ensureAuthorized(^(BOOL allowed) {
@@ -115,7 +315,6 @@ static void pollInbox(void) {
       } else {
         appendStatus([NSString stringWithFormat:@"%@ fail file=%@ error=%@", timestamp(), name,
                       error.localizedDescription ?: @"unknown"]);
-        // Move aside so a broken file does not spin the daemon.
         NSString *bad = [kInbox stringByAppendingPathComponent:[@"failed-" stringByAppendingString:name]];
         [[NSFileManager defaultManager] moveItemAtPath:path toPath:bad error:nil];
       }

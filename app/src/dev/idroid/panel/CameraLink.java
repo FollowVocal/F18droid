@@ -155,6 +155,7 @@ final class CameraLink implements Closeable {
     private int stillSensorOrientation;
     private int stillLensFacing = -1;
     private int jpegScalerRotationDegrees;
+    private final LivePhotoCompat livePhotos;
     /** Camera handler only. Sequence for shutter requests, logged through the still lifecycle. */
     private long stillRequestSequence;
     /** Camera handler only. Last CONTROL_ZOOM_RATIO reported by Camera2 capture results. */
@@ -194,6 +195,7 @@ final class CameraLink implements Closeable {
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
+        livePhotos = new LivePhotoCompat(activity);
         prefs = CameraControl.prefs(activity);
         disabled = !prefs.getBoolean(ENABLED, true);
         prefs.registerOnSharedPreferenceChangeListener(prefListener);
@@ -1343,6 +1345,8 @@ final class CameraLink implements Closeable {
                             galleryWriter.post(() -> {
                                 mirrorToGallery(jpeg, ts, rotation, captureId,
                                         wireW, wireH, captureMetadata);
+                                livePhotos.captureStill(jpeg, captureMetadata.captureTimeMillis,
+                                        captureId);
                                 int hostExifOrientation = CameraExifMetadata.orientationForCapture(
                                         exifOrientation, captureMetadata.sensorOrientation,
                                         captureMetadata.lensFacing, captureMetadata.deviceRotationDegrees,
@@ -1508,6 +1512,8 @@ final class CameraLink implements Closeable {
         int payload = 1 + Long.BYTES;
         byte[] frame = new byte[payload + width * height * 3 / 2];
         CameraYuv yuv = new CameraYuv(width, height, rotation);
+        boolean swapDims = rotation == 90 || rotation == 270;
+        final int wireW = swapDims ? height : width, wireH = swapDims ? width : height;
         frame[0] = (byte) tag;
         ByteBuffer header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
         // acquireLatestImage needs two free slots in addition to the waiting preview.
@@ -1551,6 +1557,7 @@ final class CameraLink implements Closeable {
                             y.getBuffer(), y.getRowStride(), y.getPixelStride(),
                             u.getBuffer(), u.getRowStride(), u.getPixelStride(),
                             v.getBuffer(), v.getRowStride(), v.getPixelStride());
+                    if (tag == 0) livePhotos.offerPreview(frame, payload, wireW, wireH);
                     if (tag == 0) {
                         frame[0] = 0;
                         if (shotAtAcquisition) {

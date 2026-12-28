@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.content.Context;
+import android.util.Log;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Guest Camera's provider exposes StillImage + PrimaryScaler only, so CMCapture never starts a
+ * native Live Photo movie output. This compatibility recorder keeps a short ring of real
+ * Camera2 preview frames, snapshots it around a shutter, and writes a raw NV12 clip + the
+ * Camera2 JPEG to the guest inbox. idroid-photoimportd encodes the clip to a QuickTime MOV and
+ * creates a paired PHAssetCreationRequest (still + paired video) with a shared content id.
+ */
+final class LivePhotoCompat {
+  private static final String TAG = "iDroidCamera";
+  static final int OUT_W = 640, OUT_H = 480, PRE = 24, POST = 12, FPS = 30;
+  private static final int FRAME_BYTES = OUT_W * OUT_H * 3 / 2;
+  private static final int MAGIC = 0x4556494c; // 'LIVE'
+
+  private final File inbox;
+  private final boolean enabled;
+  private final ArrayDeque<byte[]> ring = new ArrayDeque<>();
+  private Pending pending;
+
+
+  private static final class Pending {
+    final byte[] jpeg;
+    final long captureTimeMillis;
+    final String suffix;
+    final List<byte[]> frames;
+    Pending(byte[] jpeg, long captureTimeMillis, String suffix, List<byte[]> pre) {
+      this.jpeg = jpeg;
+      this.captureTimeMillis = captureTimeMillis;
+      this.suffix = suffix;
+      this.frames = pre;
+    }
+  }
+
+  LivePhotoCompat(Context context) {
+    File home = new File(Device.current(context).home(context),
+        "root/private/var/mobile/Media/iDroidPhotoInbox");
+    inbox = home;
+    String name = Device.current(context).name;
+    enabled = name != null && name.contains("iPhone 16");
+  }
+
+  boolean isEnabled() { return enabled; }
+
+  /** Called on the Camera handler thread for every preview frame. */
+  void offerPreview(byte[] frame, int payloadOffset, int srcW, int srcH) {
+    if (!enabled || frame == null || srcW <= 0 || srcH <= 0) return;
+    if (payloadOffset + srcW * srcH * 3 / 2 > frame.length) return;
+    byte[] small = downscale(frame, payloadOffset, srcW, srcH);
+    Pending write = null;
+    synchronized (this) {
+      if (pending != null) {
+        pending.frames.add(small);
+        if (pending.frames.size() >= PRE + POST) {
+          write = pending;
+          pending = null;
+        }
+      } else {
+        ring.addLast(small);
+        if (ring.size() > PRE) ring.removeFirst();
+      }
+    }
+    if (write != null) writeJob(write);
+  }
+
+  /** Called when a Camera2 JPEG still arrives; never blocks the capture path. */
+  void captureStill(byte[] jpeg, long captureTimeMillis, String captureId) {
+    if (!enabled || jpeg == null || jpeg.length == 0) return;
+    String suffix = captureId != null && captureId.length() > 8
+        ? captureId.substring(captureId.length() - 8) : "still";
+    synchronized (this) {
+      if (pending != null) return; // previous clip still gathering post-roll frames
+      if (ring.size() < 6) return;
+      pending = new Pending(jpeg, captureTimeMillis, suffix, new ArrayList<>(ring));
+    }
+    Log.i(TAG, "camera-live trigger suffix=" + suffix + " pre=" + ring.size());
+  }
+
+  private static byte[] downscale(byte[] src, int yOffset, int srcW, int srcH) {
+    byte[] dst = new byte[FRAME_BYTES];
+    int dstY = OUT_W * OUT_H;
+    int srcUV = yOffset + srcW * srcH;
+    for (int dy = 0; dy < OUT_H; dy++) {
+      int sy = dy * srcH / OUT_H;
+      int row = yOffset + sy * srcW, out = dy * OUT_W;
+      for (int dx = 0; dx < OUT_W; dx++)
+        dst[out + dx] = src[row + dx * srcW / OUT_W];
+    }
+    int cw = OUT_W / 2, ch = OUT_H / 2;
+    for (int dy = 0; dy < ch; dy++) {
+      int sy = dy * (srcH / 2) / ch;
+      int row = srcUV + sy * srcW, out = dstY + dy * OUT_W;
+      for (int dx = 0; dx < cw; dx++) {
+        int sx = dx * (srcW / 2) / cw;
+        dst[out + dx * 2] = src[row + sx * 2];
+        dst[out + dx * 2 + 1] = src[row + sx * 2 + 1];
+      }
+    }
+    return dst;
+  }
+
+  private void writeJob(final Pending job) {
+    Thread t = new Thread(() -> {
+      long start = android.os.SystemClock.elapsedRealtime();
+      if (!inbox.isDirectory() && !inbox.mkdirs()) {
+        Log.w(TAG, "camera-live mkdir failed path=" + inbox);
+        return;
+      }
+      String base = "Live_" + job.captureTimeMillis + "_" + job.suffix;
+      File rawTmp = new File(inbox, "." + base + ".raw.tmp");
+      File rawDst = new File(inbox, base + ".raw");
+      File jpgTmp = new File(inbox, "." + base + ".jpg.tmp");
+      File jpgDst = new File(inbox, base + ".jpg");
+      try {
+        try (FileOutputStream out = new FileOutputStream(rawTmp)) {
+          ByteBuffer header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+          header.putInt(MAGIC).putInt(OUT_W).putInt(OUT_H).putInt(FPS)
+              .putInt(job.frames.size()).putInt(0);
+          out.write(header.array());
+          for (byte[] f : job.frames) out.write(f);
+        }
+        try (FileOutputStream out = new FileOutputStream(jpgTmp)) { out.write(job.jpeg); }
+        if (!rawTmp.renameTo(rawDst)) throw new IOException("rename raw failed");
+        if (!jpgTmp.renameTo(jpgDst)) { rawDst.delete(); throw new IOException("rename jpg failed"); }
+        Log.i(TAG, "camera-live exported suffix=" + job.suffix + " frames=" + job.frames.size()
+            + " jpeg=" + job.jpeg.length + " raw=" + (24L + job.frames.size() * FRAME_BYTES)
+            + " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - start));
+      } catch (IOException e) {
+        rawTmp.delete(); jpgTmp.delete(); rawDst.delete(); jpgDst.delete();
+        Log.w(TAG, "camera-live export failed suffix=" + job.suffix + " error=" + e);
+      }
+    }, "live-photo-writer");
+    t.start();
+  }
+}
