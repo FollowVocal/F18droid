@@ -1343,8 +1343,12 @@ final class CameraLink implements Closeable {
                             galleryWriter.post(() -> {
                                 mirrorToGallery(jpeg, ts, rotation, captureId,
                                         wireW, wireH, captureMetadata);
+                                int hostExifOrientation = CameraExifMetadata.orientationForCapture(
+                                        exifOrientation, captureMetadata.sensorOrientation,
+                                        captureMetadata.lensFacing, captureMetadata.deviceRotationDegrees,
+                                        captureMetadata.pixelRotationDegrees);
                                 exportHostHeic(frame, wireW, wireH, captureId,
-                                        captureMetadata.captureTimeMillis, exifOrientation);
+                                        captureMetadata.captureTimeMillis, hostExifOrientation);
                             });
                         }
                         handler.post(() -> {
