@@ -2,60 +2,82 @@
 
 package dev.idroid.panel;
 
-import android.content.Context;
 import android.Manifest;
+import android.content.Context;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
-import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.ByteArrayOutputStream;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Guest Camera's provider exposes StillImage + PrimaryScaler only, so CMCapture never starts a
- * native Live Photo movie output. This compatibility recorder keeps a short ring of real
- * Camera2 preview frames, snapshots it around a shutter, and writes a raw NV12 clip + the
- * Camera2 JPEG to the guest inbox. idroid-photoimportd encodes the clip to a QuickTime MOV and
- * creates a paired PHAssetCreationRequest (still + paired video) with a shared content id.
+ * Compatibility recorder for D93's Guest Camera, whose provider exposes StillImage +
+ * PrimaryScaler only (no native Movie Output). Keeps a bounded 1.5 s preview ring and a
+ * continuous 1.5 s audio ring while the Camera session is active, then snapshots exactly
+ * PRE + POST real preview frames and a matching real microphone PCM window around the
+ * shutter. idroid-photoimportd encodes the clip and creates one Live Photo asset.
  */
 final class LivePhotoCompat {
   private static final String TAG = "iDroidCamera";
-  static final int OUT_W = 640, OUT_H = 480, PRE = 24, POST = 12, FPS = 30;
+  static final int OUT_W = 640, OUT_H = 480, FPS = 30;
+  static final int PRE = 45, POST = 45;            // 1.5 s before + 1.5 s after shutter
+  static final int MIN_PRE = 15;                   // fall back to a still if preview just started
+  static final int WINDOW_MS = 1500;
   private static final int FRAME_BYTES = OUT_W * OUT_H * 3 / 2;
   private static final int MAGIC = 0x4556494c; // 'LIVE'
+  private static final int AUDIO_RATE = 48000;
+  private static final int AUDIO_CHUNK = 3840;     // 40 ms mono PCM16
+  private static final int AUDIO_RING_MAX = 120;   // 4.8 s
 
   private final Context context;
   private final File inbox;
   private final boolean enabled;
   private final ArrayDeque<byte[]> ring = new ArrayDeque<>();
+  private final ArrayDeque<AudioChunk> audioRing = new ArrayDeque<>();
   private Pending pending;
   private volatile boolean liveEnabled = true;
+  private volatile boolean cameraActive = false;
+  private volatile boolean audioRunning = false;
+  private AudioRecord activeRecord;
+  private Thread audioThread;
 
+  private static final class AudioChunk {
+    final long endMs;
+    final byte[] data;
+    AudioChunk(long endMs, byte[] data) { this.endMs = endMs; this.data = data; }
+  }
 
   private static final class Pending {
     final byte[] jpeg;
     final long captureTimeMillis;
     final String suffix;
     final List<byte[]> frames;
+    final int preCount;
+    final long shutterElapsedMs;
     final CountDownLatch audioDone = new CountDownLatch(1);
     volatile byte[] pcm;
-    Pending(byte[] jpeg, long captureTimeMillis, String suffix, List<byte[]> pre) {
+    Pending(byte[] jpeg, long captureTimeMillis, String suffix, List<byte[]> pre,
+            long shutterElapsedMs) {
       this.jpeg = jpeg;
       this.captureTimeMillis = captureTimeMillis;
       this.suffix = suffix;
       this.frames = pre;
+      this.preCount = pre.size();
+      this.shutterElapsedMs = shutterElapsedMs;
     }
   }
 
@@ -70,8 +92,22 @@ final class LivePhotoCompat {
 
   boolean isEnabled() { return enabled; }
 
-  /** Updated from the Guest Camera UI glyph sampled when the shutter byte arrives. */
-  void setLiveEnabled(boolean on) { liveEnabled = on; }
+  /** True while the Guest Camera UI toggle is ON (default ON when Camera opens). */
+  void setLiveEnabled(boolean on) {
+    liveEnabled = on;
+    if (enabled) {
+      if (on && cameraActive) startAudio();
+      else if (!on) stopAudio();
+    }
+  }
+
+  /** Camera preview session lifecycle: microphone ring is held only while the camera is open. */
+  void setCameraActive(boolean active) {
+    cameraActive = active;
+    if (!enabled) return;
+    if (active && liveEnabled) startAudio();
+    else if (!active) stopAudio();
+  }
 
   /** Called on the Camera handler thread for every preview frame. */
   void offerPreview(byte[] frame, int payloadOffset, int srcW, int srcH) {
@@ -82,39 +118,150 @@ final class LivePhotoCompat {
     synchronized (this) {
       if (pending != null) {
         pending.frames.add(small);
-        if (pending.frames.size() >= PRE + POST) {
-          write = liveEnabled ? pending : null;
-          if (!liveEnabled) Log.i(TAG, "camera-live skip guest_toggle=off");
+        if (pending.frames.size() >= pending.preCount + POST) {
+          write = pending;
           pending = null;
         }
       } else {
         ring.addLast(small);
-        if (ring.size() > PRE) ring.removeFirst();
+        while (ring.size() > PRE) ring.removeFirst();
       }
     }
     if (write != null) writeJob(write);
   }
 
-  /** Called when a Camera2 JPEG still arrives; never blocks the capture path. */
-  void captureStill(byte[] jpeg, long captureTimeMillis, String captureId) {
-    if (!enabled || jpeg == null || jpeg.length == 0) return;
-    String suffix = captureId != null && captureId.length() > 8
-        ? captureId.substring(captureId.length() - 8) : "still";
+  /**
+   * Called when a Camera2 JPEG still arrives; never blocks the capture path.
+   * Returns true only when a Live pair will be produced for this shutter, so the caller
+   * can defer the standalone HEIC fallback until it is actually needed.
+   */
+  boolean captureStill(byte[] jpeg, long captureTimeMillis, String captureId) {
+    if (!enabled || jpeg == null || jpeg.length == 0) return false;
+    if (!liveEnabled) {
+      Log.i(TAG, "camera-live skip guest_toggle=off suffix=" + suffixOf(captureId));
+      return false;
+    }
+    String suffix = suffixOf(captureId);
     synchronized (this) {
-      if (pending != null) return; // previous clip still gathering post-roll frames
-      if (ring.size() < 6) return;
-      final Pending next = new Pending(jpeg, captureTimeMillis, suffix, new ArrayList<>(ring));
+      if (pending != null) {
+        Log.i(TAG, "camera-live skip pending suffix=" + suffix);
+        return false;
+      }
+      if (ring.size() < MIN_PRE) {
+        Log.i(TAG, "camera-live skip ring=" + ring.size() + " suffix=" + suffix);
+        return false;
+      }
+      final Pending next = new Pending(jpeg, captureTimeMillis, suffix,
+          new ArrayList<>(ring), SystemClock.elapsedRealtime());
       pending = next;
-      final boolean recordAudio = liveEnabled;
+      final boolean audioReady = audioRunning;
       new Thread(() -> {
         try {
-          next.pcm = recordAudio ? recordPcm(1200) : null;
+          if (!audioReady) return;
+          // wait until the post-roll window has fully elapsed in the shared real clock
+          long target = next.shutterElapsedMs + WINDOW_MS + 120L;
+          long wait = target - SystemClock.elapsedRealtime();
+          if (wait > 0) {
+            try { Thread.sleep(wait); } catch (InterruptedException ignored) {}
+          }
+          next.pcm = collectAudio(next.shutterElapsedMs - WINDOW_MS,
+              next.shutterElapsedMs + WINDOW_MS);
         } finally {
           next.audioDone.countDown();
         }
       }, "live-photo-audio").start();
     }
-    Log.i(TAG, "camera-live trigger suffix=" + suffix + " pre=" + ring.size());
+    Log.i(TAG, "camera-live trigger suffix=" + suffix + " pre=" + ring.size()
+        + " window_ms=" + (2 * WINDOW_MS) + " audio_ring=" + audioRunning);
+    return true;
+  }
+
+  private static String suffixOf(String captureId) {
+    return captureId != null && captureId.length() > 8
+        ? captureId.substring(captureId.length() - 8) : "still";
+  }
+
+  private synchronized void startAudio() {
+    if (!enabled || !cameraActive || !liveEnabled || audioRunning) return;
+    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+        != PackageManager.PERMISSION_GRANTED) {
+      Log.w(TAG, "camera-live audio skipped permission=denied");
+      return;
+    }
+    audioRunning = true;
+    audioThread = new Thread(this::audioLoop, "live-photo-audio-ring");
+    audioThread.start();
+  }
+
+  private void stopAudio() {
+    Thread t;
+    AudioRecord rec;
+    synchronized (this) {
+      if (!audioRunning && activeRecord == null && audioThread == null) return;
+      audioRunning = false;
+      t = audioThread;
+      rec = activeRecord;
+      audioThread = null;
+      audioRing.clear();
+    }
+    if (rec != null) {
+      try { rec.stop(); } catch (RuntimeException ignored) {}
+    }
+    if (t != null) t.interrupt();
+  }
+
+  private void audioLoop() {
+    int min = AudioRecord.getMinBufferSize(AUDIO_RATE, AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT);
+    if (min <= 0) { audioRunning = false; return; }
+    AudioRecord rec = null;
+    try {
+      rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, AUDIO_RATE,
+          AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+          Math.max(min * 2, AUDIO_RATE));
+      if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+        Log.w(TAG, "camera-live audio init failed");
+        return;
+      }
+      synchronized (this) {
+        if (!audioRunning) return;
+        activeRecord = rec;
+      }
+      rec.startRecording();
+      byte[] buf = new byte[AUDIO_CHUNK];
+      while (audioRunning) {
+        int n = rec.read(buf, 0, buf.length);
+        if (n < 0) break;
+        if (n == 0) continue;
+        byte[] copy = Arrays.copyOf(buf, n);
+        synchronized (this) {
+          audioRing.addLast(new AudioChunk(SystemClock.elapsedRealtime(), copy));
+          while (audioRing.size() > AUDIO_RING_MAX) audioRing.removeFirst();
+        }
+      }
+    } catch (RuntimeException e) {
+      Log.w(TAG, "camera-live audio error=" + e);
+    } finally {
+      if (rec != null) {
+        try { rec.stop(); } catch (RuntimeException ignored) {}
+        rec.release();
+      }
+      synchronized (this) {
+        if (activeRecord == rec) activeRecord = null;
+        audioRunning = false;
+      }
+    }
+  }
+
+  private synchronized byte[] collectAudio(long startMs, long endMs) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    for (AudioChunk c : audioRing) {
+      if (c.endMs >= startMs && c.endMs <= endMs + AUDIO_CHUNK / 2) out.write(c.data, 0, c.data.length);
+    }
+    byte[] pcm = out.toByteArray();
+    Log.i(TAG, "camera-live audio window_ms=" + (endMs - startMs) + " pcm=" + pcm.length
+        + " chunks=" + audioRing.size());
+    return pcm.length > 0 ? pcm : null;
   }
 
   private static byte[] downscale(byte[] src, int yOffset, int srcW, int srcH) {
@@ -140,48 +287,9 @@ final class LivePhotoCompat {
     return dst;
   }
 
-  private byte[] recordPcm(int millis) {
-    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-        != PackageManager.PERMISSION_GRANTED) {
-      Log.w(TAG, "camera-live audio skipped permission=denied");
-      return null;
-    }
-    final int rate = 48000;
-    int min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT);
-    if (min <= 0) return null;
-    AudioRecord rec = null;
-    try {
-      rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate,
-          AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-          Math.max(min * 2, 48000));
-      if (rec.getState() != AudioRecord.STATE_INITIALIZED) return null;
-      rec.startRecording();
-      ByteArrayOutputStream out = new ByteArrayOutputStream();
-      byte[] buf = new byte[3840];
-      long end = android.os.SystemClock.elapsedRealtime() + millis;
-      while (android.os.SystemClock.elapsedRealtime() < end) {
-        int n = rec.read(buf, 0, buf.length);
-        if (n > 0) out.write(buf, 0, n);
-        else if (n < 0) break;
-      }
-      byte[] pcm = out.toByteArray();
-      Log.i(TAG, "camera-live audio pcm=" + pcm.length + " ms=" + millis);
-      return pcm.length > 0 ? pcm : null;
-    } catch (RuntimeException e) {
-      Log.w(TAG, "camera-live audio error=" + e);
-      return null;
-    } finally {
-      if (rec != null) {
-        try { rec.stop(); } catch (RuntimeException ignored) {}
-        rec.release();
-      }
-    }
-  }
-
   private void writeJob(final Pending job) {
     Thread t = new Thread(() -> {
-      long start = android.os.SystemClock.elapsedRealtime();
+      long start = SystemClock.elapsedRealtime();
       if (!inbox.isDirectory() && !inbox.mkdirs()) {
         Log.w(TAG, "camera-live mkdir failed path=" + inbox);
         return;
@@ -194,10 +302,10 @@ final class LivePhotoCompat {
       File pcmTmp = new File(inbox, "." + base + ".pcm.tmp");
       File pcmDst = new File(inbox, base + ".pcm");
       try {
-        try { job.audioDone.await(2200, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+        try { job.audioDone.await(2400, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
         try (FileOutputStream out = new FileOutputStream(rawTmp)) {
           ByteBuffer header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
-          int pre = Math.max(0, job.frames.size() - POST);
+          int pre = Math.min(job.preCount, job.frames.size());
           header.putInt(MAGIC).putInt(OUT_W).putInt(OUT_H).putInt(FPS)
               .putInt(job.frames.size()).putInt(pre);
           out.write(header.array());
@@ -212,9 +320,10 @@ final class LivePhotoCompat {
         if (!jpgTmp.renameTo(jpgDst)) { rawDst.delete(); throw new IOException("rename jpg failed"); }
         if (pcm != null && pcm.length > 0 && !pcmTmp.renameTo(pcmDst)) pcmDst.delete();
         Log.i(TAG, "camera-live exported suffix=" + job.suffix + " frames=" + job.frames.size()
-            + " jpeg=" + job.jpeg.length + " raw=" + (24L + job.frames.size() * FRAME_BYTES)
+            + " pre=" + job.preCount + " jpeg=" + job.jpeg.length
+            + " raw=" + (24L + job.frames.size() * FRAME_BYTES)
             + " pcm=" + (pcm == null ? 0 : pcm.length)
-            + " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - start));
+            + " elapsed_ms=" + (SystemClock.elapsedRealtime() - start));
       } catch (IOException e) {
         rawTmp.delete(); jpgTmp.delete(); rawDst.delete(); jpgDst.delete();
         pcmTmp.delete(); pcmDst.delete();

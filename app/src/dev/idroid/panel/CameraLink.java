@@ -540,6 +540,7 @@ final class CameraLink implements Closeable {
         handler.removeCallbacks(retry);
         final int opened = generation;
         activeClient = client;
+        livePhotos.setCameraActive(true);
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) {
             diag("camera-preview open manager=null");
@@ -1356,16 +1357,26 @@ final class CameraLink implements Closeable {
                             // Mirror the original Camera2 JPEG only after the Guest still frame
                             // was handed to the socket. The writer runs off preview/decoder threads.
                             galleryWriter.post(() -> {
-                                mirrorToGallery(jpeg, ts, rotation, captureId,
-                                        wireW, wireH, captureMetadata);
-                                livePhotos.captureStill(jpeg, captureMetadata.captureTimeMillis,
-                                        captureId);
-                                int hostExifOrientation = CameraExifMetadata.orientationForCapture(
-                                        exifOrientation, captureMetadata.sensorOrientation,
-                                        captureMetadata.lensFacing, captureMetadata.deviceRotationDegrees,
-                                        captureMetadata.pixelRotationDegrees);
-                                exportHostHeic(frame, wireW, wireH, captureId,
-                                        captureMetadata.captureTimeMillis, hostExifOrientation);
+                                // One shutter = one Guest asset. When the Live recorder accepts
+                                // this shutter, defer the standalone HEIC and the Android static
+                                // mirror to the paired Live import/Motion Photo sync. Only if
+                                // Live cannot start (toggle OFF or preview ring too short) fall
+                                // back to exactly one static HEIC/JPEG asset.
+                                boolean livePair = livePhotos.captureStill(jpeg,
+                                        captureMetadata.captureTimeMillis, captureId);
+                                if (livePair) {
+                                    diag("camera-live deferred-static captureId=" + captureId
+                                            + " guest_live=1 standalone_heic=deferred android_static=deferred");
+                                } else {
+                                    mirrorToGallery(jpeg, ts, rotation, captureId,
+                                            wireW, wireH, captureMetadata);
+                                    int hostExifOrientation = CameraExifMetadata.orientationForCapture(
+                                            exifOrientation, captureMetadata.sensorOrientation,
+                                            captureMetadata.lensFacing, captureMetadata.deviceRotationDegrees,
+                                            captureMetadata.pixelRotationDegrees);
+                                    exportHostHeic(frame, wireW, wireH, captureId,
+                                            captureMetadata.captureTimeMillis, hostExifOrientation);
+                                }
                             });
                         }
                         handler.post(() -> {
@@ -1754,6 +1765,7 @@ final class CameraLink implements Closeable {
         lastPhysicalId = null;
         lastObservedZoomRatio = null;
         activeClient = null;
+        livePhotos.setCameraActive(false);
         activeSource = null;
         baseZoomRatio = null;
         torchOn = false;

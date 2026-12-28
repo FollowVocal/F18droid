@@ -199,10 +199,9 @@ final class CameraGallery {
     }
 
     /**
-     * Rewrite only the Gallery mirror copy with the Guest device identity and normalized
-     * timestamps. The original Camera2 JPEG passed in is never modified. Existing real
-     * exposure/ISO/white-balance/focal tags are left in place; no Apple-specific sensor,
-     * lens serial, aperture or ProRAW fields are fabricated.
+     * Rewrite only the Gallery mirror copy with normalized orientation and timestamps.
+     * The original Camera2 JPEG passed in is never modified. Real hardware Make/Model and
+     * existing exposure/ISO/white-balance/focal tags are preserved; nothing is fabricated.
      */
     static byte[] applyGuestDeviceMetadata(Context context, byte[] jpeg, String guestModel,
                                            String guestIosVersion, long captureTimeMillis,
@@ -235,9 +234,8 @@ final class CameraGallery {
             String stamp = CameraExifMetadata.localTimestamp(captureMillis, zone);
             String offset = CameraExifMetadata.offsetString(captureMillis, zone);
             ExifInterface exif = new ExifInterface(tmp.getAbsolutePath());
-            exif.setAttribute(ExifInterface.TAG_MAKE, GUEST_MAKE);
-            exif.setAttribute(ExifInterface.TAG_MODEL, model);
-            exif.setAttribute(ExifInterface.TAG_SOFTWARE, GUEST_SOFTWARE_PREFIX + version);
+            // Keep the real Camera2 hardware Make/Model/Software and lens/exposure tags.
+            // Only normalize orientation and capture time/offset for the Gallery copy.
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, normalized);
             exif.setAttribute(ExifInterface.TAG_DATETIME, stamp);
             exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp);
@@ -282,10 +280,6 @@ final class CameraGallery {
         int orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_UNDEFINED);
         requireEqual("Orientation", String.valueOf(expectedOrientation), String.valueOf(orientation));
-        requireEqual("Make", GUEST_MAKE, exif.getAttribute(ExifInterface.TAG_MAKE));
-        requireEqual("Model", expectedModelValue, exif.getAttribute(ExifInterface.TAG_MODEL));
-        requireEqual("Software", GUEST_SOFTWARE_PREFIX + expectedVersionValue,
-                exif.getAttribute(ExifInterface.TAG_SOFTWARE));
         requireEqual("DateTime", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME));
         requireEqual("DateTimeOriginal", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL));
         requireEqual("DateTimeDigitized", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED));

@@ -268,9 +268,21 @@ static NSString *writeLiveJpeg(NSData *jpeg, NSString *dir, NSString *uuid) {
   CGImageDestinationRef dest = CGImageDestinationCreateWithURL(
       (__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.jpeg"), 1, NULL);
   if (!dest) { CFRelease(src); return nil; }
-  NSDictionary *props = @{(id)kCGImageDestinationLossyCompressionQuality: @0.92,
-                          (id)kCGImagePropertyOrientation: @6,
-                          (id)kCGImagePropertyMakerAppleDictionary: @{@"17": uuid}};
+  // Preserve the real Camera2 EXIF/TIFF metadata (time, exposure, lens, hardware Make/Model)
+  // and the source orientation; only add the Live Photo content identifier and keep JPEG quality.
+  CFDictionaryRef srcProps = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+  NSMutableDictionary *props = srcProps ? [(__bridge NSDictionary *)srcProps mutableCopy]
+                                        : [NSMutableDictionary dictionary];
+  if (srcProps) CFRelease(srcProps);
+  props[(id)kCGImageDestinationLossyCompressionQuality] = @0.92;
+  NSMutableDictionary *apple = [NSMutableDictionary dictionary];
+  id existingApple = props[(id)kCGImagePropertyMakerAppleDictionary];
+  if ([existingApple isKindOfClass:[NSDictionary class]]) [apple addEntriesFromDictionary:existingApple];
+  apple[@"17"] = uuid;
+  props[(id)kCGImagePropertyMakerAppleDictionary] = apple;
+  if (!props[(id)kCGImagePropertyOrientation]) {
+    props[(id)kCGImagePropertyOrientation] = @6;
+  }
   CGImageDestinationAddImageFromSource(dest, src, 0, (__bridge CFDictionaryRef)props);
   BOOL ok = CGImageDestinationFinalize(dest);
   CFRelease(dest);

@@ -171,6 +171,8 @@ final class CameraVideoGallery {
             dir = watchHome;
         }
         if (c == null || dir == null || !dir.isDirectory()) return;
+        // Guest Live pairs (same-stem IMG_*.JPG + IMG_*.MOV) sync as ONE Android Motion Photo.
+        MotionPhotoGallery.pollOnce(c, dir);
         List<File> files = new ArrayList<>();
         collectMovs(dir, files, 0);
         for (File f : files) {
@@ -188,7 +190,8 @@ final class CameraVideoGallery {
         if (entries == null) return;
         for (File f : entries) {
             if (f.isDirectory()) collectMovs(f, out, depth + 1);
-            else if (f.getName().toLowerCase(Locale.US).endsWith(".mov")) out.add(f);
+            else if (f.getName().toLowerCase(Locale.US).endsWith(".mov")
+                    && !MotionPhotoGallery.hasPairedJpeg(f)) out.add(f);
         }
     }
 
