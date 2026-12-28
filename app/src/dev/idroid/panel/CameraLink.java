@@ -899,7 +899,11 @@ final class CameraLink implements Closeable {
         // stalls with a frozen preview; the Host never receives the new preview connection.
         // Do not advertise that device in the Guest capture profile until the switch path is
         // fixed. This keeps the 0.5x button from entering a permanently wedged state.
-        boolean noUltraWide = Device.current(context) == Device.IPHONE16PRO;
+        // D93 logical back Camera2 supports CONTROL_ZOOM_RATIO_RANGE 0.6..20.0 with
+        // physical cameras [2,3,4]. Re-enable the ultra-wide lens entry so the Guest
+        // opens lens mode 6; CameraLink selects the same logical back camera and starts
+        // at its 0.6x baseline ratio instead of a separate physical stream.
+        boolean noUltraWide = false;
         return capabilities(context, noUltraWide);
     }
 
