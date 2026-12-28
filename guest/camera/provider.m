@@ -555,6 +555,11 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
       if (!flashVal) flashVal = props[@"FlashMode"];
       const uint8_t shutter =
           state->front ? CAMERA_CMD_STILL_FLASH_OFF : flash_command_for_value(flashVal);
+      fprintf(stderr, "camera-diag: still-flash opts=%s prop=%s value=%s front=%d cmd=%u\n",
+              v ? [[(id)v description] UTF8String] : "nil",
+              props[@"FlashMode"] ? [[props[@"FlashMode"] description] UTF8String] : "nil",
+              flashVal ? [[(id)flashVal description] UTF8String] : "nil",
+              state->front, shutter);
       ssize_t n;
       do {
         n = send(state->control - 1, &shutter, 1, MSG_DONTWAIT);
@@ -873,6 +878,9 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           pthread_mutex_lock(&state->lock);
           state->sceneMeta = nextMeta;
           pthread_mutex_unlock(&state->lock);
+          fprintf(stderr, "camera-diag: scene-meta flags=%u lux=%d snr=%.2f exp=%.5f agc=%.1f\n",
+                  nextMeta.flags, nextMeta.lux, nextMeta.normalizedSnr,
+                  nextMeta.exposureTimeSec, (double)nextMeta.agc);
         }
         continue;
       }

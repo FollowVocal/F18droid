@@ -51,7 +51,7 @@ import dev.idroid.panel.CameraSelection.Request;
 final class CameraLink implements Closeable {
     private static final String TAG = "iDroidCamera";
     private static void diag(String message) {
-        Log.i(TAG, "camera-diag: " + message);
+        Log.w(TAG, "camera-diag: " + message);
     }
 
     static final String ENABLED = "iphone_camera_enabled";
@@ -876,6 +876,13 @@ final class CameraLink implements Closeable {
             boolean front = facing == CameraCharacteristics.LENS_FACING_FRONT;
             Float zoom = !front && request != Request.BACK && request != Request.FRONT ? widestZoom(info) : null;
             if (!cameras.needs(front, zoom != null)) continue;
+            android.util.Range<Float> zr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) : null;
+            diag("camera-source id=" + id + " facing=" + (front ? "front" : "back")
+                    + " zoomRange=" + (zr == null ? "none" : zr.getLower() + ".." + zr.getUpper())
+                    + " physical=" + (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                            ? info.getPhysicalCameraIds().size() : 0)
+                    + " request=" + request);
             Size[] sizes = yuvSizes(info);
             if (sizes == null) continue;
             Size still = stillSize(context, info, sizes);
