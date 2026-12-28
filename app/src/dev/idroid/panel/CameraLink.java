@@ -904,7 +904,7 @@ final class CameraLink implements Closeable {
         // Guest closes the old preview and does not open mode 6. Keep the separate
         // ultra-wide device out of the profile so the Guest Camera UI drives 0.5x via
         // videoZoomFactor; CameraZoom forwards <1x to the logical camera below.
-        boolean noUltraWide = Device.current(context) == Device.IPHONE16PRO;
+        boolean noUltraWide = false;
         return capabilities(context, noUltraWide);
     }
 

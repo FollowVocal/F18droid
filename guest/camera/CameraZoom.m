@@ -40,6 +40,13 @@ static double wideFactor(id self, SEL cmd, NSInteger position) {
 }
 
 static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static double probeWideFactor(id self, SEL cmd, NSInteger position) {
+  double factor = originalFactor(self, cmd, position);
+  cameraZoomLog("superWideToWide position=%ld raw=%.3f", (long)position, factor);
+  return factor;
+}
+
+static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void cameraZoomLog(const char *format, ...) {
   char message[512];
   va_list args;
@@ -610,6 +617,7 @@ static BOOL hookedIsRampingVideoZoom(id self, SEL cmd) {
 
 static void hookedSetVideoZoomFactor(id self, SEL cmd, double factor) {
   if (isRearDevice(self)) {
+    cameraZoomLog("setVideoZoomFactor factor=%.3f", factor);
     pthread_mutex_lock(&rampLock);
     uint64_t opGen = ++activeOpGen;
     pthread_mutex_unlock(&rampLock);
@@ -627,6 +635,7 @@ static void hookedSetVideoZoomFactor(id self, SEL cmd, double factor) {
 }
 
 static void hookedRampToVideoZoomFactor(id self, SEL cmd, double factor, float rate) {
+  cameraZoomLog("rampToVideoZoomFactor factor=%.3f rate=%.3f", factor, (double)rate);
   double dur = rampDurationForRate(currentDisplayedZoom(self), factor, (double)rate);
   if (startHardwareRamp(self, factor, dur) == ZoomSendUnsupported) {
     clearHardwareZoom(self);
@@ -1226,6 +1235,14 @@ __attribute__((constructor)) static void installCameraZoom(void) {
         : class_getInstanceMethod(capabilities,
             NSSelectorFromString(@"superWideToWideZoomFactorForDevicePosition:"));
     if (!method || strcmp(method_getTypeEncoding(method), "d24@0:8q16")) return;
+    NSDictionary *profile93 = [NSDictionary dictionaryWithContentsOfFile:
+        @"/System/Library/PrivateFrameworks/CMCapture.framework/D93/AVCaptureSession.plist"];
+    if (profile93) {
+      originalFactor = (void *)method_setImplementation(method, (IMP)probeWideFactor);
+      cameraZoomLog("superWideToWide probe installed D93 devices=%lu",
+                    (unsigned long)[profile93[@"AVCaptureDevices"] count]);
+      return;
+    }
     NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
         @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
     if (!separateWideStream(profile[@"AVCaptureDevices"])) return;
