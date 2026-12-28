@@ -38,6 +38,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -75,7 +76,8 @@ final class CameraLink implements Closeable {
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
         // Camera handler only. Shutters deferred during an AF scan survive pause/resume.
-        int pendingStillShots;
+        // Each entry is the Guest flash command (CameraFlash.CMD_STILL_FLASH_*).
+        final ArrayDeque<Integer> pendingStillShots = new ArrayDeque<>();
         // Camera handler only. Acquired JPEG stills still decoding or awaiting socket delivery.
         int inFlightJpegStills;
         boolean asked; // UI thread only, once per guest connection
@@ -88,6 +90,7 @@ final class CameraLink implements Closeable {
         volatile float maxGuestZoom = -1f;
         // Host side Guest StillImage ACK state for this Peer only (R117-CAMERA-10.11).
         final StillAck.Tracker stillAcks = new StillAck.Tracker();
+        volatile boolean sceneMetaEnabled;
         Client(LocalSocket socket, boolean front, boolean wide) {
             this.socket = socket;
             this.front = front;
@@ -132,6 +135,8 @@ final class CameraLink implements Closeable {
     private CameraCharacteristics cameraInfo;
     private Source activeSource;
     private boolean cameraHasAutoFocus;
+    private boolean cameraHasFlash;
+    private float cameraAperture = 1.8f;
     private boolean stillReaderIsJpeg;
     private boolean previewDowngraded;
     private boolean stillDowngradedToYuv;
@@ -144,6 +149,17 @@ final class CameraLink implements Closeable {
     /** CONTROL_ZOOM_RATIO for every request of the open camera, or null for none. */
     private Float zoomRatio;
     private int lastAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE;
+    private int lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
+    private CameraFlash.SceneMeta lastSceneMeta;
+    private CameraFlash.SceneMeta lastSentSceneMeta;
+    private int framesSinceSceneMeta;
+    private boolean lastKnownDarkScene;
+    private int unstableAeFrames;
+    private int activeFlashCaptureMode;
+    private boolean waitingForAePrecapture;
+    private long precaptureTriggerFrame = -1;
+    private static final long AE_PRECAPTURE_TIMEOUT_MS = 1200L;
+    private final Runnable aePrecaptureTimeout = this::finishAePrecapture;
     private boolean afTimeoutScheduled;
     private final Runnable afCaptureTimeout = this::firePendingAfCaptures;
     private volatile Float pendingGuestZoom;
@@ -169,8 +185,20 @@ final class CameraLink implements Closeable {
             Integer af = result.get(CaptureResult.CONTROL_AF_STATE);
             if (af != null) {
                 lastAfState = af;
+            }
+            Integer ae = result.get(CaptureResult.CONTROL_AE_STATE);
+            if (ae != null) lastAeState = ae;
+            maybeSendSceneMeta(result);
+            if (waitingForAePrecapture) {
+                if (precaptureTriggerFrame >= 0 && result.getFrameNumber() >= precaptureTriggerFrame
+                        && ae != null && CameraFlash.isAePrecaptureDone(ae)) {
+                    finishAePrecapture();
+                }
+                return;
+            }
+            if (af != null && activeFlashCaptureMode == 0) {
                 Client active = activeClient;
-                if (active != null && active.pendingStillShots > 0
+                if (active != null && !active.pendingStillShots.isEmpty()
                         && af != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
                         && af != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN) {
                     firePendingAfCaptures();
@@ -440,12 +468,16 @@ final class CameraLink implements Closeable {
             while (true) {
                 int tag = in.read();
                 if (tag < 0) break;
-                if (tag == 1) {
+                if (CameraFlash.isStillCommand(tag)) {
+                    final int flashMode = tag;
                     if (disabled) diag("camera-still reject reason=camera-disabled");
                     else {
                         sampleGuestLiveState();
-                        handler.post(() -> captureStill(active));
+                        handler.post(() -> captureStill(active, flashMode));
                     }
+                } else if (tag == CameraFlash.CMD_ENABLE_SCENE_META) {
+                    active.sceneMetaEnabled = true;
+                    handler.post(() -> { if (activeClient == active) lastSentSceneMeta = null; });
                 } else if (tag == StillAck.TAG) {
                     byte[] lenBytes = new byte[4];
                     if (!readFully(in, lenBytes)) break;
@@ -581,6 +613,10 @@ final class CameraLink implements Closeable {
                         activeSource = source;
                         Float minFocus = info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
                         cameraHasAutoFocus = minFocus != null && minFocus > 0f;
+                        Boolean hasFlash = info.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                        cameraHasFlash = Boolean.TRUE.equals(hasFlash);
+                        float[] apertures = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+                        cameraAperture = apertures != null && apertures.length > 0 ? apertures[0] : 1.8f;
                         cameraRotation = rotation;
                         baseZoomRatio = source.zoom;
                         if (!client.front) {
@@ -1052,6 +1088,12 @@ final class CameraLink implements Closeable {
     }
 
     private CaptureRequest request(int template, Surface target) throws CameraAccessException {
+        return request(template, target, CameraFlash.CMD_STILL_FLASH_OFF,
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+    }
+
+    private CaptureRequest request(int template, Surface target, int flashMode, int aePrecaptureTrigger)
+            throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
@@ -1060,9 +1102,15 @@ final class CameraLink implements Closeable {
         if (supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-        if (supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
-                CaptureRequest.CONTROL_AE_MODE_ON))
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+        boolean supportsAeOn = supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
+                CaptureRequest.CONTROL_AE_MODE_ON);
+        boolean supportsAeAutoFlash = supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
+                CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+        boolean supportsAeAlwaysFlash = supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
+                CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+        int aeMode = CameraFlash.resolveAeMode(flashMode, torchOn, cameraHasFlash,
+                supportsAeOn, supportsAeAutoFlash, supportsAeAlwaysFlash);
+        if (aeMode >= 0) builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode);
         if (supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES,
                 CaptureRequest.CONTROL_AWB_MODE_AUTO))
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
@@ -1080,7 +1128,12 @@ final class CameraLink implements Closeable {
                     CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY))
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
         }
-        if (torchOn) builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
+        int hwFlash = CameraFlash.resolveFlashMode(flashMode,
+                template == CameraDevice.TEMPLATE_STILL_CAPTURE, torchOn, cameraHasFlash,
+                supportsAeAlwaysFlash);
+        builder.set(CaptureRequest.FLASH_MODE, hwFlash);
+        if (aePrecaptureTrigger != CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, aePrecaptureTrigger);
         builder.addTarget(target);
         return builder.build();
     }
@@ -1183,7 +1236,7 @@ final class CameraLink implements Closeable {
                     configured.setRepeatingRequest(preview, previewCallback, handler);
                     diag("camera-preview setRepeatingRequest result=ok camera_id=" + camera.getId());
                     TorchLink.cameraStreaming(camera.getId(), torch);
-                    if (client.pendingStillShots > 0) {
+                    if (!client.pendingStillShots.isEmpty()) {
                         drainDeferredStillShots(client);
                     }
                 } catch (CameraAccessException | IllegalStateException e) {
@@ -1526,20 +1579,20 @@ final class CameraLink implements Closeable {
     private void finishInFlightJpeg(Client client) {
         if (client.inFlightJpegStills > 0) client.inFlightJpegStills--;
         if (client.inFlightJpegStills == 0 && client == activeClient && current == client
-                && session != null && !stillReaderIsJpeg && client.pendingStillShots > 0) {
+                && session != null && !stillReaderIsJpeg && !client.pendingStillShots.isEmpty()) {
             drainDeferredStillShots(client);
         }
     }
 
     private void drainDeferredStillShots(Client client) {
-        if (client.pendingStillShots <= 0 || current != client || activeClient != client || session == null)
+        if (client.pendingStillShots.isEmpty() || current != client || activeClient != client || session == null)
             return;
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
         if (stillReader != null) {
             firePendingAfCaptures();
         } else {
-            client.pendingPreviewShots += client.pendingStillShots;
-            client.pendingStillShots = 0;
+            client.pendingPreviewShots += client.pendingStillShots.size();
+            client.pendingStillShots.clear();
         }
     }
 
@@ -1657,78 +1710,223 @@ final class CameraLink implements Closeable {
         livePhotos.setLiveEnabled(guestLivePhotoOn);
     }
 
-    private void captureStill(Client client) {
+    private void captureStill(Client client, int flashMode) {
         if (disabled || closed || paused) { diag("camera-still skip reason=" + (disabled ? "camera-disabled" : "inactive")); return; }
         if (current != client || closed) return;
-        diag("camera-jpeg shutter request pendingPreview=" + client.pendingPreviewShots
-                + " pendingStill=" + client.pendingStillShots + " jpeg=" + stillReaderIsJpeg);
+        diag("camera-jpeg shutter request flash=" + flashMode + " pendingPreview=" + client.pendingPreviewShots
+                + " pendingStill=" + client.pendingStillShots.size() + " jpeg=" + stillReaderIsJpeg);
         if (activeClient != client || session == null) {
             // If a shutter arrives while paused/reopening, keep it queued on the surviving Client.
-            client.pendingStillShots++;
+            client.pendingStillShots.addLast(flashMode);
             return;
         }
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) {
             // Keep non-JPEG stills behind any in-flight JPEG from an earlier session so still
             // delivery remains strictly FIFO across a JPEG-to-YUV/preview fallback on resume.
-            client.pendingStillShots++;
+            client.pendingStillShots.addLast(flashMode);
             return;
         }
-        if (stillReader == null) { client.pendingPreviewShots++; return; }
+        if (activeFlashCaptureMode != 0) {
+            client.pendingStillShots.addLast(flashMode);
+            return;
+        }
+        if (stillReader == null) { client.pendingStillShots.addLast(flashMode); return; }
         if (cameraHasAutoFocus && (lastAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
                 || lastAfState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN)) {
-            client.pendingStillShots++;
+            client.pendingStillShots.addLast(flashMode);
             if (!afTimeoutScheduled) {
                 afTimeoutScheduled = true;
                 handler.postDelayed(afCaptureTimeout, 350);
             }
             return;
         }
-        if (client.pendingStillShots > 0) {
-            client.pendingStillShots++;
+        if (!client.pendingStillShots.isEmpty()) {
+            client.pendingStillShots.addLast(flashMode);
             firePendingAfCaptures();
             return;
         }
-        fireStillCapture(client);
+        startStillCapture(client, flashMode);
     }
 
     private void firePendingAfCaptures() {
         handler.removeCallbacks(afCaptureTimeout);
         afTimeoutScheduled = false;
         Client client = activeClient;
-        if (client == null || current != client || session == null || stillReader == null
-                || client.pendingStillShots <= 0) return;
+        if (client == null || current != client || session == null
+                || client.pendingStillShots.isEmpty()) return;
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
-        int shots = client.pendingStillShots;
-        client.pendingStillShots = 0;
-        for (int i = 0; i < shots; i++) fireStillCapture(client);
+        while (session != null && activeClient == client && current == client
+                && !client.pendingStillShots.isEmpty() && activeFlashCaptureMode == 0) {
+            int flashMode = client.pendingStillShots.removeFirst();
+            startStillCapture(client, flashMode);
+        }
     }
 
-    private void fireStillCapture(Client client) {
+    private void startStillCapture(Client client, int flashMode) {
+        if (current != client || activeClient != client || session == null || stillReader == null) return;
+        boolean supportsAeAutoFlash = supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
+                CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+        boolean supportsAeAlwaysFlash = supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
+                CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+        // Only take the bright-scene Auto shortcut when live exposure metadata confirms bright light.
+        boolean isDarkOrUnknown = lastSceneMeta == null || !lastSceneMeta.isConfirmedBright();
+        if (CameraFlash.needsAePrecapture(flashMode, torchOn, cameraHasFlash,
+                supportsAeAutoFlash, supportsAeAlwaysFlash, lastAeState, isDarkOrUnknown)) {
+            beginAePrecapture(client, flashMode);
+            return;
+        }
+        fireStillCapture(client, flashMode);
+    }
+
+    private void beginAePrecapture(Client client, int flashMode) {
+        if (current != client || activeClient != client || session == null || reader == null) return;
+        activeFlashCaptureMode = flashMode;
+        waitingForAePrecapture = true;
+        precaptureTriggerFrame = -1;
+        final CameraCaptureSession activeSession = session;
+        try {
+            session.setRepeatingRequest(
+                    request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface(), flashMode,
+                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE),
+                    previewCallback, handler);
+            CaptureRequest precapture = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface(),
+                    flashMode, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
+            session.capture(precapture, new CameraCaptureSession.CaptureCallback() {
+                @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest req,
+                                                         TotalCaptureResult result) {
+                    if (s != session || s != activeSession || !waitingForAePrecapture) return;
+                    precaptureTriggerFrame = result.getFrameNumber();
+                    Integer ae = result.get(CaptureResult.CONTROL_AE_STATE);
+                    if (ae != null) {
+                        lastAeState = ae;
+                        if (CameraFlash.isAePrecaptureDone(ae)) finishAePrecapture();
+                    }
+                }
+                @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest req,
+                                                      CaptureFailure failure) {
+                    if (s == session && s == activeSession && waitingForAePrecapture)
+                        finishAePrecapture();
+                }
+            }, handler);
+            handler.removeCallbacks(aePrecaptureTimeout);
+            handler.postDelayed(aePrecaptureTimeout, AE_PRECAPTURE_TIMEOUT_MS);
+        } catch (CameraAccessException | IllegalStateException e) {
+            activeFlashCaptureMode = 0;
+            waitingForAePrecapture = false;
+            precaptureTriggerFrame = -1;
+            lose();
+        }
+    }
+
+    private void finishAePrecapture() {
+        handler.removeCallbacks(aePrecaptureTimeout);
+        if (!waitingForAePrecapture) return;
+        waitingForAePrecapture = false;
+        precaptureTriggerFrame = -1;
+        Client client = activeClient;
+        int flashMode = activeFlashCaptureMode;
+        if (client == null || current != client || session == null) {
+            activeFlashCaptureMode = 0;
+            return;
+        }
+        fireStillCapture(client, flashMode);
+    }
+
+    private void fireStillCapture(Client client, int flashMode) {
         if (current != client || activeClient != client || session == null || stillReader == null) return;
         final long requestSeq = ++stillRequestSequence;
+        final CameraCaptureSession activeSession = session;
+        final boolean finishFlash = activeFlashCaptureMode != 0;
         try {
-            CaptureRequest shot = request(CameraDevice.TEMPLATE_STILL_CAPTURE, stillReader.getSurface());
+            CaptureRequest shot = request(CameraDevice.TEMPLATE_STILL_CAPTURE, stillReader.getSurface(),
+                    flashMode, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
             diag("camera-jpeg lifecycle state=CAPTURE_REQUESTED request=shot-" + requestSeq
-                    + " jpeg=" + stillReaderIsJpeg + " pendingStill=" + client.pendingStillShots);
+                    + " flash=" + flashMode + " ae=" + lastAeState
+                    + " jpeg=" + stillReaderIsJpeg + " pendingStill=" + client.pendingStillShots.size());
             session.capture(shot, new CameraCaptureSession.CaptureCallback() {
                 @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest req,
                                                          TotalCaptureResult result) {
+                    if (finishFlash && s == session && s == activeSession)
+                        finishFlashCapture(client);
                     Object ts = result == null ? null : result.get(CaptureResult.SENSOR_TIMESTAMP);
+                    Integer flashState = result == null ? null : result.get(CaptureResult.FLASH_STATE);
+                    Integer iso = result == null ? null : result.get(CaptureResult.SENSOR_SENSITIVITY);
+                    Long exp = result == null ? null : result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
                     diag("camera-jpeg capture completed request=shot-" + requestSeq
+                            + " flash=" + flashMode + " flashState=" + flashState
+                            + " aeState=" + lastAeState + " iso=" + iso + " exposureNs=" + exp
                             + " timestamp=" + ts);
                 }
                 @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest req,
                                                       CaptureFailure failure) {
                     diag("camera-jpeg lifecycle state=CAPTURE_FAILED request=shot-" + requestSeq
                             + " reason=camera2_capture_failed");
+                    if (finishFlash) finishFlashCapture(client);
                     // A single failed still must not cut the stream or the live preview.
                     if (client.inFlightJpegStills == 0 && client == activeClient && current == client
-                            && client.pendingStillShots > 0) {
+                            && !client.pendingStillShots.isEmpty()) {
                         drainDeferredStillShots(client);
                     }
                 }
             }, handler);
-        } catch (CameraAccessException | IllegalStateException e) { lose(); }
+        } catch (CameraAccessException | IllegalStateException e) {
+            activeFlashCaptureMode = 0;
+            waitingForAePrecapture = false;
+            lose();
+        }
+    }
+
+    private void finishFlashCapture(Client client) {
+        activeFlashCaptureMode = 0;
+        if (session == null || reader == null || current != client || activeClient != client) return;
+        try {
+            session.setRepeatingRequest(
+                    request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()),
+                    previewCallback, handler);
+        } catch (CameraAccessException | IllegalStateException e) {
+            lose();
+            return;
+        }
+        if (!client.pendingStillShots.isEmpty()) drainDeferredStillShots(client);
+    }
+
+    private void maybeSendSceneMeta(TotalCaptureResult result) {
+        Client client = activeClient;
+        if (client == null || current != client || closed || !client.sceneMetaEnabled
+                || activeFlashCaptureMode != 0 || torchOn) return;
+        boolean aeSettled = lastAeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                || lastAeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+                || lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED;
+        if (!aeSettled) {
+            if (++unstableAeFrames < 10) return;
+        } else {
+            unstableAeFrames = 0;
+        }
+        Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+        Float aperture = result.get(CaptureResult.LENS_APERTURE);
+        boolean prevDark = lastSceneMeta != null ? lastSceneMeta.isDark() : lastKnownDarkScene;
+        CameraFlash.SceneMeta meta = CameraFlash.computeSceneMeta(
+                expNs != null ? expNs : 0L,
+                iso != null ? iso : 0,
+                aperture != null ? aperture : cameraAperture,
+                lastAeState,
+                prevDark);
+        lastSceneMeta = meta;
+        lastKnownDarkScene = meta.isDark();
+        framesSinceSceneMeta++;
+        if (!CameraFlash.shouldSendSceneMeta(lastSentSceneMeta, meta, framesSinceSceneMeta)) return;
+        lastSentSceneMeta = meta;
+        framesSinceSceneMeta = 0;
+        byte[] packet = CameraFlash.encodeSceneMeta(meta);
+        sender.post(() -> {
+            if (current != client || closed) return;
+            try {
+                client.socket.getOutputStream().write(packet);
+            } catch (IOException e) {
+                disconnect(client.socket);
+            }
+        });
     }
 
     private void setTorch(boolean on) {
@@ -1737,6 +1935,7 @@ final class CameraLink implements Closeable {
             if (session == null) return;
             if (torchOn != on) {
                 torchOn = on;
+                if (activeFlashCaptureMode != 0) { TorchLink.cameraTorchSet(torch, torchOn); return; }
                 try {
                     session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), previewCallback, handler);
                 } catch (CameraAccessException | IllegalStateException e) {
@@ -1772,7 +1971,19 @@ final class CameraLink implements Closeable {
         generation++;
         handler.removeCallbacks(afCaptureTimeout);
         afTimeoutScheduled = false;
+        handler.removeCallbacks(aePrecaptureTimeout);
+        if (activeFlashCaptureMode != 0 && activeClient != null && activeClient == current && !closed) {
+            activeClient.pendingStillShots.addFirst(activeFlashCaptureMode);
+        }
+        activeFlashCaptureMode = 0;
+        waitingForAePrecapture = false;
+        precaptureTriggerFrame = -1;
         lastAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE;
+        lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
+        lastSceneMeta = null;
+        lastSentSceneMeta = null;
+        framesSinceSceneMeta = 0;
+        unstableAeFrames = 0;
         handler.removeCallbacks(applyZoomTask);
         lastPhysicalId = null;
         lastObservedZoomRatio = null;
@@ -1786,6 +1997,8 @@ final class CameraLink implements Closeable {
         if (camera != null) { camera.close(); camera = null; }
         cameraInfo = null;
         cameraHasAutoFocus = false;
+        cameraHasFlash = false;
+        cameraAperture = 1.8f;
         stillReaderIsJpeg = false;
         previewDowngraded = false;
         stillDowngradedToYuv = false;

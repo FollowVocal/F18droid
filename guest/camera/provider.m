@@ -83,6 +83,23 @@ static int camera_diag_create_exit(int status) {
 #define TORCH_FLAG_KNOWN (1u << 3)
 #define TORCH_FLAG_BRIDGE_ENABLED (1u << 4)
 
+#define CAMERA_CMD_STILL_FLASH_OFF 1u
+#define CAMERA_CMD_STILL_FLASH_ON 3u
+#define CAMERA_CMD_STILL_FLASH_AUTO 4u
+#define CAMERA_CMD_ENABLE_SCENE_META 5u
+#define CAMERA_FRAME_TAG_SCENE_META 2u
+#define SCENE_META_AE_STABLE (1u << 0)
+#define SCENE_META_AE_LIMITS_REACHED (1u << 1)
+#define SCENE_META_DARK_SCENE (1u << 2)
+
+struct __attribute__((packed)) SceneMeta {
+  uint32_t flags;
+  int32_t lux;
+  float normalizedSnr;
+  float exposureTimeSec;
+  int32_t agc;
+};
+
 struct __attribute__((packed)) TorchRequest {
   uint32_t magic;
   uint32_t on;
@@ -125,6 +142,7 @@ struct StreamState {
   bool pumping;
   pthread_t pumpThread;
   bool hasPumpThread;
+  struct SceneMeta sceneMeta;
 };
 
 static uint64_t torch_now_ns(void) {
@@ -344,6 +362,22 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
   return 0;
 }
 
+static uint8_t flash_command_for_value(id value) {
+  if (!value) return CAMERA_CMD_STILL_FLASH_OFF;
+  if ([value isKindOfClass:[NSString class]]) {
+    NSString *mode = (NSString *)value;
+    if ([mode isEqualToString:@"ForceFlashOn"]) return CAMERA_CMD_STILL_FLASH_ON;
+    if ([mode isEqualToString:@"Auto"]) return CAMERA_CMD_STILL_FLASH_AUTO;
+    return CAMERA_CMD_STILL_FLASH_OFF;
+  }
+  if ([value isKindOfClass:[NSNumber class]]) {
+    int mode = [(NSNumber *)value intValue];
+    if (mode == 1) return CAMERA_CMD_STILL_FLASH_ON;
+    if (mode == 2) return CAMERA_CMD_STILL_FLASH_AUTO;
+  }
+  return CAMERA_CMD_STILL_FLASH_OFF;
+}
+
 static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
                        CFTypeRef *out) {
   (void)a;
@@ -393,6 +427,15 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     *out = CFRetain((CFTypeRef) @(level));
     return 0;
   }
+  if (CFEqual(k, CFSTR("FlashMode"))) {
+    if (!torch_host_has_flash(state)) return -12784;
+    pthread_mutex_lock(&state->lock);
+    id mode = state->properties[@"FlashMode"];
+    if (!mode) mode = @"ForceFlashOff";
+    *out = CFRetain((CFTypeRef)mode);
+    pthread_mutex_unlock(&state->lock);
+    return 0;
+  }
   pthread_mutex_lock(&state->lock);
   id v = state->properties[(NSString *)k];
   if (v) {
@@ -407,8 +450,10 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     for (NSString *name in @[@"PixelSize", @"FocalLength", @"LensFNumber"])
       if (state->properties[name]) props[name] = empty;
     pthread_mutex_unlock(&state->lock);
-    if (torch_host_has_flash(state))
+    if (torch_host_has_flash(state)) {
       props[@"TorchLevel"] = [NSDictionary dictionary];
+      props[@"FlashMode"] = [NSDictionary dictionary];
+    }
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
@@ -494,12 +539,22 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   if (CFEqual(k, CFSTR("TorchLevel")))
     return torch_set_level(state, v);
+  if (CFEqual(k, CFSTR("FlashMode")) && !torch_host_has_flash(state))
+    return -12784;
   if (CFEqual(k, CFSTR("StillImageCaptureNow"))) {
     int err = -12780;
     pthread_mutex_lock(&state->lock);
     NSDictionary *props = state->properties;
     if (state->control && state->hasStillOutput) {
-      const uint8_t shutter = 1;
+      id flashVal = nil;
+      if (v && [(id)v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *opts = (NSDictionary *)v;
+        flashVal = opts[@"FlashMode"];
+        if (!flashVal) flashVal = opts[@"CMIOFlashMode"];
+      }
+      if (!flashVal) flashVal = props[@"FlashMode"];
+      const uint8_t shutter =
+          state->front ? CAMERA_CMD_STILL_FLASH_OFF : flash_command_for_value(flashVal);
       ssize_t n;
       do {
         n = send(state->control - 1, &shutter, 1, MSG_DONTWAIT);
@@ -783,6 +838,13 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   active = (state->session == session && state->control != 0);
   pthread_mutex_unlock(&state->lock);
 
+  if (active) {
+    const uint8_t enableMeta = CAMERA_CMD_ENABLE_SCENE_META;
+    ssize_t en;
+    do {
+      en = send(fd, &enableMeta, 1, MSG_DONTWAIT);
+    } while (en < 0 && errno == EINTR);
+  }
   struct FrameSize sizes[2];
   bool handshake = active && read_all(fd, sizes, sizeof(sizes)) &&
                    supported_size(sizes[0]) && supported_size(sizes[1]);
@@ -804,6 +866,16 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     while (buf && active) {
       uint8_t tag = 0;
       if (!read_all(fd, &tag, 1)) break;
+      if (tag == CAMERA_FRAME_TAG_SCENE_META) {
+        struct SceneMeta nextMeta;
+        if (!read_all(fd, &nextMeta, sizeof(nextMeta))) break;
+        if (isfinite(nextMeta.normalizedSnr) && isfinite(nextMeta.exposureTimeSec)) {
+          pthread_mutex_lock(&state->lock);
+          state->sceneMeta = nextMeta;
+          pthread_mutex_unlock(&state->lock);
+        }
+        continue;
+      }
       if (tag != 0 && tag != 1 && tag != 3) break;
       bool isStill = tag == 1 || tag == 3;
       int sizeIndex = isStill ? 1 : 0;
@@ -1196,6 +1268,8 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->device = path;
     state->port = CFRetain((CFStringRef)port);
     state->unique = CFRetain((CFStringRef)name);
+    state->sceneMeta = (struct SceneMeta){
+        SCENE_META_AE_STABLE, 400, 32.0f, 1.0f / 100.0f, 256};
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];
     [streams addObject:(id)stream];
     CFRelease(stream);
