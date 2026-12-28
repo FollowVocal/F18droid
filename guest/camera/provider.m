@@ -27,16 +27,6 @@
 
 extern bool cameraEncoderStarting(void);
 
-static void provider_probe(const char *fmt, ...) {
-  FILE *f = fopen("/private/var/mobile/Media/iDroidPhotoInbox/provider-probe.log", "a");
-  if (!f) return;
-  va_list ap;
-  va_start(ap, fmt);
-  vfprintf(f, fmt, ap);
-  va_end(ap);
-  fputc('\n', f);
-  fclose(f);
-}
 
 #ifndef IDROID_CAMERA_PROFILE_PATH
 #define IDROID_CAMERA_PROFILE_PATH \
@@ -359,14 +349,6 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   (void)a;
   *out = NULL;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
-  {
-    NSString *kn = (NSString *)k;
-    if ([kn rangeOfString:@"live" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-      id pv = state && state->properties ? state->properties[kn] : nil;
-      provider_probe("STREAM-COPY %s found=%s value=%s", kn.UTF8String,
-                     pv ? "yes" : "no", pv ? [(id)pv description].UTF8String : "-");
-    }
-  }
   enum { minFrameRate = 15, maxFrameRate = 30 };
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
@@ -516,25 +498,6 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     int err = -12780;
     pthread_mutex_lock(&state->lock);
     NSDictionary *props = state->properties;
-    NSArray *outNames = @[@"VideoOutputsEnabled", @"VideoOutputHandlers",
-                          @"VideoOutputConfigurations", @"CaptureStreamFormat",
-                          @"PhotoMode", @"StillImageCaptureState"];
-    for (NSString *key in outNames) {
-      id pv = props[key];
-      if (!pv) continue;
-      if ([pv isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *pd = (NSDictionary *)pv;
-        NSArray *ks = [pd.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        provider_probe("NOW %s keys=%s", key.UTF8String,
-                       [[ks componentsJoinedByString:@","] UTF8String]);
-      } else {
-        provider_probe("NOW %s=%s", key.UTF8String, [[(id)pv description] UTF8String]);
-      }
-    }
-    NSString *desc = v ? [(id)v description] : @"NULL";
-    provider_probe("NOW sicon type=%s value=%s", v ? CFGetTypeID(v) == CFDictionaryGetTypeID() ? "dict" :
-                   CFGetTypeID(v) == CFNumberGetTypeID() ? "number" : "other" : "null",
-                   desc.UTF8String);
     if (state->control && state->hasStillOutput) {
       const uint8_t shutter = 1;
       ssize_t n;
@@ -552,25 +515,6 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (!state->properties)
     state->properties = [[NSMutableDictionary alloc] init];
   const bool outputProperty = is_output_dictionary_property(k);
-  if (outputProperty && v && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
-    NSDictionary *incoming = (NSDictionary *)v;
-    NSArray *ks = [incoming.allKeys sortedArrayUsingSelector:@selector(compare:)];
-    NSDictionary *prev = state->properties[name];
-    NSArray *pk = [prev isKindOfClass:[NSDictionary class]] ?
-        [[prev allKeys] sortedArrayUsingSelector:@selector(compare:)] : @[];
-    provider_probe("SETOUT %s incoming=%s prev=%s", name.UTF8String,
-                   [[ks componentsJoinedByString:@","] UTF8String],
-                   [[pk componentsJoinedByString:@","] UTF8String]);
-  } else {
-    NSString *desc = v ? [(id)v description] : @"NULL";
-    if (desc.length > 200) desc = [desc substringToIndex:200];
-    provider_probe("SETP %s type=%s value=%s", name.UTF8String,
-                   v ? CFGetTypeID(v) == CFDictionaryGetTypeID() ? "dict" :
-                   CFGetTypeID(v) == CFArrayGetTypeID() ? "array" :
-                   CFGetTypeID(v) == CFNumberGetTypeID() ? "number" :
-                   CFGetTypeID(v) == CFBooleanGetTypeID() ? "bool" : "other" : "null",
-                   desc.UTF8String);
-  }
   if (outputProperty) {
     state->outputsChanged = true;
   } else if (v && CFGetTypeID(v) != CFNumberGetTypeID() && CFGetTypeID(v) != CFBooleanGetTypeID()) {
@@ -1128,11 +1072,6 @@ static int device_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
                        CFTypeRef *out) {
   (void)a;
   *out = NULL;
-  {
-    NSString *kn = (NSString *)k;
-    if ([kn rangeOfString:@"live" options:NSCaseInsensitiveSearch].location != NSNotFound)
-      provider_probe("DEV-COPY %s", kn.UTF8String);
-  }
   if (CFEqual(k, CFSTR("SupportedPropertiesDictionary")))
     *out = CFRetain((CFTypeRef) @{
       @"StreamArray" : [NSDictionary dictionary],

@@ -288,6 +288,7 @@ static void importLive(NSString *rawName, NSString *jpgName) {
   NSData *jpeg = [NSData dataWithContentsOfFile:jpgPath];
   NSString *pcmPath = [[rawPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"pcm"];
   NSData *pcm = [NSData dataWithContentsOfFile:pcmPath];
+  if (pcm) [[NSFileManager defaultManager] removeItemAtPath:pcmPath error:nil];
   if (raw.length < 24 || jpeg.length == 0) { importing = NO; return; }
   const uint8_t *h = raw.bytes;
   uint32_t magic = rd32(h), w = rd32(h + 4), ht = rd32(h + 8), fps = rd32(h + 12), count = rd32(h + 16);
