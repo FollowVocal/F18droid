@@ -256,7 +256,9 @@ final class Kernel {
         // Android hardware decoder. Only tell the kernel when the host socket is live, so
         // a missing decoder never replaces the guest's built-in factory.
         closeVideo();
-        if (Device.current(c) == Device.IOS18)
+        // Both iOS profiles play back through the Android hardware decoder. Each
+        // profile's dyld cache has its own videocodecd symbol addresses (avc.h).
+        if (Device.current(c).ios())
             video = VideoDecoderLink.forBoot(home, new java.util.ArrayList<>(
                     java.util.Collections.singletonList("--avc-decoder")), false);
         boolean avcDecoder = video != null;
@@ -293,7 +295,7 @@ final class Kernel {
 
     /** Reattaches decoder bridge and media watcher to a Guest boot started by an earlier process. */
     private static void attachVideoSupport(Context c, File home) {
-        if (Device.current(c) != Device.IOS18) return;
+        if (!Device.current(c).ios()) return;
         if (video == null) video = VideoDecoderLink.reattach(home, false);
         CameraVideoGallery.start(c, home);
     }
