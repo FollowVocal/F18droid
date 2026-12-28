@@ -196,7 +196,7 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
       (__bridge CFArrayRef)@[ metaSpec ], &metaFD);
   AVAssetWriterInput *metaIn = nil;
   AVAssetWriterInputMetadataAdaptor *metaAd = nil;
-  if (metaStatus == noErr && metaFD) {
+  if (0 && metaStatus == noErr && metaFD) {
     metaIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeMetadata
                                                outputSettings:nil
                                            sourceFormatHint:metaFD];
