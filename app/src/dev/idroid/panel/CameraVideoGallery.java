@@ -561,9 +561,41 @@ final class CameraVideoGallery {
                 ok = true;
                 break;
             }
+            if ("hvc1".equals(format) || "hev1".equals(format)) {
+                if (boxEnd - q < 86) throw new MovFormatException(format + " entry too short");
+                out.sampleEntry = format;
+                out.width = buf.getShort(q + 32) & 0xFFFF;
+                out.height = buf.getShort(q + 34) & 0xFFFF;
+                if (out.width <= 0 || out.height <= 0)
+                    throw new MovFormatException(format + " has invalid dimensions " + out.width + "x" + out.height);
+                parseHvcC(buf, q + 86, boxEnd, out);
+                ok = true;
+                break;
+            }
             q = boxEnd;
         }
-        if (!ok) throw new MovFormatException("stsd has no avc1 sample entry");
+        if (!ok) throw new MovFormatException("stsd has no avc1/hvc1 sample entry");
+    }
+
+    /** HEVC decoder configuration (hvcC) inside an hvc1/hev1 sample entry. */
+    private static void parseHvcC(ByteBuffer buf, int p, int end, MovInfo out) throws MovFormatException {
+        int q = p;
+        int hvccEnd = -1;
+        while (q < end) {
+            long[] b = box(buf, q, end, out.sampleEntry);
+            String type = fourcc(buf, q + 4);
+            int boxEnd = q + (int) b[0];
+            if ("hvcC".equals(type)) { hvccEnd = boxEnd; p = q + 8; break; }
+            q = boxEnd;
+        }
+        if (hvccEnd < 0) throw new MovFormatException(out.sampleEntry + " missing hvcC");
+        if (hvccEnd - p < 23) throw new MovFormatException("hvcC too short");
+        int version = buf.get(p) & 0xFF;
+        if (version != 1) throw new MovFormatException("hvcC configurationVersion=" + version);
+        out.lengthSize = (buf.get(p + 21) & 0x03) + 1;
+        if (out.lengthSize != 4) throw new MovFormatException("hvcC lengthSize=" + out.lengthSize + " (expected 4)");
+        int arrays = buf.get(p + 22) & 0xFF;
+        if (arrays < 1) throw new MovFormatException("hvcC has no arrays");
     }
 
     private static void parseAvcC(ByteBuffer buf, int p, int end, MovInfo out) throws MovFormatException {
