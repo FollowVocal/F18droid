@@ -302,9 +302,11 @@ final class HeifExifInjector {
         byte[] cdsc = new byte[CDSC_SIZE];
         putU32(cdsc, 0, CDSC_SIZE);
         cdsc[4] = 'c'; cdsc[5] = 'd'; cdsc[6] = 's'; cdsc[7] = 'c';
-        putU16(cdsc, 8, primaryId);
+        // Stagefright ItemReference parses cdsc with the metadata item as the source
+        // (mItemId) and the described image as the target.
+        putU16(cdsc, 8, exifItemId);
         putU16(cdsc, 10, 1);
-        putU16(cdsc, 12, exifItemId);
+        putU16(cdsc, 12, primaryId);
         b.write(cdsc, 0, cdsc.length);
         return b.toByteArray();
     }
