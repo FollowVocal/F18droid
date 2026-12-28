@@ -159,8 +159,24 @@ static BOOL appendLivePcmChunk(AVAssetWriterInput *audioIn, CMAudioFormatDescrip
   return appended;
 }
 
+static CGAffineTransform liveVideoTransformForOrientation(int orientation) {
+  switch (orientation) {
+    case 2: return CGAffineTransformMakeScale(-1, 1);
+    case 3: return CGAffineTransformMakeRotation(M_PI);
+    case 4: return CGAffineTransformMakeScale(1, -1);
+    case 5: return CGAffineTransformConcat(CGAffineTransformMakeScale(-1, 1),
+                                           CGAffineTransformMakeRotation(-M_PI_2));
+    case 6: return CGAffineTransformMakeRotation(M_PI_2);
+    case 7: return CGAffineTransformConcat(CGAffineTransformMakeScale(-1, 1),
+                                           CGAffineTransformMakeRotation(M_PI_2));
+    case 8: return CGAffineTransformMakeRotation(-M_PI_2);
+    default: return CGAffineTransformIdentity;
+  }
+}
+
 static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fps, int count,
-                                int pre, NSData *pcm, NSString *uuid) {
+                                int pre, NSData *pcm, NSString *uuid, int orientation,
+                                NSString *make, NSString *model, NSString *software) {
   const uint8_t *bytes = raw.bytes;
   NSUInteger frameBytes = (NSUInteger)w * h * 3 / 2;
   if (raw.length < 24 + frameBytes * (NSUInteger)count) return nil;
@@ -176,7 +192,8 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
   AVAssetWriterInput *in = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                                               outputSettings:vs];
   in.expectsMediaDataInRealTime = NO;
-  in.transform = CGAffineTransformMakeRotation(M_PI_2);
+  // Match the paired still JPEG's display orientation (never assume back-camera 6).
+  in.transform = liveVideoTransformForOrientation(orientation);
   NSDictionary *pba = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
                         (id)kCVPixelBufferWidthKey: @(w), (id)kCVPixelBufferHeightKey: @(h)};
   AVAssetWriterInputPixelBufferAdaptor *ad =
@@ -224,10 +241,30 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     if ([writer canAddInput:audioIn]) [writer addInput:audioIn];
     else audioIn = nil;
   }
+  NSMutableArray *movieMeta = [NSMutableArray array];
   AVMutableMetadataItem *cid = [AVMutableMetadataItem metadataItem];
   cid.identifier = AVMetadataIdentifierQuickTimeMetadataContentIdentifier;
   cid.value = uuid;
-  writer.metadata = @[cid];
+  [movieMeta addObject:cid];
+  if (make.length) {
+    AVMutableMetadataItem *m = [AVMutableMetadataItem metadataItem];
+    m.identifier = AVMetadataIdentifierQuickTimeMetadataMake;
+    m.value = make;
+    [movieMeta addObject:m];
+  }
+  if (model.length) {
+    AVMutableMetadataItem *m = [AVMutableMetadataItem metadataItem];
+    m.identifier = AVMetadataIdentifierQuickTimeMetadataModel;
+    m.value = model;
+    [movieMeta addObject:m];
+  }
+  if (software.length) {
+    AVMutableMetadataItem *m = [AVMutableMetadataItem metadataItem];
+    m.identifier = AVMetadataIdentifierQuickTimeMetadataSoftware;
+    m.value = software;
+    [movieMeta addObject:m];
+  }
+  writer.metadata = movieMeta;
   if (![writer startWriting]) { [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; return nil; }
   [writer startSessionAtSourceTime:kCMTimeZero];
   int appended = 0;
@@ -254,7 +291,7 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     CVPixelBufferLockBaseAddress(pb, 0);
     uint8_t *dst = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
     size_t stride = CVPixelBufferGetBytesPerRow(pb);
-    const uint8_t *frame = bytes + 24 + (NSUInteger)i * frameBytes;
+    const uint8_t *frame = bytes + 28 + (NSUInteger)i * frameBytes;
     const uint8_t *yplane = frame;
     const uint8_t *uv = frame + w * h;
     for (int y = 0; y < h; y++) {
@@ -337,7 +374,8 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
   return path;
 }
 
-static NSString *writeLiveJpeg(NSData *jpeg, NSString *dir, NSString *uuid) {
+static NSString *writeLiveJpeg(NSData *jpeg, NSString *dir, NSString *uuid, int orientation,
+                               NSString *make, NSString *model, NSString *software) {
   NSString *path = [dir stringByAppendingPathComponent:
       [NSString stringWithFormat:@".live-%@.jpg", [[NSUUID UUID] UUIDString]]];
   CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, NULL);
@@ -345,27 +383,49 @@ static NSString *writeLiveJpeg(NSData *jpeg, NSString *dir, NSString *uuid) {
   CGImageDestinationRef dest = CGImageDestinationCreateWithURL(
       (__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.jpeg"), 1, NULL);
   if (!dest) { CFRelease(src); return nil; }
-  // Preserve the real Camera2 EXIF/TIFF metadata (time, exposure, lens, hardware Make/Model)
-  // and the source orientation; only add the Live Photo content identifier and keep JPEG quality.
+  // Preserve the real exposure/lens metadata, override only the virtual capture identity
+  // and the unified orientation selected by the Host for this shutter.
   CFDictionaryRef srcProps = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
   NSMutableDictionary *props = srcProps ? [(__bridge NSDictionary *)srcProps mutableCopy]
                                         : [NSMutableDictionary dictionary];
   if (srcProps) CFRelease(srcProps);
   props[(id)kCGImageDestinationLossyCompressionQuality] = @0.92;
+  NSMutableDictionary *tiff = [NSMutableDictionary dictionary];
+  id existingTiff = props[(id)kCGImagePropertyTIFFDictionary];
+  if ([existingTiff isKindOfClass:[NSDictionary class]]) [tiff addEntriesFromDictionary:existingTiff];
+  if (make.length) tiff[(id)kCGImagePropertyTIFFMake] = make;
+  if (model.length) tiff[(id)kCGImagePropertyTIFFModel] = model;
+  if (software.length) tiff[(id)kCGImagePropertyTIFFSoftware] = software;
+  props[(id)kCGImagePropertyTIFFDictionary] = tiff;
+  props[(id)kCGImagePropertyOrientation] = @(orientation >= 1 && orientation <= 8 ? orientation : 1);
   NSMutableDictionary *apple = [NSMutableDictionary dictionary];
   id existingApple = props[(id)kCGImagePropertyMakerAppleDictionary];
   if ([existingApple isKindOfClass:[NSDictionary class]]) [apple addEntriesFromDictionary:existingApple];
   apple[@"17"] = uuid;
   props[(id)kCGImagePropertyMakerAppleDictionary] = apple;
-  if (!props[(id)kCGImagePropertyOrientation]) {
-    props[(id)kCGImagePropertyOrientation] = @6;
-  }
   CGImageDestinationAddImageFromSource(dest, src, 0, (__bridge CFDictionaryRef)props);
   BOOL ok = CGImageDestinationFinalize(dest);
   CFRelease(dest);
   CFRelease(src);
   if (!ok) { [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; return nil; }
   return path;
+}
+
+static NSDictionary *readTextMeta(NSString *path) {
+  NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  if (!text.length) return @{};
+  NSMutableDictionary *out = [NSMutableDictionary dictionary];
+  for (NSString *line in [text componentsSeparatedByCharactersInSet:
+                             [NSCharacterSet newlineCharacterSet]]) {
+    NSRange eq = [line rangeOfString:@"="];
+    if (eq.location == NSNotFound) continue;
+    NSString *key = [[line substringToIndex:eq.location]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSString *value = [[line substringFromIndex:eq.location + 1]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if (key.length && value.length) out[key] = value;
+  }
+  return out;
 }
 
 static BOOL importing = NO;
@@ -378,12 +438,22 @@ static void importLive(NSString *rawName, NSString *jpgName) {
   NSString *pcmPath = [[rawPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"pcm"];
   NSData *pcm = [NSData dataWithContentsOfFile:pcmPath];
   if (pcm) [[NSFileManager defaultManager] removeItemAtPath:pcmPath error:nil];
+  NSString *metaPath = [[rawPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"meta"];
+  NSDictionary *meta = readTextMeta(metaPath);
+  NSString *make = [meta[@"make"] isKindOfClass:[NSString class]] ? meta[@"make"] : @"Apple";
+  NSString *model = [meta[@"model"] isKindOfClass:[NSString class]] ? meta[@"model"] : @"iPhone 16 Pro";
+  NSString *software = [meta[@"software"] isKindOfClass:[NSString class]]
+      ? meta[@"software"] : @"F18droid virtual camera";
   if (raw.length < 24 || jpeg.length == 0) { importing = NO; return; }
   const uint8_t *h = raw.bytes;
   uint32_t magic = rd32(h), w = rd32(h + 4), ht = rd32(h + 8), fps = rd32(h + 12), count = rd32(h + 16);
   int pre = (int)rd32(h + 20);
+  int headerLen = raw.length >= 28 ? 28 : 24;
+  int orientation = headerLen == 28 ? (int)rd32(h + 24) : 6;
+  if (orientation < 1 || orientation > 8) orientation = 1;
   if (pre < 0 || pre >= (int)count) pre = (int)count / 2;
-  if (magic != 0x4556494c || w != 480 || ht != 360 || fps != 24 || count < 6 || count > 120) {
+  if (magic != 0x4556494c || w != 480 || ht != 360 || fps != 24 || count < 6 || count > 120 ||
+      raw.length < (NSUInteger)headerLen + (NSUInteger)count * 480 * 360 * 3 / 2) {
     appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=bad_header", timestamp(), rawName]);
     importing = NO;
     return;
@@ -395,8 +465,9 @@ static void importLive(NSString *rawName, NSString *jpgName) {
       return;
     }
     NSString *uuid = [[NSUUID UUID] UUIDString];
-    NSString *movPath = writeLiveMovie(raw, kInbox, (int)w, (int)ht, (int)fps, (int)count, pre, pcm, uuid);
-    NSString *stillPath = movPath ? writeLiveJpeg(jpeg, kInbox, uuid) : nil;
+    NSString *movPath = writeLiveMovie(raw, kInbox, (int)w, (int)ht, (int)fps, (int)count, pre, pcm,
+                                       uuid, orientation, make, model, software);
+    NSString *stillPath = movPath ? writeLiveJpeg(jpeg, kInbox, uuid, orientation, make, model, software) : nil;
     if (!movPath || !stillPath) {
       appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=encode_failed", timestamp(), rawName]);
       if (movPath) [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
@@ -430,6 +501,8 @@ static void importLive(NSString *rawName, NSString *jpgName) {
         [[NSFileManager defaultManager] moveItemAtPath:rawPath toPath:[doneDir stringByAppendingPathComponent:rawName] error:nil];
         [[NSFileManager defaultManager] moveItemAtPath:jpgPath toPath:[doneDir stringByAppendingPathComponent:jpgName] error:nil];
         [[NSFileManager defaultManager] moveItemAtPath:movPath toPath:[doneDir stringByAppendingPathComponent:movPath.lastPathComponent] error:nil];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:metaPath])
+          [[NSFileManager defaultManager] moveItemAtPath:metaPath toPath:[doneDir stringByAppendingPathComponent:metaPath.lastPathComponent] error:nil];
         NSString *liveStem = stem;
         NSRange us = [liveStem rangeOfString:@"_" options:NSBackwardsSearch];
         if (us.location != NSNotFound) {
@@ -447,10 +520,10 @@ static void importLive(NSString *rawName, NSString *jpgName) {
             }
           }
         }
-        appendStatus([NSString stringWithFormat:@"%@ ok live file=%@ frames=%u jpeg=%lu mov=%llu live=%d asset=%@",
+        appendStatus([NSString stringWithFormat:@"%@ ok live file=%@ frames=%u jpeg=%lu mov=%llu live=%d orientation=%d make=%@ model=%@ asset=%@",
                       timestamp(), rawName, count, (unsigned long)jpeg.length,
                       [[[NSFileManager defaultManager] attributesOfItemAtPath:[doneDir stringByAppendingPathComponent:movPath.lastPathComponent] error:nil][NSFileSize] unsignedLongLongValue],
-                      live ? 1 : 0, ident ?: @"-"]);
+                      live ? 1 : 0, orientation, make, model, ident ?: @"-"]);
       } else {
         [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
         [[NSFileManager defaultManager] removeItemAtPath:stillPath error:nil];

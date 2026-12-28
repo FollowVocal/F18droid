@@ -234,8 +234,13 @@ final class CameraGallery {
             String stamp = CameraExifMetadata.localTimestamp(captureMillis, zone);
             String offset = CameraExifMetadata.offsetString(captureMillis, zone);
             ExifInterface exif = new ExifInterface(tmp.getAbsolutePath());
-            // Keep the real Camera2 hardware Make/Model/Software and lens/exposure tags.
-            // Only normalize orientation and capture time/offset for the Gallery copy.
+            // Virtual iPhone capture identity for the Guest/Android Gallery copy; keep the
+            // real lens/exposure/ISO/focal/flash tags produced by Camera2 untouched.
+            Device guest = Device.current(context);
+            exif.setAttribute(ExifInterface.TAG_MAKE, VirtualCameraMetadata.MAKE);
+            exif.setAttribute(ExifInterface.TAG_MODEL, guestModel == null || guestModel.isEmpty()
+                    ? VirtualCameraMetadata.model(guest) : guestModel);
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, VirtualCameraMetadata.software(guest));
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, normalized);
             exif.setAttribute(ExifInterface.TAG_DATETIME, stamp);
             exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp);
@@ -280,6 +285,8 @@ final class CameraGallery {
         int orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_UNDEFINED);
         requireEqual("Orientation", String.valueOf(expectedOrientation), String.valueOf(orientation));
+        requireEqual("Make", VirtualCameraMetadata.MAKE, exif.getAttribute(ExifInterface.TAG_MAKE));
+        requireEqual("Model", expectedModelValue, exif.getAttribute(ExifInterface.TAG_MODEL));
         requireEqual("DateTime", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME));
         requireEqual("DateTimeOriginal", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL));
         requireEqual("DateTimeDigitized", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED));

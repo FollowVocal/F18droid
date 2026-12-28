@@ -412,11 +412,13 @@ final class CameraLink implements Closeable {
             }
             socket.setSoTimeout(0);
             client = new Client(socket, mode == 7, mode == 6);
+            // Never force Live Photo back ON when the Guest reconnects a preview/lens.
+            // Keep the tracked Guest toggle (or the initial ON for a fresh Camera open).
             if (Device.current(activity) == Device.IPHONE16PRO) {
-                guestLivePhotoOn = true;
-                livePhotos.setLiveEnabled(true);
+                livePhotos.setLiveEnabled(guestLivePhotoOn);
             }
-            diag("camera-preview client accepted mode=" + mode + " front=" + (mode == 7) + " wide=" + (mode == 6));
+            diag("camera-preview client accepted mode=" + mode + " front=" + (mode == 7) + " wide=" + (mode == 6)
+                    + " live=" + guestLivePhotoOn);
             Client previous;
             List<LocalSocket> staleZoomPeers = null;
             synchronized (this) {
@@ -1368,8 +1370,12 @@ final class CameraLink implements Closeable {
                                 // mirror to the paired Live import/Motion Photo sync. Only if
                                 // Live cannot start (toggle OFF or preview ring too short) fall
                                 // back to exactly one static HEIC/JPEG asset.
+                                int liveOrientation = CameraExifMetadata.orientationForCapture(
+                                        exifOrientation, captureMetadata.sensorOrientation,
+                                        captureMetadata.lensFacing, captureMetadata.deviceRotationDegrees,
+                                        captureMetadata.pixelRotationDegrees);
                                 boolean livePair = livePhotos.captureStill(jpeg,
-                                        captureMetadata.captureTimeMillis, captureId);
+                                        captureMetadata.captureTimeMillis, captureId, liveOrientation);
                                 if (livePair) {
                                     diag("camera-live deferred-static captureId=" + captureId
                                             + " guest_live=1 standalone_heic=deferred android_static=deferred");

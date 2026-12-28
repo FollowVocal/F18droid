@@ -52,6 +52,7 @@ final class LivePhotoCompat {
   private volatile boolean liveEnabled = true;
   private volatile boolean cameraActive = false;
   private volatile boolean audioRunning = false;
+  private volatile int audioGeneration = 0;
   private AudioRecord activeRecord;
   private Thread audioThread;
 
@@ -68,16 +69,22 @@ final class LivePhotoCompat {
     final List<byte[]> frames;
     final int preCount;
     final long shutterElapsedMs;
+    final int exifOrientation;
+    final String model;
+    final String productType;
     final CountDownLatch audioDone = new CountDownLatch(1);
     volatile byte[] pcm;
     Pending(byte[] jpeg, long captureTimeMillis, String suffix, List<byte[]> pre,
-            long shutterElapsedMs) {
+            long shutterElapsedMs, int exifOrientation, String model, String productType) {
       this.jpeg = jpeg;
       this.captureTimeMillis = captureTimeMillis;
       this.suffix = suffix;
       this.frames = pre;
       this.preCount = pre.size();
       this.shutterElapsedMs = shutterElapsedMs;
+      this.exifOrientation = exifOrientation;
+      this.model = model;
+      this.productType = productType;
     }
   }
 
@@ -135,7 +142,7 @@ final class LivePhotoCompat {
    * Returns true only when a Live pair will be produced for this shutter, so the caller
    * can defer the standalone HEIC fallback until it is actually needed.
    */
-  boolean captureStill(byte[] jpeg, long captureTimeMillis, String captureId) {
+  boolean captureStill(byte[] jpeg, long captureTimeMillis, String captureId, int exifOrientation) {
     if (!enabled || jpeg == null || jpeg.length == 0) return false;
     if (!liveEnabled) {
       Log.i(TAG, "camera-live skip guest_toggle=off suffix=" + suffixOf(captureId));
@@ -151,8 +158,10 @@ final class LivePhotoCompat {
         Log.i(TAG, "camera-live skip ring=" + ring.size() + " suffix=" + suffix);
         return false;
       }
+      Device guest = Device.current(context);
       final Pending next = new Pending(jpeg, captureTimeMillis, suffix,
-          new ArrayList<>(ring), SystemClock.elapsedRealtime());
+          new ArrayList<>(ring), SystemClock.elapsedRealtime(), exifOrientation,
+          VirtualCameraMetadata.model(guest), VirtualCameraMetadata.productType(guest));
       pending = next;
       final boolean audioReady = audioRunning;
       new Thread(() -> {
@@ -172,7 +181,8 @@ final class LivePhotoCompat {
       }, "live-photo-audio").start();
     }
     Log.i(TAG, "camera-live trigger suffix=" + suffix + " pre=" + ring.size()
-        + " window_ms=" + (2 * WINDOW_MS) + " audio_ring=" + audioRunning);
+        + " window_ms=" + (2 * WINDOW_MS) + " audio_ring=" + audioRunning
+        + " orientation=" + exifOrientation);
     return true;
   }
 
@@ -188,8 +198,9 @@ final class LivePhotoCompat {
       Log.w(TAG, "camera-live audio skipped permission=denied");
       return;
     }
+    final int gen = ++audioGeneration;
     audioRunning = true;
-    audioThread = new Thread(this::audioLoop, "live-photo-audio-ring");
+    audioThread = new Thread(() -> audioLoop(gen), "live-photo-audio-ring");
     audioThread.start();
   }
 
@@ -198,6 +209,7 @@ final class LivePhotoCompat {
     AudioRecord rec;
     synchronized (this) {
       if (!audioRunning && activeRecord == null && audioThread == null) return;
+      audioGeneration++;
       audioRunning = false;
       t = audioThread;
       rec = activeRecord;
@@ -210,10 +222,13 @@ final class LivePhotoCompat {
     if (t != null) t.interrupt();
   }
 
-  private void audioLoop() {
+  private void audioLoop(int gen) {
     int min = AudioRecord.getMinBufferSize(AUDIO_RATE, AudioFormat.CHANNEL_IN_MONO,
         AudioFormat.ENCODING_PCM_16BIT);
-    if (min <= 0) { audioRunning = false; return; }
+    if (min <= 0) {
+      synchronized (this) { if (audioGeneration == gen) audioRunning = false; }
+      return;
+    }
     AudioRecord rec = null;
     try {
       rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, AUDIO_RATE,
@@ -224,12 +239,12 @@ final class LivePhotoCompat {
         return;
       }
       synchronized (this) {
-        if (!audioRunning) return;
+        if (!audioRunning || audioGeneration != gen) return;
         activeRecord = rec;
       }
       rec.startRecording();
       byte[] buf = new byte[AUDIO_CHUNK];
-      while (audioRunning) {
+      while (audioRunning && audioGeneration == gen) {
         int n = rec.read(buf, 0, buf.length);
         if (n < 0) break;
         if (n == 0) continue;
@@ -248,7 +263,7 @@ final class LivePhotoCompat {
       }
       synchronized (this) {
         if (activeRecord == rec) activeRecord = null;
-        audioRunning = false;
+        if (audioGeneration == gen) audioRunning = false;
       }
     }
   }
@@ -301,32 +316,42 @@ final class LivePhotoCompat {
       File jpgDst = new File(inbox, base + ".jpg");
       File pcmTmp = new File(inbox, "." + base + ".pcm.tmp");
       File pcmDst = new File(inbox, base + ".pcm");
+      File metaTmp = new File(inbox, "." + base + ".meta.tmp");
+      File metaDst = new File(inbox, base + ".meta");
       try {
         try { job.audioDone.await(2400, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
         try (FileOutputStream out = new FileOutputStream(rawTmp)) {
-          ByteBuffer header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+          // Header v2 (28 bytes): legacy 24-byte header + EXIF orientation of the paired JPEG.
+          ByteBuffer header = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN);
           int pre = Math.min(job.preCount, job.frames.size());
           header.putInt(MAGIC).putInt(OUT_W).putInt(OUT_H).putInt(FPS)
-              .putInt(job.frames.size()).putInt(pre);
+              .putInt(job.frames.size()).putInt(pre).putInt(job.exifOrientation);
           out.write(header.array());
           for (byte[] f : job.frames) out.write(f);
         }
         try (FileOutputStream out = new FileOutputStream(jpgTmp)) { out.write(job.jpeg); }
+        try (FileOutputStream out = new FileOutputStream(metaTmp)) {
+          String meta = "make=Apple\nmodel=" + job.model + "\nproductType=" + job.productType
+              + "\nsoftware=" + VirtualCameraMetadata.software(Device.current(context))
+              + "\norientation=" + job.exifOrientation + "\n";
+          out.write(meta.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
         byte[] pcm = job.pcm;
         if (pcm != null && pcm.length > 0) {
           try (FileOutputStream out = new FileOutputStream(pcmTmp)) { out.write(pcm); }
         }
         if (!rawTmp.renameTo(rawDst)) throw new IOException("rename raw failed");
         if (!jpgTmp.renameTo(jpgDst)) { rawDst.delete(); throw new IOException("rename jpg failed"); }
+        if (!metaTmp.renameTo(metaDst)) { rawDst.delete(); jpgDst.delete(); throw new IOException("rename meta failed"); }
         if (pcm != null && pcm.length > 0 && !pcmTmp.renameTo(pcmDst)) pcmDst.delete();
         Log.i(TAG, "camera-live exported suffix=" + job.suffix + " frames=" + job.frames.size()
             + " pre=" + job.preCount + " jpeg=" + job.jpeg.length
-            + " raw=" + (24L + job.frames.size() * FRAME_BYTES)
+            + " raw=" + (28L + job.frames.size() * FRAME_BYTES)
             + " pcm=" + (pcm == null ? 0 : pcm.length)
             + " elapsed_ms=" + (SystemClock.elapsedRealtime() - start));
       } catch (IOException e) {
         rawTmp.delete(); jpgTmp.delete(); rawDst.delete(); jpgDst.delete();
-        pcmTmp.delete(); pcmDst.delete();
+        metaTmp.delete(); metaDst.delete(); pcmTmp.delete(); pcmDst.delete();
         Log.w(TAG, "camera-live export failed suffix=" + job.suffix + " error=" + e);
       }
     }, "live-photo-writer");
