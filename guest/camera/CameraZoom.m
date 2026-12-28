@@ -34,7 +34,6 @@ static BOOL separateWideStream(NSArray *devices) {
 // the rear camera. At graph rebuild Camera applies this multiplier again
 // to the previous zoom, e.g. 1.05687 -> 2.11375, then clamps at 3x.
 static double (*originalFactor)(id, SEL, NSInteger);
-static double d93WideRatio = 1.0;
 static double wideFactor(id self, SEL cmd, NSInteger position) {
   double factor = originalFactor(self, cmd, position);
   return position == 0 && factor == 2.0 ? 1.0 : factor;
@@ -43,7 +42,6 @@ static double wideFactor(id self, SEL cmd, NSInteger position) {
 static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static double probeWideFactor(id self, SEL cmd, NSInteger position) {
   double factor = originalFactor(self, cmd, position);
-  if (position == 0 && factor > 1.0 && factor < 100.0) d93WideRatio = factor;
   cameraZoomLog("superWideToWide position=%ld raw=%.3f", (long)position, factor);
   return factor;
 }
@@ -86,56 +84,17 @@ static void splitZoomFactor(double requested, double hostMaxZoom,
   *outDigital = digital;
 }
 
-// AVFoundation reports UI zoom separately from videoZoomFactor. On a virtual
-// multi-camera device 1.0 internal can mean 0.5 displayed, so CameraZoom must
-// carry the display multiplier into the Host's absolute CONTROL_ZOOM_RATIO.
-// Prefer AVFoundation's own multiplier; D93's profile ratio is the fallback
-// when the device does not publish the newer property.
+// AVFoundation reports UI zoom separately from videoZoomFactor. When the device
+// publishes displayVideoZoomFactorMultiplier, carry it into the Host's absolute
+// CONTROL_ZOOM_RATIO. Do not guess a multiplier from an earlier probe result:
+// that leaked one device's optical ratio into unrelated devices and sessions.
 static double zoomDisplayMultiplier(id self) {
   SEL sel = NSSelectorFromString(@"displayVideoZoomFactorMultiplier");
   if (self && [self respondsToSelector:sel]) {
     double m = ((double (*)(id, SEL))objc_msgSend)(self, sel);
     if (isfinite(m) && m > 0.0 && fabs(m - 1.0) > 0.001) return m;
   }
-  if (d93WideRatio > 1.5) return 1.0 / d93WideRatio;
   return 1.0;
-}
-
-static double optionalZoomDouble(id self, NSString *name, double fallback) {
-  SEL sel = NSSelectorFromString(name);
-  if (!self || ![self respondsToSelector:sel]) return fallback;
-  Method method = class_getInstanceMethod([self class], sel);
-  const char *encoding = method ? method_getTypeEncoding(method) : NULL;
-  if (encoding && encoding[0] == 'f') {
-    float value = ((float (*)(id, SEL))objc_msgSend)(self, sel);
-    return isfinite(value) ? (double)value : fallback;
-  }
-  double value = ((double (*)(id, SEL))objc_msgSend)(self, sel);
-  return isfinite(value) ? value : fallback;
-}
-
-static void logZoomDeviceState(id self, const char *event, double factor) {
-  double multiplier = zoomDisplayMultiplier(self);
-  double minZoom = optionalZoomDouble(self, @"minAvailableVideoZoomFactor", 0.0);
-  double maxZoom = optionalZoomDouble(self, @"maxAvailableVideoZoomFactor", 0.0);
-  SEL switchSel = NSSelectorFromString(@"virtualDeviceSwitchOverVideoZoomFactors");
-  NSArray *switchovers = nil;
-  if (self && [self respondsToSelector:switchSel])
-    switchovers = ((id (*)(id, SEL))objc_msgSend)(self, switchSel);
-  NSInteger deviceType = -1;
-  SEL typeSel = NSSelectorFromString(@"deviceType");
-  if (self && [self respondsToSelector:typeSel])
-    deviceType = ((NSInteger (*)(id, SEL))objc_msgSend)(self, typeSel);
-  NSString *uid = nil;
-  SEL uidSel = NSSelectorFromString(@"uniqueIdentifier");
-  if (self && [self respondsToSelector:uidSel])
-    uid = ((id (*)(id, SEL))objc_msgSend)(self, uidSel);
-  cameraZoomLog("zoom-state %s internal=%.3f multiplier=%.3f display=%.3f "
-                "min=%.3f max=%.3f type=%ld switches=%s uid=%s",
-                event, factor, multiplier, factor * multiplier, minZoom, maxZoom,
-                (long)deviceType,
-                switchovers ? [[switchovers description] UTF8String] : "nil",
-                uid ? [uid UTF8String] : "nil");
 }
 
 // AVFoundation rampToVideoZoomFactor:withRate: defines rate in powers of two per second.
@@ -535,7 +494,6 @@ static void scheduleDirectZoomRetry(id self, double factor, uint64_t opGen, uint
 static ZoomSendResult startHardwareRamp(id self, double targetFactor, double durationSec) {
   if (!isRearDevice(self) || isnan(targetFactor) || isinf(targetFactor) || targetFactor <= 0.0)
     return ZoomSendUnsupported;
-  logZoomDeviceState(self, "ramp", targetFactor);
   pthread_mutex_lock(&rampLock);
   uint64_t opGen = ++activeOpGen;
   pthread_mutex_unlock(&rampLock);
@@ -674,8 +632,7 @@ static BOOL hookedIsRampingVideoZoom(id self, SEL cmd) {
 
 static void hookedSetVideoZoomFactor(id self, SEL cmd, double factor) {
   if (isRearDevice(self)) {
-    logZoomDeviceState(self, "set", factor);
-    pthread_mutex_lock(&rampLock);
+      pthread_mutex_lock(&rampLock);
     uint64_t opGen = ++activeOpGen;
     pthread_mutex_unlock(&rampLock);
     stopActiveRamp(nil, 0);
