@@ -513,12 +513,28 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("TorchLevel")))
     return torch_set_level(state, v);
   if (CFEqual(k, CFSTR("StillImageCaptureNow"))) {
-    NSString *desc = v ? [(id)v description] : @"NULL";
-    provider_probe("NOW type=%s value=%s", v ? CFGetTypeID(v) == CFDictionaryGetTypeID() ? "dict" :
-                   CFGetTypeID(v) == CFNumberGetTypeID() ? "number" : "other" : "null",
-                   desc.UTF8String);
     int err = -12780;
     pthread_mutex_lock(&state->lock);
+    NSDictionary *props = state->properties;
+    NSArray *outNames = @[@"VideoOutputsEnabled", @"VideoOutputHandlers",
+                          @"VideoOutputConfigurations", @"CaptureStreamFormat",
+                          @"PhotoMode", @"StillImageCaptureState"];
+    for (NSString *key in outNames) {
+      id pv = props[key];
+      if (!pv) continue;
+      if ([pv isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *pd = (NSDictionary *)pv;
+        NSArray *ks = [pd.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        provider_probe("NOW %s keys=%s", key.UTF8String,
+                       [[ks componentsJoinedByString:@","] UTF8String]);
+      } else {
+        provider_probe("NOW %s=%s", key.UTF8String, [[(id)pv description] UTF8String]);
+      }
+    }
+    NSString *desc = v ? [(id)v description] : @"NULL";
+    provider_probe("NOW sicon type=%s value=%s", v ? CFGetTypeID(v) == CFDictionaryGetTypeID() ? "dict" :
+                   CFGetTypeID(v) == CFNumberGetTypeID() ? "number" : "other" : "null",
+                   desc.UTF8String);
     if (state->control && state->hasStillOutput) {
       const uint8_t shutter = 1;
       ssize_t n;
@@ -531,15 +547,30 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     return err;
   }
   NSString *name = (NSString *)k;
-  if ([name rangeOfString:@"live" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-    NSString *desc = v ? [(id)v description] : @"NULL";
-    provider_probe("SET %s=%s", name.UTF8String, desc.UTF8String);
-  }
   id old = nil;
   pthread_mutex_lock(&state->lock);
   if (!state->properties)
     state->properties = [[NSMutableDictionary alloc] init];
   const bool outputProperty = is_output_dictionary_property(k);
+  if (outputProperty && v && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+    NSDictionary *incoming = (NSDictionary *)v;
+    NSArray *ks = [incoming.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSDictionary *prev = state->properties[name];
+    NSArray *pk = [prev isKindOfClass:[NSDictionary class]] ?
+        [[prev allKeys] sortedArrayUsingSelector:@selector(compare:)] : @[];
+    provider_probe("SETOUT %s incoming=%s prev=%s", name.UTF8String,
+                   [[ks componentsJoinedByString:@","] UTF8String],
+                   [[pk componentsJoinedByString:@","] UTF8String]);
+  } else {
+    NSString *desc = v ? [(id)v description] : @"NULL";
+    if (desc.length > 200) desc = [desc substringToIndex:200];
+    provider_probe("SETP %s type=%s value=%s", name.UTF8String,
+                   v ? CFGetTypeID(v) == CFDictionaryGetTypeID() ? "dict" :
+                   CFGetTypeID(v) == CFArrayGetTypeID() ? "array" :
+                   CFGetTypeID(v) == CFNumberGetTypeID() ? "number" :
+                   CFGetTypeID(v) == CFBooleanGetTypeID() ? "bool" : "other" : "null",
+                   desc.UTF8String);
+  }
   if (outputProperty) {
     state->outputsChanged = true;
   } else if (v && CFGetTypeID(v) != CFNumberGetTypeID() && CFGetTypeID(v) != CFBooleanGetTypeID()) {
