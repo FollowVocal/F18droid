@@ -33,17 +33,7 @@ final class HeifExifInjector {
     private static final int META_GROWTH = EXIF_ITEM_EXTRA + INFEE_SIZE + CDSC_SIZE;
 
     // Minimal valid 1x1 JPEG used only to let platform ExifInterface build a TIFF block.
-    private static final byte[] TEMPLATE_JPEG = Base64.decode(
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////"
-            + "////////////////////////////////////////////2wBDAf//////////////////////////"
-            + "//////////////////////////////////////////////////////////wAARCAABAAEDASIAAh"
-            + "EBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMB"
-            + "AAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAA"
-            + "AAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF/"
-            + "/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAA"
-            + "AP/aAAgBAQABPyF//9oADAMBAAIAAwAAABD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAED"
-            + "AQE/EH//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EH//xAAUEAEAAAAAAAAAAAAA"
-            + "AAAAAAAA/9oACAEBAAE/EH//2Q==", Base64.DEFAULT);
+    private static final String TEMPLATE_JPEG_B64 = "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAEKADAAQAAAABAAAAEAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAEAAQAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A/fyiiigD/9k=";
 
     private HeifExifInjector() {}
 
@@ -76,10 +66,17 @@ final class HeifExifInjector {
     }
 
     private static byte[] buildTiff(Device guest, long captureTimeMillis) throws IOException {
+        final byte[] template;
+        try {
+            template = Base64.decode(TEMPLATE_JPEG_B64, Base64.DEFAULT);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "camera-metadata heic template decode failed", e);
+            return null;
+        }
         File tmp = File.createTempFile("f18droid-heic-exif-", ".jpg");
         try {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(TEMPLATE_JPEG);
+                out.write(template);
             }
             java.util.TimeZone zone = java.util.TimeZone.getDefault();
             long millis = captureTimeMillis > 0 ? captureTimeMillis : System.currentTimeMillis();
