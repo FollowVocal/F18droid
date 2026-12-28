@@ -849,7 +849,13 @@ final class CameraLink implements Closeable {
     }
 
     static JSONObject capabilities(Context context) throws CameraAccessException, JSONException {
-        return capabilities(context, false);
+        // D93: the Android logical back camera exposes 0.6x CONTROL_ZOOM_RATIO, but the Guest
+        // Camera app switches to the separate "Back Ultra Wide Camera" stream (mode 6) and
+        // stalls with a frozen preview; the Host never receives the new preview connection.
+        // Do not advertise that device in the Guest capture profile until the switch path is
+        // fixed. This keeps the 0.5x button from entering a permanently wedged state.
+        boolean noUltraWide = Device.current(context) == Device.IPHONE16PRO;
+        return capabilities(context, noUltraWide);
     }
 
     static JSONObject capabilities(Context context, boolean noUltraWide) throws CameraAccessException, JSONException {
