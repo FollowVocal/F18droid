@@ -52,18 +52,25 @@ static void cameraZoomLog(const char *format, ...) {
 
 static void splitZoomFactor(double requested, double hostMaxZoom,
                             double *outHardware, double *outDigital) {
-  if (isnan(requested) || isinf(requested) || requested <= 1.0) {
+  if (isnan(requested) || isinf(requested) || requested <= 0.0) {
     *outHardware = 1.0;
     *outDigital = 1.0;
     return;
   }
   if (isnan(hostMaxZoom) || isinf(hostMaxZoom) || hostMaxZoom <= 1.001) {
     *outHardware = 1.0;
-    *outDigital = requested;
+    *outDigital = requested > 1.0 ? requested : 1.0;
+    return;
+  }
+  if (requested < 1.0) {
+    // Logical rear Camera2 camera supports sub-1x CONTROL_ZOOM_RATIO (e.g. 0.6x
+    // ultra wide). Forward the requested factor and let the host clamp to its
+    // real minimum; never fake ultra wide with digital crop below 1x.
+    *outHardware = requested;
+    *outDigital = 1.0;
     return;
   }
   double hw = requested < hostMaxZoom ? requested : hostMaxZoom;
-  if (hw < 1.0) hw = 1.0;
   double digital = requested / hw;
   if (digital < 1.0) digital = 1.0;
   *outHardware = hw;
@@ -463,7 +470,7 @@ static void scheduleDirectZoomRetry(id self, double factor, uint64_t opGen, uint
 }
 
 static ZoomSendResult startHardwareRamp(id self, double targetFactor, double durationSec) {
-  if (!isRearDevice(self) || isnan(targetFactor) || isinf(targetFactor) || targetFactor < 1.0)
+  if (!isRearDevice(self) || isnan(targetFactor) || isinf(targetFactor) || targetFactor <= 0.0)
     return ZoomSendUnsupported;
   pthread_mutex_lock(&rampLock);
   uint64_t opGen = ++activeOpGen;
@@ -475,7 +482,7 @@ static ZoomSendResult startHardwareRamp(id self, double targetFactor, double dur
     origCancelVideoZoomRamp(self, selCancelRamp);
 
   double startFactor = currentDisplayedZoom(self);
-  if (startFactor < 1.0) startFactor = 1.0;
+  if (startFactor <= 0.0 || isnan(startFactor) || isinf(startFactor)) startFactor = 1.0;
   if (durationSec <= 0.016 || fabs(targetFactor - startFactor) < 0.01) {
     ZoomSendResult res = applyHardwareZoomStep(self, targetFactor, YES, 0, opGen, connGen, NULL);
     if (res == ZoomSendBusy) scheduleDirectZoomRetry(self, targetFactor, opGen, connGen, 5);
