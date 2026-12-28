@@ -21,6 +21,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <AudioToolbox/AudioToolbox.h>
 
 static NSString *const kInbox = @"/private/var/mobile/Media/iDroidPhotoInbox";
 
@@ -72,8 +73,52 @@ static BOOL waitUntil(BOOL (^cond)(void), double seconds) {
   return YES;
 }
 
+static BOOL appendLivePcm(AVAssetWriterInput *audioIn, NSData *pcm) {
+  if (!audioIn || pcm.length < 2) return NO;
+  AudioStreamBasicDescription asbd = {0};
+  asbd.mSampleRate = 48000;
+  asbd.mFormatID = kAudioFormatLinearPCM;
+  asbd.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+  asbd.mBytesPerPacket = 2;
+  asbd.mFramesPerPacket = 1;
+  asbd.mBytesPerFrame = 2;
+  asbd.mChannelsPerFrame = 1;
+  asbd.mBitsPerChannel = 16;
+  CMAudioFormatDescriptionRef afd = NULL;
+  if (CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, 0, NULL, 0, NULL, NULL, &afd) != noErr || !afd)
+    return NO;
+  const uint8_t *bytes = pcm.bytes;
+  NSUInteger totalFrames = pcm.length / 2;
+  NSUInteger frame = 0;
+  BOOL ok = YES;
+  while (frame < totalFrames) {
+    if (!waitUntil(^BOOL{ return audioIn.readyForMoreMediaData; }, 3.0)) { ok = NO; break; }
+    NSUInteger chunk = totalFrames - frame;
+    if (chunk > 4800) chunk = 4800;
+    size_t byteCount = chunk * 2;
+    CMBlockBufferRef bb = NULL;
+    if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, byteCount, kCFAllocatorDefault,
+                                           NULL, 0, byteCount, kCMBlockBufferAssureMemoryNowFlag, &bb) != noErr || !bb) {
+      ok = NO; break;
+    }
+    CMBlockBufferReplaceDataBytes(bytes + frame * 2, bb, 0, byteCount);
+    CMSampleTimingInfo timing = {CMTimeMake(1, 48000), CMTimeMake((int64_t)frame, 48000), kCMTimeInvalid};
+    CMSampleBufferRef sb = NULL;
+    OSStatus st = CMSampleBufferCreateReady(kCFAllocatorDefault, bb, afd, (CMItemCount)chunk, 1,
+                                            &timing, 0, NULL, &sb);
+    CFRelease(bb);
+    if (st != noErr || !sb) { ok = NO; break; }
+    BOOL appended = [audioIn appendSampleBuffer:sb];
+    CFRelease(sb);
+    if (!appended) { ok = NO; break; }
+    frame += chunk;
+  }
+  CFRelease(afd);
+  return ok;
+}
+
 static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fps, int count,
-                                int pre, NSString *uuid) {
+                                int pre, NSData *pcm, NSString *uuid) {
   const uint8_t *bytes = raw.bytes;
   NSUInteger frameBytes = (NSUInteger)w * h * 3 / 2;
   if (raw.length < 24 + frameBytes * (NSUInteger)count) return nil;
@@ -123,6 +168,20 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     }
     CFRelease(metaFD);
   }
+  AVAssetWriterInput *audioIn = nil;
+  if (pcm.length >= 2) {
+    NSDictionary *audioSettings = @{
+      AVFormatIDKey : @(kAudioFormatMPEG4AAC),
+      AVSampleRateKey : @48000,
+      AVNumberOfChannelsKey : @1,
+      AVEncoderBitRateKey : @64000
+    };
+    audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                outputSettings:audioSettings];
+    audioIn.expectsMediaDataInRealTime = NO;
+    if ([writer canAddInput:audioIn]) [writer addInput:audioIn];
+    else audioIn = nil;
+  }
   AVMutableMetadataItem *cid = [AVMutableMetadataItem metadataItem];
   cid.identifier = AVMetadataIdentifierQuickTimeMetadataContentIdentifier;
   cid.value = uuid;
@@ -164,6 +223,8 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     CVPixelBufferRelease(pb);
     appended++;
   }
+  BOOL audioOk = NO;
+  if (audioIn) audioOk = appendLivePcm(audioIn, pcm);
   if (metaAd && metaIn && pre >= 0 && pre < count) {
     AVMutableMetadataItem *ti = [AVMutableMetadataItem metadataItem];
     ti.identifier = @"mdta/com.apple.quicktime.still-image-time";
@@ -181,6 +242,7 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     }
   }
   [in markAsFinished];
+  if (audioIn) [audioIn markAsFinished];
   if (metaIn) [metaIn markAsFinished];
   __block BOOL done = NO;
   [writer finishWritingWithCompletionHandler:^{ done = YES; }];
@@ -192,8 +254,9 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     return nil;
   }
-  appendStatus([NSString stringWithFormat:@"%@ live-movie ok frames=%d appended=%d still_frame=%d meta=%s bytes=%@",
-                timestamp(), count, appended, pre, metaIn ? "yes" : "no", size]);
+  appendStatus([NSString stringWithFormat:@"%@ live-movie ok frames=%d appended=%d still_frame=%d meta=%s audio=%s pcm=%lu bytes=%@",
+                timestamp(), count, appended, pre, metaIn ? "yes" : "no", audioOk ? "aac" : "none",
+                (unsigned long)pcm.length, size]);
   return path;
 }
 
@@ -223,6 +286,8 @@ static void importLive(NSString *rawName, NSString *jpgName) {
   NSString *jpgPath = [kInbox stringByAppendingPathComponent:jpgName];
   NSData *raw = [NSData dataWithContentsOfFile:rawPath];
   NSData *jpeg = [NSData dataWithContentsOfFile:jpgPath];
+  NSString *pcmPath = [[rawPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"pcm"];
+  NSData *pcm = [NSData dataWithContentsOfFile:pcmPath];
   if (raw.length < 24 || jpeg.length == 0) { importing = NO; return; }
   const uint8_t *h = raw.bytes;
   uint32_t magic = rd32(h), w = rd32(h + 4), ht = rd32(h + 8), fps = rd32(h + 12), count = rd32(h + 16);
@@ -240,7 +305,7 @@ static void importLive(NSString *rawName, NSString *jpgName) {
       return;
     }
     NSString *uuid = [[NSUUID UUID] UUIDString];
-    NSString *movPath = writeLiveMovie(raw, kInbox, (int)w, (int)ht, (int)fps, (int)count, pre, uuid);
+    NSString *movPath = writeLiveMovie(raw, kInbox, (int)w, (int)ht, (int)fps, (int)count, pre, pcm, uuid);
     NSString *stillPath = movPath ? writeLiveJpeg(jpeg, kInbox, uuid) : nil;
     if (!movPath || !stillPath) {
       appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=encode_failed", timestamp(), rawName]);

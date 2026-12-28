@@ -1323,10 +1323,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private int tdMoveSeq;
+    private float tapDownX, tapDownY;
+    private long tapDownAt;
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         noteEdge(e);
         int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_DOWN) {
+            tapDownX = e.getX();
+            tapDownY = e.getY();
+            tapDownAt = SystemClock.uptimeMillis();
+        }
         if (a != MotionEvent.ACTION_MOVE || (tdMoveSeq++ % 15) == 1) {
             String st;
             synchronized (lock) {
@@ -1339,6 +1346,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     + " native=" + nativeSizeLayout + " " + st);
         }
         boolean r = touch(e);
+        if (a == MotionEvent.ACTION_UP && r && SystemClock.uptimeMillis() - tapDownAt < 600
+                && Math.hypot(e.getX() - tapDownX, e.getY() - tapDownY) < 80) {
+            CameraLink.notePanelTap(e.getX(), e.getY(), getWidth(), getHeight());
+        }
         if (a != MotionEvent.ACTION_MOVE) android.util.Log.i("TouchDbg", "PanelView.onTouchEvent ret=" + r + " act=" + a);
         return r;
     }

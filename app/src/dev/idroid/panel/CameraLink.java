@@ -6,9 +6,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
 import android.graphics.ImageFormat;
-import android.graphics.Rect;
 import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
@@ -31,7 +29,6 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
-import android.view.PixelCopy;
 import android.view.Surface;
 import java.io.Closeable;
 import java.io.File;
@@ -202,6 +199,9 @@ final class CameraLink implements Closeable {
         this.activity = activity;
         this.panel = panel;
         livePhotos = new LivePhotoCompat(activity);
+        instance = this;
+        guestLivePhotoOn = true;
+        livePhotos.setLiveEnabled(true);
         prefs = CameraControl.prefs(activity);
         disabled = !prefs.getBoolean(ENABLED, true);
         prefs.registerOnSharedPreferenceChangeListener(prefListener);
@@ -412,6 +412,10 @@ final class CameraLink implements Closeable {
             }
             socket.setSoTimeout(0);
             client = new Client(socket, mode == 7, mode == 6);
+            if (Device.current(activity) == Device.IPHONE16PRO) {
+                guestLivePhotoOn = true;
+                livePhotos.setLiveEnabled(true);
+            }
             diag("camera-preview client accepted mode=" + mode + " front=" + (mode == 7) + " wide=" + (mode == 6));
             Client previous;
             List<LocalSocket> staleZoomPeers = null;
@@ -1604,68 +1608,30 @@ final class CameraLink implements Closeable {
 
     /**
      * D93's Guest Camera exposes its Live Photo toggle only in its own UI; the capture
-     * provider sees identical PrimaryScaler + StillImage outputs either way. Read the
-     * toggle glyph from the Host-rendered panel right before a shutter so the compatibility
-     * recorder exports a paired movie only when Live Photo is actually ON.
+     * provider sees identical PrimaryScaler + StillImage outputs either way. Track that
+     * toggle from taps on the Host panel (its initial state is ON when Camera opens) so
+     * the compatibility recorder exports a paired movie only when Live Photo is ON.
      */
+    private static volatile CameraLink instance;
+
+    static void notePanelTap(float x, float y, int w, int h) {
+        CameraLink c = instance;
+        if (c == null || w <= 0 || h <= 0) return;
+        if (Device.current(c.activity) != Device.IPHONE16PRO) return;
+        float cx = w * 0.8487f, cy = h * 0.0848f, r = w * 0.055f;
+        float dx = x - cx, dy = y - cy;
+        if (dx * dx + dy * dy <= r * r) {
+            c.guestLivePhotoOn = !c.guestLivePhotoOn;
+            c.livePhotos.setLiveEnabled(c.guestLivePhotoOn);
+        }
+    }
+
     private void sampleGuestLiveState() {
-        livePhotos.setLiveEnabled(false);
-        guestLivePhotoOn = false;
-        if (panel == null || Build.VERSION.SDK_INT < 26
-                || Device.current(activity) != Device.IPHONE16PRO) return;
-        final int w = panel.getWidth(), h = panel.getHeight();
-        if (w <= 0 || h <= 0) return;
-        final int cx = (int) Math.round(w * 0.8487), cy = (int) Math.round(h * 0.0848);
-        final int half = Math.max(32, (int) Math.round(w * 0.045));
-        final Rect src = new Rect(Math.max(0, cx - half), Math.max(0, cy - half),
-                Math.min(w, cx + half), Math.min(h, cy + half));
-        final int bw = src.width(), bh = src.height();
-        if (bw <= 0 || bh <= 0) return;
-        final Bitmap dest = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
-        activity.runOnUiThread(() -> {
-            try {
-                PixelCopy.request(panel, src, dest, result -> {
-                    if (result != PixelCopy.SUCCESS) {
-                        livePhotos.setLiveEnabled(false);
-                        diag("camera-live-state result=pixelcopy_failed code=" + result);
-                        return;
-                    }
-                    int[] px = new int[bw * bh];
-                    dest.getPixels(px, 0, bw, 0, 0, bw, bh);
-                    long sx = 0, sy = 0;
-                    int n = 0;
-                    for (int y = 0; y < bh; y++) {
-                        for (int x = 0; x < bw; x++) {
-                            int p = px[y * bw + x];
-                            if (((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255) > 450) {
-                                sx += x; sy += y; n++;
-                            }
-                        }
-                    }
-                    if (n < 30) {
-                        livePhotos.setLiveEnabled(false);
-                        diag("camera-live-state result=no_glyph n=" + n);
-                        return;
-                    }
-                    int mx = (int) Math.round((double) sx / n), my = (int) Math.round((double) sy / n);
-                    int bright9 = 0;
-                    for (int y = my - 4; y <= my + 4; y++) {
-                        for (int x = mx - 4; x <= mx + 4; x++) {
-                            if (x < 0 || y < 0 || x >= bw || y >= bh) continue;
-                            int p = px[y * bw + x];
-                            if (((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255) > 450) bright9++;
-                        }
-                    }
-                    boolean on = bright9 < 10; // slash across the live glyph fills its center
-                    guestLivePhotoOn = on;
-                    livePhotos.setLiveEnabled(on);
-                    diag("camera-live-state on=" + on + " bright9=" + bright9 + " n=" + n);
-                }, null);
-            } catch (RuntimeException e) {
-                livePhotos.setLiveEnabled(false);
-                diag("camera-live-state result=exception " + e);
-            }
-        });
+        if (Device.current(activity) != Device.IPHONE16PRO) {
+            livePhotos.setLiveEnabled(false);
+            return;
+        }
+        livePhotos.setLiveEnabled(guestLivePhotoOn);
     }
 
     private void captureStill(Client client) {
