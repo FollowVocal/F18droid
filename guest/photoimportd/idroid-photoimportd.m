@@ -281,7 +281,7 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
       if (!appendLivePcmChunk(audioIn, pcmFmt, pcm, audioFrame, totalAudio)) { audioOk = NO; break; }
       audioFrame += MIN((NSUInteger)4800, totalAudio - audioFrame);
     }
-    if (metaAd && metaIn && !metaTried && pre >= 0 && pre < count && i == pre) {
+    if (metaAd && metaIn && !metaTried && pre >= 0 && pre < count && i == 0) {
       metaTried = YES;
       AVMutableMetadataItem *ti = [AVMutableMetadataItem metadataItem];
       ti.identifier = @"mdta/com.apple.quicktime.still-image-time";
