@@ -1340,8 +1340,12 @@ final class CameraLink implements Closeable {
                         if (delivered && galleryWriter != null) {
                             // Mirror the original Camera2 JPEG only after the Guest still frame
                             // was handed to the socket. The writer runs off preview/decoder threads.
-                            galleryWriter.post(() -> mirrorToGallery(jpeg, ts, rotation, captureId,
-                                    wireW, wireH, captureMetadata));
+                            galleryWriter.post(() -> {
+                                mirrorToGallery(jpeg, ts, rotation, captureId,
+                                        wireW, wireH, captureMetadata);
+                                exportHostHeic(frame, wireW, wireH, captureId,
+                                        captureMetadata.captureTimeMillis);
+                            });
                         }
                         handler.post(() -> {
                             busy = false;
@@ -1400,6 +1404,47 @@ final class CameraLink implements Closeable {
                         + " boundary=socket-write-ok guest_ack=timeout gallery_kept=true");
             }
         }
+    }
+
+    /**
+     * High Efficiency stills: the guest ImageIO/CMPhoto stack cannot encode HEIC, so
+     * re-encode the NV12 still with Android's HEIF encoder and hand it to the guest
+     * idroid-photoimportd daemon, which imports it through PHPhotoLibrary.
+     */
+    private void exportHostHeic(byte[] frame, int wireW, int wireH, String captureId,
+                                long captureTimeMillis) {
+        if (frame == null || !CameraEncodingPrefs.isHighEfficiency(activity)) return;
+        if (!StillHeifEncoder.isAvailable()) {
+            diag("camera-heif skip captureId=" + captureId + " reason=no_android_heif_encoder");
+            return;
+        }
+        File inbox = new File(Device.current(activity).home(activity),
+                "root/private/var/mobile/Media/iDroidPhotoInbox");
+        if (!inbox.isDirectory() && !inbox.mkdirs()) {
+            diag("camera-heif skip captureId=" + captureId + " reason=inbox_mkdir_failed");
+            return;
+        }
+        String suffix = captureId.length() > 8 ? captureId.substring(captureId.length() - 8) : captureId;
+        String name = "IMG_" + captureTimeMillis + "_" + suffix + ".heic";
+        File tmp = new File(inbox, "." + name + ".tmp");
+        File dst = new File(inbox, name);
+        long start = SystemClock.elapsedRealtime();
+        StillHeifEncoder.Result r = StillHeifEncoder.encodeNv12(frame, 1 + Long.BYTES,
+                wireW, wireH, 90, tmp);
+        long elapsed = SystemClock.elapsedRealtime() - start;
+        if (!r.ok) {
+            tmp.delete();
+            diag("camera-heif encode failed captureId=" + captureId + " bytes=" + r.bytes
+                    + " error=" + r.error + " elapsed_ms=" + elapsed);
+            return;
+        }
+        if (!tmp.renameTo(dst)) {
+            tmp.delete();
+            diag("camera-heif rename failed captureId=" + captureId + " path=" + dst);
+            return;
+        }
+        diag("camera-heif exported captureId=" + captureId + " path=" + dst
+                + " bytes=" + r.bytes + " size=" + wireW + "x" + wireH + " elapsed_ms=" + elapsed);
     }
 
     private void mirrorToGallery(byte[] jpeg, long timestampNs, int rotation, String captureId,

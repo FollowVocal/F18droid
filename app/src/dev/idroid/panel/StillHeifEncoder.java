@@ -5,6 +5,7 @@ package dev.idroid.panel;
 import android.media.Image;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.util.Log;
@@ -37,12 +38,41 @@ final class StillHeifEncoder {
 
     private StillHeifEncoder() {}
 
-    /**
-     * @param nv12 planar NV12 bytes (Y followed by interleaved UV), exactly w*h*3/2 bytes
-     */
+    private static volatile Boolean supported;
+
+    /** Whether this device exposes an Android HEIF still encoder (image/vnd.android.heic). */
+    static boolean isAvailable() {
+        Boolean s = supported;
+        if (s != null) return s;
+        boolean found = false;
+        try {
+            for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if (!info.isEncoder()) continue;
+                for (String type : info.getSupportedTypes()) {
+                    if (MIME_HEIC.equalsIgnoreCase(type)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) break;
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "HEIF encoder probe failed", e);
+        }
+        supported = found;
+        return found;
+    }
+
     static Result encodeNv12(byte[] nv12, int width, int height, int quality, File out) {
-        if (nv12 == null || width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0
-                || nv12.length < width * height * 3 / 2) {
+        return encodeNv12(nv12, 0, width, height, quality, out);
+    }
+
+    /**
+     * @param nv12 planar NV12 bytes (Y followed by interleaved UV), with at least w*h*3/2 bytes at offset
+     */
+    static Result encodeNv12(byte[] nv12, int offset, int width, int height, int quality, File out) {
+        if (nv12 == null || offset < 0 || width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0
+                || nv12.length - offset < width * height * 3 / 2) {
             return new Result(false, 0, "invalid NV12 input");
         }
         if (out == null) return new Result(false, 0, "null output");
@@ -76,7 +106,7 @@ final class StillHeifEncoder {
                         if (image == null) {
                             enc.queueInputBuffer(index, 0, 0, 0, 0);
                         } else {
-                            fillNv12(image, nv12, width, height);
+                            fillNv12(image, nv12, offset, width, height);
                             image.close();
                             enc.queueInputBuffer(index, 0, width * height * 3 / 2, 0, 0);
                         }
@@ -137,10 +167,10 @@ final class StillHeifEncoder {
         }
     }
 
-    private static void fillNv12(Image image, byte[] nv12, int width, int height) {
+    private static void fillNv12(Image image, byte[] nv12, int offset, int width, int height) {
         Image.Plane[] planes = image.getPlanes();
-        int yBase = 0;
-        int uvBase = width * height;
+        int yBase = offset;
+        int uvBase = offset + width * height;
         Image.Plane yPlane = planes[0];
         ByteBuffer yBuf = yPlane.getBuffer();
         int yRow = yPlane.getRowStride(), yPixel = yPlane.getPixelStride();

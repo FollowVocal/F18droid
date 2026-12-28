@@ -147,7 +147,7 @@ func cameraCmd(args []string) error {
 	if err = invalidateCameraSourceInfoCache(root); err != nil {
 		return err
 	}
-	if err = defaultCameraEncoding(root); err != nil {
+	if err = cameraEncodingForBoard(root, board); err != nil {
 		return err
 	}
 	return publishCameraServices(filepath.Join(root, registryDir, registryFile), board)
@@ -380,6 +380,41 @@ func invalidateCameraSourceInfoCache(root string) error {
 // preference every prep, not just when absent: if the guest user (or a previous
 // experiment) selects High Efficiency (0), CameraUI asks CMCapture for a HEIF still
 // and the capture stalls after the scaler with no file delivered to Photos.
+// cameraEncodingForBoard picks the still encoding policy. D93 gains a host-side HEIF
+// pipeline (Android c2.mtk.heif.encoder + the guest idroid-photoimportd Photos importer);
+// once that importer is installed, respect the user's Camera format preference and
+// default a fresh install to High Efficiency (0). D27 and roots without the importer keep
+// the legacy forced-JPEG policy because they have no HEIF backend.
+func cameraEncodingForBoard(root, board string) error {
+	if board == "D93" {
+		if _, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-photoimportd")); err == nil {
+			path := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.camera.plist")
+			prefs := map[string]any{}
+			raw, err := os.ReadFile(path)
+			if err == nil {
+				if _, err = plist.Unmarshal(raw, &prefs); err != nil {
+					return err
+				}
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			if _, ok := prefs["CAMUserPreferenceCaptureEncodingBehavior"]; !ok {
+				prefs["CAMUserPreferenceCaptureEncodingBehavior"] = 0
+			}
+			delete(prefs, "CAMUserPreferenceCaptureEncodingBehaviorSource")
+			out, err := plist.Marshal(prefs, plist.BinaryFormat)
+			if err != nil {
+				return err
+			}
+			if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				return err
+			}
+			return writeFileAtomic(path, out)
+		}
+	}
+	return defaultCameraEncoding(root)
+}
+
 func defaultCameraEncoding(root string) error {
 	path := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.camera.plist")
 	prefs := map[string]any{}

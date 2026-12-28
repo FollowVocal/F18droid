@@ -268,6 +268,7 @@ def verify_apk(out: Path, *, bt: Path, code: int, vn: str, logs_dir: Path,
             "assets/airplay/H264H7.videoencoder",
             "assets/audio/iDroidAudio.driver/iDroidAudio",
             "assets/daemons/idroid-installd", "assets/daemons/idroid-dns",
+            "assets/daemons/idroid-photoimportd",
             "assets/daemons/idroid-camera-zoom.dylib", "assets/daemons/idroid-h13isp.dylib",
             "assets/share/Payload/Install.app/Install",
         }

@@ -514,11 +514,23 @@ func pruneLaunchdDoc(doc map[string]any) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+const photoimportJobKey = "/System/Library/LaunchDaemons/dev.idroid.photoimportd.plist"
 
 func installerJob() map[string]any {
 	return map[string]any{
 		"Label":            "dev.idroid.installd",
 		"ProgramArguments": []any{"/usr/libexec/idroid-installd"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+		"ProcessType":      "Background",
+	}
+}
+
+func photoImportJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.photoimportd",
+		"ProgramArguments": []any{"/usr/libexec/idroid-photoimportd"},
 		"UserName":         "root",
 		"RunAtLoad":        true,
 		"KeepAlive":        true,
@@ -588,6 +600,16 @@ func ownJobs(root string, lds map[string]any) bool {
 	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
 		delete(lds, dnsJobKey)
 		services[service] = true
+		changed = true
+	}
+	if _, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-photoimportd")); err == nil {
+		want := photoImportJob()
+		if !reflect.DeepEqual(lds[photoimportJobKey], want) {
+			lds[photoimportJobKey] = want
+			changed = true
+		}
+	} else if lds[photoimportJobKey] != nil {
+		delete(lds, photoimportJobKey)
 		changed = true
 	}
 	return changed
