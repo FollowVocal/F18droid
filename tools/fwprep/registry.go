@@ -805,7 +805,9 @@ func makeRegistry(devicetree, out string, camera bool) error {
 // 10 (FIX-08.17): D93 gets a second IOMobileFramebufferShim under its dispext0 node
 // (IOMFBDisplayExternal=true); D27 has no dispext0 node, so its registry is unchanged
 // (the stamp still moves to 10 and the same registry is rebuilt once).
-const registryVersion = "10\n"
+// 11 (R118.3.2): D93 roots made before 1336 got an empty model-number/region-info/
+// regulatory-model-number registry; rebuilding fills them from the D93 profile.
+const registryVersion = "11\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
