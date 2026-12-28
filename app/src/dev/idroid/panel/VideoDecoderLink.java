@@ -152,9 +152,12 @@ final class VideoDecoderLink implements Closeable {
                 LocalSocket peer = listener.accept();
                 synchronized (this) {
                     // The macOS wallpaper player prepares the next loop while
-                    // the current one is still playing. Never queue a new
-                    // request behind a paused player.
-                    if (closed || current.size() >= (mac ? 2 : 1)) {
+                    // the current one is still playing. iOS Photos / AVPlayer may
+                    // hold several decoder sessions at once (Live Photos, grid
+                    // thumbnails, transitions); allow a small pool instead of
+                    // refusing the second session, which forced the guest back
+                    // onto AppleH264SW and crashed videocodecd.
+                    if (closed || current.size() >= (mac ? 2 : 8)) {
                         peer.close();
                         continue;
                     }
