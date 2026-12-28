@@ -42,8 +42,15 @@ final class HeifExifInjector {
             byte[] original = readAll(file);
             byte[] tiff = buildTiff(guest, captureTimeMillis);
             if (tiff == null || tiff.length == 0) return false;
-            byte[] exifItem = new byte[4 + tiff.length];
-            System.arraycopy(tiff, 0, exifItem, 4, tiff.length);
+            // HEIF Exif item: 4-byte offset to TIFF header, followed by Exif data block
+            // ("Exif\0\0" + TIFF). Stagefright MediaMetadataRetriever reports the offset
+            // just past the 4-byte field and android.media.ExifInterface expects the
+            // identifier at that position.
+            byte[] exifItem = new byte[10 + tiff.length];
+            putU32(exifItem, 0, 6);
+            exifItem[4] = 'E'; exifItem[5] = 'x'; exifItem[6] = 'i'; exifItem[7] = 'f';
+            exifItem[8] = 0; exifItem[9] = 0;
+            System.arraycopy(tiff, 0, exifItem, 10, tiff.length);
             byte[] out = injectBytes(original, exifItem);
             if (out == null) {
                 Log.w(TAG, "camera-metadata heic inject unsupported layout size=" + original.length);
