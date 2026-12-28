@@ -185,6 +185,15 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		}
 		seen[name] = true
 		multi, _ := device["MultiStream"].(map[string]any)
+		// Preserve the firmware's Smart Style capability on the synthesized still format.
+		// D93's original Common format advertises SmartStyleRenderingSupported; D27's does not,
+		// so D27 stays on the legacy graph.
+		origFormats, _ := multi["AVCaptureDeviceFormats"].(map[string]any)
+		origCommon, _ := origFormats["Common"].(map[string]any)
+		smartStyleSupported := false
+		if v, ok := origCommon["SmartStyleRenderingSupported"].(bool); ok && v {
+			smartStyleSupported = true
+		}
 		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
 		if len(presets) == 0 && name == ultraWideCamera {
 			// D27's ultra wide device has no presets of its own (an S24 Ultra's firmware): it
@@ -252,6 +261,17 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 						"MultiCamSupported":    true,
 					}
 				}
+			}
+		}
+		if smartStyleSupported {
+			if common, ok := formats["Common"].(map[string]any); ok {
+				common["SmartStyleRenderingSupported"] = true
+			}
+			if f, ok := formats[format].(map[string]any); ok {
+				f["SmartStyleRenderingSupported"] = true
+				// CMCapture selects the still capture graph from CaptureStreamFormat; "Photo"
+				// matches the firmware's original still format.
+				f["CaptureStreamFormat"] = "Photo"
 			}
 		}
 		if _, ok := device["visionDataDeliverySupported"]; ok {

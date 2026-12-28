@@ -354,12 +354,25 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       @{@"Width" : @(state->width),
         @"Height" : @(state->height),
         @"PixelFormat" : @0x34323076};
+  // The Smart Style still graph negotiates additional stream outputs
+  // (SecondaryScaler / taps / Metadata) before setting final configurations.
+  // Advertise defaults for every output id the client may register; normal
+  // still/video graphs still select only PrimaryScaler and StillImage.
+  NSArray *outputNames = @[
+    @"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"Raw",
+    @"StillImage", @"StillImageIntermediateTap", @"StillImageRaw",
+    @"Depth", @"PointCloud", @"Metadata"
+  ];
+  NSMutableDictionary *colorInfo = [NSMutableDictionary dictionary];
+  NSMutableDictionary *configs = [NSMutableDictionary dictionary];
+  for (NSString *outputName in outputNames) {
+    colorInfo[outputName] = empty;
+    configs[outputName] = configuration;
+  }
   NSDictionary *values = @{
-    @"VideoOutputsColorInfo" :
-        @{@"PrimaryScaler" : empty, @"StillImage" : empty},
+    @"VideoOutputsColorInfo" : colorInfo,
     @"MultipleOutputSupportEnabled" : @YES,
-    @"VideoOutputConfigurations" :
-        @{@"PrimaryScaler" : configuration, @"StillImage" : configuration},
+    @"VideoOutputConfigurations" : configs,
     @"VideoOutputHandlers" : [NSDictionary dictionary],
     @"VideoOutputsEnabled" : [NSDictionary dictionary],
     @"MinimumFrameRate" : @(minFrameRate),
@@ -419,9 +432,12 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       NSMutableDictionary *video = [output mutableCopy];
       video[@"SupportedPixelFormats"] = [output[@"SupportedPixelFormats"]
           arrayByAddingObject:@(kCVPixelFormatType_32BGRA)];
+      NSMutableDictionary *supportedOutputs = [NSMutableDictionary dictionary];
+      for (NSString *outputName in outputNames) {
+        supportedOutputs[outputName] = [outputName isEqualToString:@"StillImage"] ? output : video;
+      }
       *out = CFRetain((CFTypeRef) @[ @{
-        @"SupportedOutputs" :
-            @{@"PrimaryScaler" : video, @"StillImage" : output},
+        @"SupportedOutputs" : supportedOutputs,
         @"SensorWidth" : @(state->width),
         @"SensorHeight" : @(state->height),
         @"FormatDescription" : (id)fmt,

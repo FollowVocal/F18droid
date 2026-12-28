@@ -229,6 +229,23 @@ static void importLive(NSString *rawName, NSString *jpgName) {
         [[NSFileManager defaultManager] moveItemAtPath:rawPath toPath:[doneDir stringByAppendingPathComponent:rawName] error:nil];
         [[NSFileManager defaultManager] moveItemAtPath:jpgPath toPath:[doneDir stringByAppendingPathComponent:jpgName] error:nil];
         [[NSFileManager defaultManager] moveItemAtPath:movPath toPath:[doneDir stringByAppendingPathComponent:movPath.lastPathComponent] error:nil];
+        NSString *liveStem = stem;
+        NSRange us = [liveStem rangeOfString:@"_" options:NSBackwardsSearch];
+        if (us.location != NSNotFound) {
+          NSString *suffix = [liveStem substringFromIndex:us.location + 1];
+          NSString *dupTail = [NSString stringWithFormat:@"_%@.heic", suffix.lowercaseString];
+          for (NSString *inboxName in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:kInbox error:nil]) {
+            NSString *lower = inboxName.lowercaseString;
+            if ([lower hasPrefix:@"img_"] && [lower hasSuffix:dupTail]) {
+              NSString *src = [kInbox stringByAppendingPathComponent:inboxName];
+              NSString *dst = [doneDir stringByAppendingPathComponent:[@"superseded-" stringByAppendingString:inboxName]];
+              [[NSFileManager defaultManager] removeItemAtPath:dst error:nil];
+              [[NSFileManager defaultManager] moveItemAtPath:src toPath:dst error:nil];
+              appendStatus([NSString stringWithFormat:@"%@ superseded-duplicate file=%@ by=%@",
+                            timestamp(), inboxName, rawName]);
+            }
+          }
+        }
         appendStatus([NSString stringWithFormat:@"%@ ok live file=%@ frames=%u jpeg=%lu mov=%llu live=%d asset=%@",
                       timestamp(), rawName, count, (unsigned long)jpeg.length,
                       [[[NSFileManager defaultManager] attributesOfItemAtPath:[doneDir stringByAppendingPathComponent:movPath.lastPathComponent] error:nil][NSFileSize] unsignedLongLongValue],
@@ -253,6 +270,29 @@ static void pollInbox(void) {
   names = [names sortedArrayUsingSelector:@selector(compare:)];
   NSMutableArray<NSString *> *ready = [NSMutableArray array];
   NSString *liveRaw = nil, *liveJpg = nil;
+  // Find a ready Live pair first so a same-shutter Host HEIC cannot be imported before it.
+  for (NSString *name in names) {
+    if ([name hasPrefix:@"."] || [name isEqualToString:@"status.log"] || [name isEqualToString:@"daemon.ready"])
+      continue;
+    if (![name.lowercaseString hasSuffix:@".raw"] || ![name.lowercaseString hasPrefix:@"live_"]) continue;
+    NSString *path = [kInbox stringByAppendingPathComponent:name];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    if (!attrs || [attrs[NSFileSize] longLongValue] <= 0) continue;
+    NSDate *mtime = attrs[NSFileModificationDate];
+    if (mtime && -[mtime timeIntervalSinceNow] < 0.3) continue;
+    NSString *jpg = [[name stringByDeletingPathExtension] stringByAppendingString:@".jpg"];
+    if ([fm fileExistsAtPath:[kInbox stringByAppendingPathComponent:jpg]]) {
+      liveRaw = name; liveJpg = jpg; break;
+    }
+  }
+  NSString *liveSuffix = nil;
+  if (liveRaw) {
+    NSString *stem = [liveRaw stringByDeletingPathExtension];
+    NSRange us = [stem rangeOfString:@"_" options:NSBackwardsSearch];
+    if (us.location != NSNotFound) liveSuffix = [stem substringFromIndex:us.location + 1];
+  }
+  NSString *duplicateHeic = liveSuffix
+      ? [NSString stringWithFormat:@"_%@.heic", liveSuffix.lowercaseString] : nil;
   for (NSString *name in names) {
     if ([name hasPrefix:@"."] || [name isEqualToString:@"status.log"] || [name isEqualToString:@"daemon.ready"])
       continue;
@@ -262,12 +302,10 @@ static void pollInbox(void) {
     if (!attrs || [attrs[NSFileSize] longLongValue] <= 0) continue;
     NSDate *mtime = attrs[NSFileModificationDate];
     if (mtime && -[mtime timeIntervalSinceNow] < 0.3) continue;
-    if ([lower hasSuffix:@".raw"]) {
-      if (![lower hasPrefix:@"live_"]) continue;
-      NSString *jpg = [[name stringByDeletingPathExtension] stringByAppendingString:@".jpg"];
-      if ([fm fileExistsAtPath:[kInbox stringByAppendingPathComponent:jpg]]) {
-        liveRaw = name; liveJpg = jpg; break;
-      }
+    if ([lower hasSuffix:@".raw"]) continue;
+    if ([lower hasSuffix:@".heic"] && duplicateHeic &&
+        [lower hasPrefix:@"img_"] && [lower hasSuffix:duplicateHeic]) {
+      // The same shutter already produced a Live pair; keep only that one asset.
       continue;
     }
     if ([lower hasSuffix:@".heic"] || [lower hasSuffix:@".jpg"] || [lower hasSuffix:@".jpeg"]) {
