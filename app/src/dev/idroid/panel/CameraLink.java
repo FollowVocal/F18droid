@@ -25,10 +25,14 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 import android.view.Surface;
 import java.io.Closeable;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -91,7 +95,6 @@ final class CameraLink implements Closeable {
         }
     }
 
-    private final File path;
     private final SharedPreferences prefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener prefListener =
             (sharedPreferences, key) -> {
@@ -101,7 +104,6 @@ final class CameraLink implements Closeable {
     /** R117.8: runtime camera kill switch; false means capture requests are refused. */
     private volatile boolean disabled;
     private LocalSocket bound;
-    private LocalServerSocket listener;
     private volatile Client current;
     private final List<LocalSocket> encoders = new ArrayList<>();
     private final List<LocalSocket> zoomPeers = new ArrayList<>();
@@ -195,30 +197,77 @@ final class CameraLink implements Closeable {
         prefs = CameraControl.prefs(activity);
         disabled = !prefs.getBoolean(ENABLED, true);
         prefs.registerOnSharedPreferenceChangeListener(prefListener);
-        path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
-        path.delete();
-        bound = new LocalSocket(LocalSocket.SOCKET_STREAM);
-        bound.bind(new LocalSocketAddress(path.toString(), LocalSocketAddress.Namespace.FILESYSTEM));
-        listener = new LocalServerSocket(bound.getFileDescriptor());
-        thread.start();
-        handler = new Handler(thread.getLooper());
-        CameraManager manager = activity.getSystemService(CameraManager.class);
-        if (manager != null) manager.registerAvailabilityCallback(availability, handler);
-        socketThread.start();
-        sender = new Handler(socketThread.getLooper());
-        jpegThread.start();
-        jpegDecoder = new Handler(jpegThread.getLooper());
-        galleryThread.start();
-        galleryWriter = new Handler(galleryThread.getLooper());
-        diag("camera-preview listen path=" + path + " state=started enabled=" + !disabled);
-        new Thread(this::serve, "camera-link").start();
+        File path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
+        path.delete();  // only here: as this link closes, the next one's may be there
+        LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
+        LocalServerSocket server = null;
+        CameraManager manager = null;
+        boolean availabilityRegistered = false;
+        try {
+            socket.bind(new LocalSocketAddress(path.toString(), LocalSocketAddress.Namespace.FILESYSTEM));
+            server = new LocalServerSocket(socket.getFileDescriptor());
+            bound = socket;
+            thread.start();
+            handler = new Handler(thread.getLooper());
+            manager = activity.getSystemService(CameraManager.class);
+            if (manager != null) {
+                manager.registerAvailabilityCallback(availability, handler);
+                availabilityRegistered = true;
+            }
+            socketThread.start();
+            sender = new Handler(socketThread.getLooper());
+            jpegThread.start();
+            jpegDecoder = new Handler(jpegThread.getLooper());
+            galleryThread.start();
+            galleryWriter = new Handler(galleryThread.getLooper());
+            diag("camera-preview listen path=" + path + " state=started enabled=" + !disabled);
+            final LocalServerSocket listener = server;
+            new Thread(() -> serve(socket, listener), "camera-link").start();
+        } catch (IOException | RuntimeException e) {
+            bound = null;
+            try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (RuntimeException ignored) {}
+            if (availabilityRegistered && manager != null) {
+                try { manager.unregisterAvailabilityCallback(availability); } catch (RuntimeException ignored) {}
+            }
+            if (thread.isAlive()) thread.quitSafely();
+            if (socketThread.isAlive()) socketThread.quitSafely();
+            if (jpegThread.isAlive()) jpegThread.quitSafely();
+            if (galleryThread.isAlive()) galleryThread.quitSafely();
+            if (server != null) try { server.close(); } catch (IOException ignored) {}
+            try { socket.close(); } catch (IOException ignored) {}
+            throw e;
+        }
     }
 
-    private void serve() {
-        while (!closed) {
-            try {
-                LocalSocket peer = listener.accept();
-                diag("camera-preview accept ok");
+    private static final int ACCEPT_RETRIES = 3;
+    private static final long ACCEPT_RETRY_MS = 100;
+
+    private void serve(LocalSocket socket, LocalServerSocket server) {
+        int failures = 0;
+        try {
+            while (!closed) {
+                LocalSocket peer;
+                try {
+                    peer = server.accept();
+                    failures = 0;
+                    diag("camera-preview accept ok");
+                } catch (IOException e) {
+                    if (closed) break;
+                    if (++failures > ACCEPT_RETRIES) {
+                        Log.w(TAG, "Capture listener closed", e);
+                        break;
+                    }
+                    Log.w(TAG, "Capture accept failed, retrying", e);
+                    synchronized (this) {
+                        if (closed) break;
+                        try { wait(ACCEPT_RETRY_MS); }
+                        catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if (closed) {
                     try { peer.close(); } catch (IOException ignored) {}
                     break;
@@ -231,9 +280,13 @@ final class CameraLink implements Closeable {
                         Log.e(TAG, "camera-peer uncaught exception isolated", e);
                     }
                 }, "camera-peer").start();
-            } catch (IOException e) {
-                if (!closed) Log.w(TAG, "Capture listener closed", e);
             }
+        } finally {
+            synchronized (this) {
+                if (bound == socket) bound = null;
+            }
+            try { server.close(); } catch (IOException ignored) {}
+            try { socket.close(); } catch (IOException ignored) {}
         }
     }
 
@@ -1645,6 +1698,14 @@ final class CameraLink implements Closeable {
 
     boolean isDisabled() { return disabled; }
 
+    private static void shutdown(LocalSocket socket) {
+        if (socket == null) return;
+        FileDescriptor fd = socket.getFileDescriptor();
+        if (fd != null) {
+            try { Os.shutdown(fd, OsConstants.SHUT_RDWR); } catch (ErrnoException ignored) {}
+        }
+    }
+
     /** The activity is out of sight: let Android's camera go, but keep the guest's connection.
      *  iOS does not reconnect a stream that is cut, and its preview stayed frozen. */
     void pause() {
@@ -1681,16 +1742,17 @@ final class CameraLink implements Closeable {
     @Override public void close() {
         Client peer;
         synchronized (this) {
+            if (closed) return;
             closed = true;
             peer = current;
             current = null;
             for (LocalSocket encoder : encoders) disconnect(encoder);
             for (LocalSocket zoomPeer : zoomPeers) disconnect(zoomPeer);
+            shutdown(bound);  // wake accept(); the listener thread owns the descriptors
+            bound = null;
+            notifyAll();
         }
         if (peer != null) disconnect(peer.socket);
-        try { listener.close(); } catch (IOException ignored) {}
-        try { bound.close(); } catch (IOException ignored) {}
-        path.delete();
         try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (RuntimeException ignored) {}
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager != null) manager.unregisterAvailabilityCallback(availability);
