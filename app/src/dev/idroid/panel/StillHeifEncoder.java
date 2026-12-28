@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.media.Image;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
+import android.util.Log;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+
+/**
+ * Encodes a single NV12 still into a HEIC file using Android's HEIF image encoder
+ * (c2.mtk.heif.encoder on the supported MediaTek devices) and MediaMuxer's HEIF muxer.
+ * The guest's ImageIO/CMPhoto encoder path is not available in this environment; this
+ * class is the host-side backend that can be wired to guest still capture requests.
+ */
+final class StillHeifEncoder {
+    private static final String TAG = "iDroidHeif";
+    private static final String MIME_HEIC = "image/vnd.android.heic";
+
+    static final class Result {
+        final boolean ok;
+        final long bytes;
+        final String error;
+
+        Result(boolean ok, long bytes, String error) {
+            this.ok = ok;
+            this.bytes = bytes;
+            this.error = error;
+        }
+    }
+
+    private StillHeifEncoder() {}
+
+    /**
+     * @param nv12 planar NV12 bytes (Y followed by interleaved UV), exactly w*h*3/2 bytes
+     */
+    static Result encodeNv12(byte[] nv12, int width, int height, int quality, File out) {
+        if (nv12 == null || width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0
+                || nv12.length < width * height * 3 / 2) {
+            return new Result(false, 0, "invalid NV12 input");
+        }
+        if (out == null) return new Result(false, 0, "null output");
+        //noinspection ResultOfMethodCallIgnored
+        out.delete();
+        MediaCodec enc = null;
+        MediaMuxer muxer = null;
+        boolean muxStarted = false;
+        try {
+            MediaFormat format = new MediaFormat();
+            format.setString(MediaFormat.KEY_MIME, MIME_HEIC);
+            format.setInteger(MediaFormat.KEY_WIDTH, width);
+            format.setInteger(MediaFormat.KEY_HEIGHT, height);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, Math.max(2_000_000, width * height / 2));
+            if (quality > 0) format.setInteger(MediaFormat.KEY_QUALITY, Math.min(100, quality));
+            enc = MediaCodec.createEncoderByType(MIME_HEIC);
+            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            enc.start();
+            muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_HEIF);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean inputQueued = false, eosQueued = false, eos = false;
+            int track = -1, samples = 0;
+            long deadline = System.currentTimeMillis() + 30_000L;
+            while (!eos && System.currentTimeMillis() < deadline) {
+                if (!inputQueued) {
+                    int index = enc.dequeueInputBuffer(10_000);
+                    if (index >= 0) {
+                        Image image = enc.getInputImage(index);
+                        if (image == null) {
+                            enc.queueInputBuffer(index, 0, 0, 0, 0);
+                        } else {
+                            fillNv12(image, nv12, width, height);
+                            image.close();
+                            enc.queueInputBuffer(index, 0, width * height * 3 / 2, 0, 0);
+                        }
+                        inputQueued = true;
+                    }
+                } else if (!eosQueued && samples > 0) {
+                    int index = enc.dequeueInputBuffer(10_000);
+                    if (index >= 0) {
+                        enc.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                        eosQueued = true;
+                    }
+                }
+                int index = enc.dequeueOutputBuffer(info, 10_000);
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (!muxStarted) {
+                        track = muxer.addTrack(enc.getOutputFormat());
+                        muxer.start();
+                        muxStarted = true;
+                    }
+                } else if (index >= 0) {
+                    ByteBuffer buffer = enc.getOutputBuffer(index);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) info.size = 0;
+                    if (info.size > 0 && buffer != null) {
+                        if (!muxStarted) {
+                            track = muxer.addTrack(enc.getOutputFormat());
+                            muxer.start();
+                            muxStarted = true;
+                        }
+                        muxer.writeSampleData(track, buffer, info);
+                        samples++;
+                    }
+                    enc.releaseOutputBuffer(index, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eos = true;
+                }
+            }
+            enc.stop();
+            enc.release();
+            enc = null;
+            if (muxStarted) {
+                muxer.stop();
+                muxer.release();
+                muxer = null;
+                muxStarted = false;
+            }
+            long bytes = out.length();
+            boolean ok = eos && samples > 0 && bytes > 0;
+            if (!ok) Log.w(TAG, "HEIC encode incomplete eos=" + eos + " samples=" + samples + " bytes=" + bytes);
+            return new Result(ok, bytes, ok ? null : "HEIC encode incomplete: eos=" + eos + " samples=" + samples);
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "HEIC encode failed", e);
+            return new Result(false, out.length(), e.toString());
+        } finally {
+            if (enc != null) try { enc.release(); } catch (RuntimeException ignored) {}
+            if (muxer != null) {
+                if (muxStarted) try { muxer.stop(); } catch (RuntimeException ignored) {}
+                try { muxer.release(); } catch (RuntimeException ignored) {}
+            }
+        }
+    }
+
+    private static void fillNv12(Image image, byte[] nv12, int width, int height) {
+        Image.Plane[] planes = image.getPlanes();
+        int yBase = 0;
+        int uvBase = width * height;
+        Image.Plane yPlane = planes[0];
+        ByteBuffer yBuf = yPlane.getBuffer();
+        int yRow = yPlane.getRowStride(), yPixel = yPlane.getPixelStride();
+        if (yPixel == 1) {
+            for (int y = 0; y < height; y++) {
+                yBuf.position(y * yRow);
+                yBuf.put(nv12, yBase + y * width, width);
+            }
+        } else {
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                    yBuf.put(y * yRow + x * yPixel, nv12[yBase + y * width + x]);
+        }
+        Image.Plane uPlane = planes[1], vPlane = planes[2];
+        ByteBuffer uBuf = uPlane.getBuffer(), vBuf = vPlane.getBuffer();
+        int uRow = uPlane.getRowStride(), uPixel = uPlane.getPixelStride();
+        int vRow = vPlane.getRowStride(), vPixel = vPlane.getPixelStride();
+        int cw = width / 2, ch = height / 2;
+        for (int y = 0; y < ch; y++) {
+            int src = uvBase + y * width;
+            for (int x = 0; x < cw; x++) {
+                uBuf.put(y * uRow + x * uPixel, nv12[src + 2 * x]);
+                vBuf.put(y * vRow + x * vPixel, nv12[src + 2 * x + 1]);
+            }
+        }
+    }
+}
