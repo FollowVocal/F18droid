@@ -232,11 +232,10 @@ def test_fixed(args, work):
     out_a0, out_a1 = first_last_pts(out_a)
     # Match the first output audio packet to its source packet PTS (source has 2 pre-roll packets
     # with larger negative PTS that MediaExtractor intentionally starts after).
-    matched_source_pts = None
-    for sp, op in zip(src_a, out_a):
-        if sp["sha256"] == op["sha256"]:
-            matched_source_pts = float(sp["pts_time"])
-            break
+    src_pts_by_hash = {}
+    for sp in src_a:
+        src_pts_by_hash.setdefault(sp["sha256"], float(sp["pts_time"]))
+    matched_source_pts = src_pts_by_hash.get(out_a[0]["sha256"])
     t6_ok = (
         abs(out_v0 - src_v0) <= 0.002
         and matched_source_pts is not None
@@ -296,7 +295,10 @@ def test_fixed(args, work):
         "source_mov_bytes": Path(args.source_mov).stat().st_size,
         "tests": results,
     }
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    rendered = json.dumps(summary, indent=2, ensure_ascii=False)
+    if args.json_out:
+        Path(args.json_out).write_text(rendered + "\n")
+    print(rendered)
     if not all(r["status"] == "PASS" for r in results):
         raise AssertionError("one or more fixed Motion Photo checks failed")
 
