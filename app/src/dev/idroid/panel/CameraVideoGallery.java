@@ -471,9 +471,10 @@ final class CameraVideoGallery {
     }
 
     /**
-     * Converts the 3x3 tkhd display matrix to the clockwise rotation expected by
+     * Converts the 3x3 tkhd display matrix to the value expected by
      * MediaMuxer.setOrientationHint(). QuickTime portrait MOVs typically carry
-     * [0 1 0; -1 0 0], i.e. 90 degrees counter-clockwise, which is 270 clockwise.
+     * [0 1 0; -1 0 0], which MediaMuxer preserves when given 90. The mapping was
+     * verified against the muxer's output tkhd matrix on DEV-B.
      */
     private static int parseTkhdRotation(ByteBuffer buf, int p, int end) throws MovFormatException {
         if (end - p < 16) throw new MovFormatException("tkhd too short");
@@ -487,11 +488,11 @@ final class CameraVideoGallery {
         int one = 65536;
         if (nearFixed(a, one) && nearFixed(d, one) && nearFixed(b, 0) && nearFixed(c, 0)) return 0;
         if (nearFixed(a, 0) && nearFixed(d, 0)
-                && nearFixed(b, -one) && nearFixed(c, one)) return 90;
+                && nearFixed(b, one) && nearFixed(c, -one)) return 90;
         if (nearFixed(a, -one) && nearFixed(d, -one)
                 && nearFixed(b, 0) && nearFixed(c, 0)) return 180;
         if (nearFixed(a, 0) && nearFixed(d, 0)
-                && nearFixed(b, one) && nearFixed(c, -one)) return 270;
+                && nearFixed(b, -one) && nearFixed(c, one)) return 270;
         // Unsupported/rotated-with-skew or mirrored transform: do not guess a rotation.
         return 0;
     }
