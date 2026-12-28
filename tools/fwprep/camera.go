@@ -164,17 +164,8 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 	seen := map[string]bool{}
 	// The back camera's preset names, which the ultra wide device takes where it has none.
 	backPresets := map[string]any{}
-	// D93's original profile advertises logical zoom through the "Back Dual Wide Camera"
-	// virtual device (its synchronizedStreamsClientBaseZoomFactorsByPortType gives the 2x
-	// wide/superwide ratio). Keep that device as the single back camera and let CameraZoom
-	// forward its native 0.5x request to Android's logical CONTROL_ZOOM_RATIO.
-	useVirtualBack := false
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
-		if unique, _ := device["uniqueName"].(string); unique == "Back Dual Wide Camera" &&
-			device["synchronizedStreamsClientBaseZoomFactorsByPortType"] != nil {
-			useVirtualBack = true
-		}
 		if unique, _ := device["uniqueName"].(string); unique == "Back Camera" {
 			multi, _ := device["MultiStream"].(map[string]any)
 			backPresets, _ = multi["AVCaptureSessionPresets"].(map[string]any)
@@ -187,15 +178,7 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			microphone = device
 			continue
 		}
-		if useVirtualBack && unique == "Back Camera" {
-			continue
-		}
 		name := profileLensName(unique)
-		if useVirtualBack && unique == "Back Dual Wide Camera" {
-			name = "Back Camera"
-			// The virtual device is now the top-level back camera, not a constituent.
-			delete(device, "baseCaptureDeviceUniqueName")
-		}
 		lens, ok := lenses[name]
 		if !ok || seen[name] {
 			continue
@@ -212,10 +195,9 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			smartStyleSupported = true
 		}
 		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
-		if len(presets) == 0 && (name == ultraWideCamera || (useVirtualBack && unique == "Back Dual Wide Camera")) {
-			// D27's ultra wide device has no presets of its own (an S24 Ultra's firmware), and
-			// D93's virtual Back Dual Wide entry only lists multi-stream formats: both take the
-			// back camera's preset names, each set to this lens's own format below.
+		if len(presets) == 0 && name == ultraWideCamera {
+			// D27's ultra wide device has no presets of its own (an S24 Ultra's firmware): it
+			// takes the back camera's names, each set to this lens's own format below.
 			presets = map[string]any{}
 			for p := range backPresets {
 				presets[p] = map[string]any{}

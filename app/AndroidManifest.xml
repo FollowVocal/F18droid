@@ -93,6 +93,11 @@
         <!-- The settings, in a task of their own: opening them from the launcher's shortcut
              (which clears the task it starts in) leaves iOS's task as it is. -->
         <activity
+            android:name=".CameraProbeActivity"
+            android:exported="true"
+            android:screenOrientation="portrait"
+            android:theme="@style/Panel" />
+        <activity
             android:name=".SettingsActivity"
             android:exported="false"
             android:label="@string/settings_title"
