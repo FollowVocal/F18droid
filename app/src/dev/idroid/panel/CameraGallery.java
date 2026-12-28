@@ -271,11 +271,29 @@ final class CameraGallery {
     }
 
     /** Re-read the Gallery copy before inserting it; fail closed if EXIF is not what we wrote. */
+    private static boolean isHeicFile(File file) {
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] head = new byte[12];
+            int n = in.read(head);
+            return n >= 12 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
+                    && ((head[8] == 'h' && head[9] == 'e' && head[10] == 'i')
+                    || (head[8] == 'm' && head[9] == 'i' && head[10] == 'f'));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     /** Adds virtual iPhone identity to an already encoded container (HEIF) without re-encoding pixels. */
     static boolean applyFileDeviceMetadata(File file, Device guest, long captureTimeMillis,
                                            int orientation, String logName) {
         if (file == null || !file.isFile()) return false;
         try {
+            if (isHeicFile(file)) {
+                boolean ok = HeifExifInjector.inject(file, guest, captureTimeMillis);
+                Log.i(TAG, "camera-metadata " + logName + " heic_inject=" + (ok ? "ok" : "failed")
+                        + " model=" + VirtualCameraMetadata.model(guest));
+                return ok;
+            }
             ExifInterface exif = new ExifInterface(file.getAbsolutePath());
             TimeZone zone = TimeZone.getDefault();
             long millis = captureTimeMillis > 0 ? captureTimeMillis : System.currentTimeMillis();
