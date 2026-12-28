@@ -128,8 +128,9 @@ final class LivePhotoCompat {
       try {
         try (FileOutputStream out = new FileOutputStream(rawTmp)) {
           ByteBuffer header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+          int pre = Math.max(0, job.frames.size() - POST);
           header.putInt(MAGIC).putInt(OUT_W).putInt(OUT_H).putInt(FPS)
-              .putInt(job.frames.size()).putInt(0);
+              .putInt(job.frames.size()).putInt(pre);
           out.write(header.array());
           for (byte[] f : job.frames) out.write(f);
         }

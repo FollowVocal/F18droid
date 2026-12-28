@@ -27,6 +27,17 @@
 
 extern bool cameraEncoderStarting(void);
 
+static void provider_probe(const char *fmt, ...) {
+  FILE *f = fopen("/private/var/mobile/Media/iDroidPhotoInbox/provider-probe.log", "a");
+  if (!f) return;
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(f, fmt, ap);
+  va_end(ap);
+  fputc('\n', f);
+  fclose(f);
+}
+
 #ifndef IDROID_CAMERA_PROFILE_PATH
 #define IDROID_CAMERA_PROFILE_PATH \
   "/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
@@ -348,6 +359,14 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   (void)a;
   *out = NULL;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
+  {
+    NSString *kn = (NSString *)k;
+    if ([kn rangeOfString:@"live" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+      id pv = state && state->properties ? state->properties[kn] : nil;
+      provider_probe("STREAM-COPY %s found=%s value=%s", kn.UTF8String,
+                     pv ? "yes" : "no", pv ? [(id)pv description].UTF8String : "-");
+    }
+  }
   enum { minFrameRate = 15, maxFrameRate = 30 };
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
@@ -494,6 +513,10 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("TorchLevel")))
     return torch_set_level(state, v);
   if (CFEqual(k, CFSTR("StillImageCaptureNow"))) {
+    NSString *desc = v ? [(id)v description] : @"NULL";
+    provider_probe("NOW type=%s value=%s", v ? CFGetTypeID(v) == CFDictionaryGetTypeID() ? "dict" :
+                   CFGetTypeID(v) == CFNumberGetTypeID() ? "number" : "other" : "null",
+                   desc.UTF8String);
     int err = -12780;
     pthread_mutex_lock(&state->lock);
     if (state->control && state->hasStillOutput) {
@@ -508,6 +531,10 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     return err;
   }
   NSString *name = (NSString *)k;
+  if ([name rangeOfString:@"live" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+    NSString *desc = v ? [(id)v description] : @"NULL";
+    provider_probe("SET %s=%s", name.UTF8String, desc.UTF8String);
+  }
   id old = nil;
   pthread_mutex_lock(&state->lock);
   if (!state->properties)
@@ -1070,6 +1097,11 @@ static int device_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
                        CFTypeRef *out) {
   (void)a;
   *out = NULL;
+  {
+    NSString *kn = (NSString *)k;
+    if ([kn rangeOfString:@"live" options:NSCaseInsensitiveSearch].location != NSNotFound)
+      provider_probe("DEV-COPY %s", kn.UTF8String);
+  }
   if (CFEqual(k, CFSTR("SupportedPropertiesDictionary")))
     *out = CFRetain((CFTypeRef) @{
       @"StreamArray" : [NSDictionary dictionary],

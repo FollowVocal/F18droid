@@ -17,6 +17,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#include <CoreMedia/CMFormatDescription.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -72,7 +73,7 @@ static BOOL waitUntil(BOOL (^cond)(void), double seconds) {
 }
 
 static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fps, int count,
-                                NSString *uuid) {
+                                int pre, NSString *uuid) {
   const uint8_t *bytes = raw.bytes;
   NSUInteger frameBytes = (NSUInteger)w * h * 3 / 2;
   if (raw.length < 24 + frameBytes * (NSUInteger)count) return nil;
@@ -96,6 +97,32 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
           sourcePixelBufferAttributes:pba];
   if (![writer canAddInput:in]) return nil;
   [writer addInput:in];
+  CMFormatDescriptionRef metaFD = NULL;
+  NSDictionary *metaSpec = @{
+    (id)kCMMetadataFormatDescriptionMetadataSpecificationKey_Identifier :
+        @"mdta/com.apple.quicktime.still-image-time",
+    (id)kCMMetadataFormatDescriptionMetadataSpecificationKey_DataType :
+        @"com.apple.metadata.datatype.int8"
+  };
+  OSStatus metaStatus = CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
+      kCFAllocatorDefault, kCMMetadataFormatType_Boxed,
+      (__bridge CFArrayRef)@[ metaSpec ], &metaFD);
+  AVAssetWriterInput *metaIn = nil;
+  AVAssetWriterInputMetadataAdaptor *metaAd = nil;
+  if (metaStatus == noErr && metaFD) {
+    metaIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeMetadata
+                                               outputSettings:nil
+                                           sourceFormatHint:metaFD];
+    metaIn.expectsMediaDataInRealTime = NO;
+    if ([writer canAddInput:metaIn]) {
+      [writer addInput:metaIn];
+      metaAd = [AVAssetWriterInputMetadataAdaptor
+          assetWriterInputMetadataAdaptorWithAssetWriterInput:metaIn];
+    } else {
+      metaIn = nil;
+    }
+    CFRelease(metaFD);
+  }
   AVMutableMetadataItem *cid = [AVMutableMetadataItem metadataItem];
   cid.identifier = AVMetadataIdentifierQuickTimeMetadataContentIdentifier;
   cid.value = uuid;
@@ -137,7 +164,24 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     CVPixelBufferRelease(pb);
     appended++;
   }
+  if (metaAd && metaIn && pre >= 0 && pre < count) {
+    AVMutableMetadataItem *ti = [AVMutableMetadataItem metadataItem];
+    ti.identifier = @"mdta/com.apple.quicktime.still-image-time";
+    ti.dataType = @"com.apple.metadata.datatype.int8";
+    ti.value = [NSNumber numberWithChar:0];
+    AVMutableTimedMetadataGroup *group = [[AVMutableTimedMetadataGroup alloc]
+        initWithItems:@[ ti ]
+            timeRange:CMTimeRangeMake(CMTimeMake(pre, fps), CMTimeMake(1, fps))];
+    if (group && waitUntil(^BOOL{ return metaIn.readyForMoreMediaData; }, 3.0) &&
+        [metaAd appendTimedMetadataGroup:group]) {
+      appendStatus([NSString stringWithFormat:@"%@ live-meta ok still_frame=%d time=%.3f",
+                    timestamp(), pre, (double)pre / fps]);
+    } else {
+      appendStatus([NSString stringWithFormat:@"%@ live-meta fail still_frame=%d", timestamp(), pre]);
+    }
+  }
   [in markAsFinished];
+  if (metaIn) [metaIn markAsFinished];
   __block BOOL done = NO;
   [writer finishWritingWithCompletionHandler:^{ done = YES; }];
   waitUntil(^BOOL{ return done; }, 20.0);
@@ -148,8 +192,8 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     return nil;
   }
-  appendStatus([NSString stringWithFormat:@"%@ live-movie ok frames=%d appended=%d bytes=%@",
-                timestamp(), count, appended, size]);
+  appendStatus([NSString stringWithFormat:@"%@ live-movie ok frames=%d appended=%d still_frame=%d meta=%s bytes=%@",
+                timestamp(), count, appended, pre, metaIn ? "yes" : "no", size]);
   return path;
 }
 
@@ -182,6 +226,8 @@ static void importLive(NSString *rawName, NSString *jpgName) {
   if (raw.length < 24 || jpeg.length == 0) { importing = NO; return; }
   const uint8_t *h = raw.bytes;
   uint32_t magic = rd32(h), w = rd32(h + 4), ht = rd32(h + 8), fps = rd32(h + 12), count = rd32(h + 16);
+  int pre = (int)rd32(h + 20);
+  if (pre < 0 || pre >= (int)count) pre = (int)count / 2;
   if (magic != 0x4556494c || w != 640 || ht != 480 || fps != 30 || count < 6 || count > 120) {
     appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=bad_header", timestamp(), rawName]);
     importing = NO;
@@ -194,7 +240,7 @@ static void importLive(NSString *rawName, NSString *jpgName) {
       return;
     }
     NSString *uuid = [[NSUUID UUID] UUIDString];
-    NSString *movPath = writeLiveMovie(raw, kInbox, (int)w, (int)ht, (int)fps, (int)count, uuid);
+    NSString *movPath = writeLiveMovie(raw, kInbox, (int)w, (int)ht, (int)fps, (int)count, pre, uuid);
     NSString *stillPath = movPath ? writeLiveJpeg(jpeg, kInbox, uuid) : nil;
     if (!movPath || !stillPath) {
       appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=encode_failed", timestamp(), rawName]);
