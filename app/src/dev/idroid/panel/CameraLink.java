@@ -11,6 +11,9 @@ import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
 import android.content.Context;
+import android.content.BroadcastReceiver;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.view.Display;
 import android.util.DisplayMetrics;
@@ -58,6 +61,7 @@ final class CameraLink implements Closeable {
     static final String HAS_WIDE = "camera_has_ultra_wide";
     static final String PREFER_WIDE = "iphone_prefer_ultra_wide";
     static final String GALLERY_SYNC = CameraGallery.SYNC_KEY;
+    private static final String GUEST_LIVE_PREF = "guest_live_photo_on";
     static final int REQUEST = 71;
     private final Activity activity;
     private final HandlerThread thread = new HandlerThread("camera-frames");
@@ -174,6 +178,7 @@ final class CameraLink implements Closeable {
     private final LivePhotoCompat livePhotos;
     private final PanelView panel;
     private volatile boolean guestLivePhotoOn;
+    private BroadcastReceiver zoomTestReceiver;
     /** Camera handler only. Sequence for shutter requests, logged through the still lifecycle. */
     private long stillRequestSequence;
     /** Camera handler only. Last CONTROL_ZOOM_RATIO reported by Camera2 capture results. */
@@ -228,11 +233,25 @@ final class CameraLink implements Closeable {
         this.panel = panel;
         livePhotos = new LivePhotoCompat(activity);
         instance = this;
-        guestLivePhotoOn = true;
-        livePhotos.setLiveEnabled(true);
         prefs = CameraControl.prefs(activity);
+        guestLivePhotoOn = prefs.getBoolean(GUEST_LIVE_PREF, false);
+        livePhotos.setLiveEnabled(guestLivePhotoOn);
+        diag("camera-live initial enabled=" + guestLivePhotoOn + " (explicit persisted state)");
         disabled = !prefs.getBoolean(ENABLED, true);
         prefs.registerOnSharedPreferenceChangeListener(prefListener);
+        zoomTestReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                float requested = intent.getFloatExtra("zoom", Float.NaN);
+                diag("camera-zoom test request zoom=" + requested + " epoch=" + currentZoomEpoch);
+                if (Float.isFinite(requested) && requested > 0f)
+                    setZoomRatio(requested, currentZoomEpoch);
+            }
+        };
+        IntentFilter zoomTestFilter = new IntentFilter("dev.idroid.panel.TEST_CAMERA_ZOOM");
+        if (Build.VERSION.SDK_INT >= 33)
+            activity.registerReceiver(zoomTestReceiver, zoomTestFilter, Context.RECEIVER_EXPORTED);
+        else
+            activity.registerReceiver(zoomTestReceiver, zoomTestFilter);
         File path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
         path.delete();  // only here: as this link closes, the next one's may be there
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
@@ -261,7 +280,11 @@ final class CameraLink implements Closeable {
             new Thread(() -> serve(socket, listener), "camera-link").start();
         } catch (IOException | RuntimeException e) {
             bound = null;
-            try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (RuntimeException ignored) {}
+            if (zoomTestReceiver != null) {
+            try { activity.unregisterReceiver(zoomTestReceiver); } catch (RuntimeException ignored) {}
+            zoomTestReceiver = null;
+        }
+        try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (RuntimeException ignored) {}
             if (availabilityRegistered && manager != null) {
                 try { manager.unregisterAvailabilityCallback(availability); } catch (RuntimeException ignored) {}
             }
@@ -1078,6 +1101,7 @@ final class CameraLink implements Closeable {
         }
         Float previous = zoomRatio;
         zoomRatio = target;
+        livePhotos.resetBuffer("zoom " + previous + "->" + target);
         try {
             Float rangeMin = null, rangeMax = null;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cameraInfo != null) {
@@ -1711,7 +1735,9 @@ final class CameraLink implements Closeable {
         float dx = x - cx, dy = y - cy;
         if (dx * dx + dy * dy <= r * r) {
             c.guestLivePhotoOn = !c.guestLivePhotoOn;
+            c.prefs.edit().putBoolean(GUEST_LIVE_PREF, c.guestLivePhotoOn).apply();
             c.livePhotos.setLiveEnabled(c.guestLivePhotoOn);
+            diag("camera-live explicit toggle enabled=" + c.guestLivePhotoOn);
         }
     }
 
@@ -2106,6 +2132,10 @@ final class CameraLink implements Closeable {
             notifyAll();
         }
         if (peer != null) disconnect(peer.socket);
+        if (zoomTestReceiver != null) {
+            try { activity.unregisterReceiver(zoomTestReceiver); } catch (RuntimeException ignored) {}
+            zoomTestReceiver = null;
+        }
         try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (RuntimeException ignored) {}
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager != null) manager.unregisterAvailabilityCallback(availability);

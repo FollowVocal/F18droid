@@ -49,10 +49,11 @@ final class LivePhotoCompat {
   private final ArrayDeque<byte[]> ring = new ArrayDeque<>();
   private final ArrayDeque<AudioChunk> audioRing = new ArrayDeque<>();
   private Pending pending;
-  private volatile boolean liveEnabled = true;
+  private volatile boolean liveEnabled = false;
   private volatile boolean cameraActive = false;
   private volatile boolean audioRunning = false;
   private volatile int audioGeneration = 0;
+  private int cameraGeneration = 0;
   private AudioRecord activeRecord;
   private Thread audioThread;
 
@@ -64,6 +65,7 @@ final class LivePhotoCompat {
 
   private static final class Pending {
     final byte[] jpeg;
+    final int generation;
     final long captureTimeMillis;
     final String suffix;
     final List<byte[]> frames;
@@ -75,8 +77,10 @@ final class LivePhotoCompat {
     final CountDownLatch audioDone = new CountDownLatch(1);
     volatile byte[] pcm;
     Pending(byte[] jpeg, long captureTimeMillis, String suffix, List<byte[]> pre,
-            long shutterElapsedMs, int exifOrientation, String model, String productType) {
+            long shutterElapsedMs, int exifOrientation, String model, String productType,
+            int generation) {
       this.jpeg = jpeg;
+      this.generation = generation;
       this.captureTimeMillis = captureTimeMillis;
       this.suffix = suffix;
       this.frames = pre;
@@ -102,6 +106,11 @@ final class LivePhotoCompat {
   /** True while the Guest Camera UI toggle is ON (default ON when Camera opens). */
   void setLiveEnabled(boolean on) {
     liveEnabled = on;
+    Log.i(TAG, "camera-live state enabled=" + on + " camera_active=" + cameraActive
+        + " supported=" + enabled);
+    if (!on) {
+      synchronized (this) { ring.clear(); pending = null; }
+    }
     if (enabled) {
       if (on && cameraActive) startAudio();
       else if (!on) stopAudio();
@@ -110,10 +119,24 @@ final class LivePhotoCompat {
 
   /** Camera preview session lifecycle: microphone ring is held only while the camera is open. */
   void setCameraActive(boolean active) {
+    synchronized (this) {
+      cameraGeneration++;
+      ring.clear();
+      if (!active) pending = null;
+    }
     cameraActive = active;
+    Log.i(TAG, "camera-live session active=" + active + " generation=" + cameraGeneration
+        + " live_enabled=" + liveEnabled + " audio_running=" + audioRunning);
     if (!enabled) return;
     if (active && liveEnabled) startAudio();
     else if (!active) stopAudio();
+  }
+
+  /** Drop buffered pre-roll frames when the lens/zoom or session changes. */
+  synchronized void resetBuffer(String reason) {
+    ring.clear();
+    Log.i(TAG, "camera-live buffer reset reason=" + reason + " pending=" + (pending != null)
+        + " generation=" + cameraGeneration);
   }
 
   /** Called on the Camera handler thread for every preview frame. */
@@ -124,9 +147,16 @@ final class LivePhotoCompat {
     Pending write = null;
     synchronized (this) {
       if (pending != null) {
-        pending.frames.add(small);
-        if (pending.frames.size() >= pending.preCount + POST) {
-          write = pending;
+        if (pending.generation == cameraGeneration) {
+          pending.frames.add(small);
+          if (pending.frames.size() >= pending.preCount + POST) {
+            write = pending;
+            pending = null;
+            ring.clear();
+          }
+        } else {
+          Log.i(TAG, "camera-live drop stale pending gen=" + pending.generation
+              + " now=" + cameraGeneration);
           pending = null;
         }
       } else {
@@ -159,10 +189,13 @@ final class LivePhotoCompat {
         return false;
       }
       Device guest = Device.current(context);
+      final int generation = cameraGeneration;
       final Pending next = new Pending(jpeg, captureTimeMillis, suffix,
           new ArrayList<>(ring), SystemClock.elapsedRealtime(), exifOrientation,
-          VirtualCameraMetadata.model(guest), VirtualCameraMetadata.productType(guest));
+          VirtualCameraMetadata.model(guest), VirtualCameraMetadata.productType(guest),
+          generation);
       pending = next;
+      ring.clear();
       final boolean audioReady = audioRunning;
       new Thread(() -> {
         try {
@@ -200,6 +233,7 @@ final class LivePhotoCompat {
     }
     final int gen = ++audioGeneration;
     audioRunning = true;
+    Log.i(TAG, "camera-live audio start gen=" + gen);
     audioThread = new Thread(() -> audioLoop(gen), "live-photo-audio-ring");
     audioThread.start();
   }
@@ -215,6 +249,7 @@ final class LivePhotoCompat {
       rec = activeRecord;
       audioThread = null;
       audioRing.clear();
+      Log.i(TAG, "camera-live audio stop gen=" + audioGeneration);
     }
     if (rec != null) {
       try { rec.stop(); } catch (RuntimeException ignored) {}
