@@ -21,17 +21,27 @@ import android.widget.TextView;
  * It does not replace or fake the Guest native lens buttons; it is the compatibility entry.
  */
 final class CameraZoomBar {
-    private static final float[] ZOOMS = {0.5f, 1.0f, 2.0f};
-    private static final String[] LABELS = {"0.5×", "1×", "2×"};
+    private static final float[] BASE_ZOOMS = {0.5f, 1.0f, 2.0f};
+    private static final String[] BASE_LABELS = {"0.5×", "1×", "2×"};
+    // D93's native rear row only offers 1x/2x; add a 5x compatibility shortcut on top of the
+    // same continuous CameraLink zoom path (Host logical camera 0.6..20.0). This is a shortcut,
+    // not a claim that 5x is optical telephoto; the actual physical lens is chosen by the HAL.
+    private static final float[] D93_ZOOMS = {0.5f, 1.0f, 2.0f, 5.0f};
+    private static final String[] D93_LABELS = {"0.5×", "1×", "2×", "5×"};
     private final MainActivity activity;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final LinearLayout bar;
-    private final TextView[] buttons = new TextView[ZOOMS.length];
+    private final float[] zooms;
+    private final TextView[] buttons;
     private boolean active;
     private float lastZoom = -1f;
 
     CameraZoomBar(MainActivity activity) {
         this.activity = activity;
+        boolean teleShortcut = Device.current(activity) == Device.IPHONE16PRO;
+        zooms = teleShortcut ? D93_ZOOMS : BASE_ZOOMS;
+        String[] labels = teleShortcut ? D93_LABELS : BASE_LABELS;
+        buttons = new TextView[zooms.length];
         int dp = Math.round(activity.getResources().getDisplayMetrics().density);
         bar = new LinearLayout(activity);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -44,19 +54,19 @@ final class CameraZoomBar {
         bar.setBackground(bg);
         bar.setVisibility(View.GONE);
 
-        for (int i = 0; i < ZOOMS.length; i++) {
+        for (int i = 0; i < zooms.length; i++) {
             final int index = i;
             TextView b = new TextView(activity);
-            b.setText(LABELS[i]);
+            b.setText(labels[i]);
             b.setTextColor(Color.WHITE);
             b.setTextSize(13);
             b.setGravity(Gravity.CENTER);
-            b.setMinWidth(dp * 48);
-            b.setPadding(dp * 8, dp * 8, dp * 8, dp * 8);
-            b.setContentDescription("F18 相机倍率 " + LABELS[i]);
+            b.setMinWidth(dp * 44);
+            b.setPadding(dp * 7, dp * 8, dp * 7, dp * 8);
+            b.setContentDescription("F18 相机倍率 " + labels[i]);
             b.setOnClickListener(v -> {
                 CameraLink camera = activity.cameraLink();
-                if (camera != null) camera.setUiZoom(ZOOMS[index]);
+                if (camera != null) camera.setUiZoom(zooms[index]);
                 refresh();
             });
             buttons[i] = b;
@@ -102,7 +112,9 @@ final class CameraZoomBar {
         float zoom = camera.uiZoom();
         if (Math.abs(zoom - lastZoom) < 0.001f) return;
         lastZoom = zoom;
-        int selected = zoom < 0.8f ? 0 : zoom < 1.5f ? 1 : 2;
+        int selected = 0;
+        for (int i = 1; i < zooms.length; i++)
+            if (Math.abs(zooms[i] - zoom) < Math.abs(zooms[selected] - zoom)) selected = i;
         for (int i = 0; i < buttons.length; i++) {
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(20f);
