@@ -250,6 +250,15 @@ final class MotionPhotoGallery {
                 extractor.selectTrack(src[k]);
                 extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
                 while (true) {
+                    // MediaExtractor can keep samples from previously selected tracks visible after
+                    // selectTrack()/seekTo(); never attribute a sample to a track unless the
+                    // extractor explicitly reports that exact input track index.
+                    int actualTrack = extractor.getSampleTrackIndex();
+                    if (actualTrack < 0) break;
+                    if (actualTrack != src[k]) {
+                        if (!extractor.advance()) break;
+                        continue;
+                    }
                     int size = extractor.readSampleData(buffer, 0);
                     if (size < 0) break;
                     byte[] data = new byte[size];
@@ -261,6 +270,10 @@ final class MotionPhotoGallery {
                     all[k].add(new Sample(pts, flags, data));
                     if (!extractor.advance()) break;
                 }
+                // Unselect the copied track before selecting the next one; otherwise both tracks
+                // stay selected and the following loop can read video NAL samples into the AAC
+                // output track after seekTo(0, ...).
+                extractor.unselectTrack(src[k]);
             }
             muxer.start();
             int[] idx = {0, 0};
@@ -286,6 +299,9 @@ final class MotionPhotoGallery {
             extractor.release();
             extractor = null;
             byte[] mp4 = readFile(out);
+            Log.i(TAG, "remux ok videoTrack=" + videoTrack + " audioTrack=" + audioTrack
+                    + " videoSamples=" + all[0].size() + " audioSamples=" + (audioTrack >= 0 ? all[1].size() : 0)
+                    + " rotation=" + rotationDegrees + " bytes=" + mp4.length);
             return mp4.length > 0 ? mp4 : null;
         } catch (Exception e) {
             Log.w(TAG, "remux failed; keeping original QuickTime " + e);
