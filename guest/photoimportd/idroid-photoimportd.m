@@ -211,7 +211,7 @@ static NSString *writeLiveMovie(NSData *raw, NSString *dir, int w, int h, int fp
     CFRelease(metaFD);
   }
   AVAssetWriterInput *audioIn = nil;
-  if (pcm.length >= 2) {
+  if (0 && pcm.length >= 2) {
     NSDictionary *audioSettings = @{
       AVFormatIDKey : @(kAudioFormatMPEG4AAC),
       AVSampleRateKey : @48000,
