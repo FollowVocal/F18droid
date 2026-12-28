@@ -90,10 +90,16 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	if err := writePlist(pref, map[string]any{"CAMUserPreferenceCaptureEncodingBehavior": 2, "other": true}); err != nil {
 		t.Fatal(err)
 	}
-	chosen := read(pref)
 	run("updated", both)
-	if !bytes.Equal(chosen, read(pref)) {
-		t.Fatal("upgrade replaced user preferences")
+	normalized := map[string]any{}
+	if _, err := plist.Unmarshal(read(pref), &normalized); err != nil {
+		t.Fatal(err)
+	}
+	if v := normalized["CAMUserPreferenceCaptureEncodingBehavior"]; v != uint64(1) && v != int64(1) {
+		t.Fatalf("upgrade encoding behavior = %v (%T), want 1", v, v)
+	}
+	if normalized["other"] != true {
+		t.Fatalf("unrelated preference lost: %v", normalized["other"])
 	}
 	if !bytes.Equal(original, read(profilePath+".idroid-original")) {
 		t.Fatal("upgrade replaced source profile")
@@ -749,6 +755,45 @@ func TestCameraSourceInfoCacheInvalidationEdges(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("corrupt volatile cache still exists: %v", err)
+	}
+}
+
+func TestDefaultCameraEncodingForcesJPEG(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.camera.plist")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(path, map[string]any{
+		"CAMUserPreferenceCaptureEncodingBehavior":       0,
+		"CAMUserPreferenceCaptureEncodingBehaviorSource": 2,
+		"Unrelated":                                      "keep",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultCameraEncoding(root); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustRead(t, path)
+	prefs := map[string]any{}
+	if _, err := plist.Unmarshal(raw, &prefs); err != nil {
+		t.Fatal(err)
+	}
+	if prefs["CAMUserPreferenceCaptureEncodingBehavior"] != uint64(1) && prefs["CAMUserPreferenceCaptureEncodingBehavior"] != int64(1) {
+		t.Fatalf("encoding behavior = %v (%T), want 1 (JPEG)", prefs["CAMUserPreferenceCaptureEncodingBehavior"], prefs["CAMUserPreferenceCaptureEncodingBehavior"])
+	}
+	if _, ok := prefs["CAMUserPreferenceCaptureEncodingBehaviorSource"]; ok {
+		t.Fatal("encoding behavior source should be removed")
+	}
+	if prefs["Unrelated"] != "keep" {
+		t.Fatal("unrelated preference was not preserved")
+	}
+	before := append([]byte(nil), raw...)
+	if err := defaultCameraEncoding(root); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, mustRead(t, path)) {
+		t.Fatal("second normalize changed the plist")
 	}
 }
 

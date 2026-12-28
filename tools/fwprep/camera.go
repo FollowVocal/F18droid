@@ -376,8 +376,10 @@ func invalidateCameraSourceInfoCache(root string) error {
 	return writeFileAtomic(path, out)
 }
 
-// The D27 software capture path can encode JPEG. Only seed the default when
-// the guest user has not already selected a capture format.
+// The software capture path can only encode JPEG. Normalize the capture encoding
+// preference every prep, not just when absent: if the guest user (or a previous
+// experiment) selects High Efficiency (0), CameraUI asks CMCapture for a HEIF still
+// and the capture stalls after the scaler with no file delivered to Photos.
 func defaultCameraEncoding(root string) error {
 	path := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.camera.plist")
 	prefs := map[string]any{}
@@ -389,10 +391,8 @@ func defaultCameraEncoding(root string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if _, ok := prefs["CAMUserPreferenceCaptureEncodingBehavior"]; ok {
-		return nil
-	}
 	prefs["CAMUserPreferenceCaptureEncodingBehavior"] = 1
+	delete(prefs, "CAMUserPreferenceCaptureEncodingBehaviorSource")
 	// CameraUI otherwise migrates Most Compatible back to High Efficiency
 	// on first launch, requesting a file type the software encoder lacks.
 	prefs["CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade"] = true
