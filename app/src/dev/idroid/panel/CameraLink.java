@@ -183,7 +183,6 @@ final class CameraLink implements Closeable {
     private long stillRequestSequence;
     /** Camera handler only. Last CONTROL_ZOOM_RATIO reported by Camera2 capture results. */
     private Float lastObservedZoomRatio;
-    private BroadcastReceiver zoomTestReceiver; // TEMP-ZOOM-HOOK R118.3.4.1
 
     private final CameraCaptureSession.CaptureCallback previewCallback = new CameraCaptureSession.CaptureCallback() {
         @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest req, TotalCaptureResult result) {
@@ -240,20 +239,6 @@ final class CameraLink implements Closeable {
         diag("camera-live initial enabled=" + guestLivePhotoOn + " (explicit persisted state)");
         disabled = !prefs.getBoolean(ENABLED, true);
         prefs.registerOnSharedPreferenceChangeListener(prefListener);
-        // TEMP-ZOOM-HOOK R118.3.4.1: remove before final candidate (ADDENDUM-01 P0-D test entry).
-        zoomTestReceiver = new BroadcastReceiver() {
-            @Override public void onReceive(Context context, Intent intent) {
-                float requested = intent.getFloatExtra("zoom", Float.NaN);
-                diag("camera-zoom test request zoom=" + requested + " epoch=" + currentZoomEpoch);
-                if (Float.isFinite(requested) && requested > 0f)
-                    setZoomRatio(requested, currentZoomEpoch);
-            }
-        };
-        IntentFilter zoomTestFilter = new IntentFilter("dev.idroid.panel.TEST_CAMERA_ZOOM");
-        if (Build.VERSION.SDK_INT >= 33)
-            activity.registerReceiver(zoomTestReceiver, zoomTestFilter, Context.RECEIVER_EXPORTED);
-        else
-            activity.registerReceiver(zoomTestReceiver, zoomTestFilter);
         File path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
         path.delete();  // only here: as this link closes, the next one's may be there
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
@@ -2168,10 +2153,6 @@ final class CameraLink implements Closeable {
             notifyAll();
         }
         if (peer != null) disconnect(peer.socket);
-        if (zoomTestReceiver != null) { // TEMP-ZOOM-HOOK R118.3.4.1
-            try { activity.unregisterReceiver(zoomTestReceiver); } catch (RuntimeException ignored) {}
-            zoomTestReceiver = null;
-        }
         try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (RuntimeException ignored) {}
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager != null) manager.unregisterAvailabilityCallback(availability);
