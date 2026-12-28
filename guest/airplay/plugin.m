@@ -14,9 +14,9 @@
 __attribute__((visibility("default"))) void H264H7EncoderRegister(void) {
   const char *prog = getprogname();
   if (!strcmp(prog ? prog : "", "cameracaptured")) {
-    registerVideoEncoder(kCMVideoCodecType_HEVC, @"com.apple.videotoolbox.videoencoder.hevc");
+    registerGenericVideoEncoder(kCMVideoCodecType_HEVC, @"com.apple.videotoolbox.videoencoder.hevc");
     return;
   }
-  registerVideoEncoder(kCMVideoCodecType_H264, nil);
-  registerVideoEncoder(kCMVideoCodecType_HEVC, @"com.apple.videotoolbox.videoencoder.hevc");
+  registerGenericVideoEncoder(kCMVideoCodecType_H264, nil);
+  registerGenericVideoEncoder(kCMVideoCodecType_HEVC, @"com.apple.videotoolbox.videoencoder.hevc");
 }
