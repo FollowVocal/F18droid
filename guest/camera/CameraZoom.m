@@ -638,7 +638,17 @@ static void hookedSetVideoZoomFactor(id self, SEL cmd, double factor) {
     stopActiveRamp(nil, 0);
     uint64_t connGen = 0;
     ZoomSendResult res = applyHardwareZoomStep(self, factor, YES, 0, opGen, 0, &connGen);
-    if (res == ZoomSendOk || res == ZoomSendStale) return;
+    if (res == ZoomSendOk) {
+      // Keep AVFoundation's own state/observers in sync when the requested factor is
+      // already 1.0 (the guest's logical .5x on the separate ultra-wide graph). Without
+      // this, CameraUI tears down the preview graph right after forwarding zoom=0.5.
+      if (fabs(factor - 1.0) < 0.001 && origSetVideoZoomFactor) {
+        cameraZoomLog("camera-zoom sync guest factor=1.000");
+        origSetVideoZoomFactor(self, cmd, factor);
+      }
+      return;
+    }
+    if (res == ZoomSendStale) return;
     if (res == ZoomSendBusy) {
       scheduleDirectZoomRetry(self, factor, opGen, connGen, 5);
       return;
