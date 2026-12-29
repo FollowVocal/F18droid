@@ -17,8 +17,8 @@ import java.io.OutputStream;
 
 /**
  * Generic Guest still-HEIF encode bridge (mode 11 on camera.sock, /dev/idroid-heif-encoder).
- * Reuses StillHeifEncoder (Android MediaCodec image/vnd.android.heic + MediaMuxer HEIF) and
- * CameraGallery device EXIF metadata (HeifExifInjector) without camera capture or Photos DB writes.
+ * Reuses StillHeifEncoder (Android MediaCodec image/vnd.android.heic + MediaMuxer HEIF)
+ * without camera capture, Photos DB writes or overwriting original device EXIF identity.
  * Each request is one self-contained connection with a unique temp file, always cleaned up.
  */
 final class StillHeifLink {
@@ -84,12 +84,6 @@ final class StillHeifLink {
                 writeError(out, 5, "host heif encode failed: " + r.error);
                 outcome = "encode-failed";
                 return;
-            }
-            try {
-                CameraGallery.applyFileDeviceMetadata(tmp, Device.current(context),
-                        System.currentTimeMillis(), 1, "heic");
-            } catch (RuntimeException e) {
-                Log.w(TAG, "EXIF metadata tagging skipped: " + e);
             }
             byte[] heic = readAllBytes(tmp, MAX_OUT_BYTES);
             if (heic.length < 16 || heic[4] != 'f' || heic[5] != 't' || heic[6] != 'y' || heic[7] != 'p') {
