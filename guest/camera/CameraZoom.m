@@ -1372,6 +1372,8 @@ static void installLiveStateHooks(void) {
 static BOOL nativeWidePoint, nativeTelePoint;
 static void (*originalConfigureZoomControl)(id, SEL, id, BOOL);
 static BOOL (*originalViewfinderZoomAllowed)(id, SEL);
+static void (*originalReportedMinimumZoom)(id, SEL, id, double);
+static void (*originalNativeZoomGesture)(id, SEL, double, NSInteger);
 static SEL nativeGraphMode, nativeGraphDevice, nativeZoomControl, nativeCurrentGraph;
 static SEL nativeBuildPoints, nativeConfigureContinuous, nativeMinZoom, nativeMaxZoom;
 static SEL nativeZoomFactor;
@@ -1422,6 +1424,19 @@ static BOOL viewfinderLogicalZoomAllowed(id self, SEL cmd) {
   return usesLogicalPhotoZoom(graph);
 }
 
+static void reportLogicalMinimumZoom(id self, SEL cmd, id controller, double factor) {
+  id graph = ((id (*)(id, SEL))objc_msgSend)(self, nativeCurrentGraph);
+  if (nativeWidePoint && usesLogicalPhotoZoom(graph)) factor = 0.5;
+  originalReportedMinimumZoom(self, cmd, controller, factor);
+}
+
+static void logicalZoomGesture(id self, SEL cmd, double factor, NSInteger interaction) {
+  id graph = ((id (*)(id, SEL))objc_msgSend)(self, nativeCurrentGraph);
+  if (usesLogicalPhotoZoom(graph))
+    cameraZoomLog("native logical zoom gesture factor=%.3f interaction=%ld", factor, (long)interaction);
+  originalNativeZoomGesture(self, cmd, factor, interaction);
+}
+
 static void installLogicalPhotoZoom(NSArray *devices) {
   if (originalConfigureZoomControl) return;
   for (NSDictionary *device in devices) {
@@ -1450,7 +1465,11 @@ static void installLogicalPhotoZoom(NSArray *devices) {
   Method configure = cameraMethod(viewfinder, NSSelectorFromString(
       @"_configureZoomControlForGraphConfiguration:animated:"), "v28@0:8@16B24");
   Method allowed = cameraMethod(viewfinder, NSSelectorFromString(@"_isZoomAllowedCurrently"), "B16@0:8");
-  if (!configure || !allowed ||
+  Method reported = cameraMethod(viewfinder, NSSelectorFromString(
+      @"captureController:didOutputMinAvailableVideoZoomFactor:"), "v32@0:8@16d24");
+  Method gesture = cameraMethod(viewfinder, NSSelectorFromString(
+      @"_zoomControlDidChangeZoomFactor:interactionType:"), "v32@0:8d16q24");
+  if (!configure || !allowed || !reported || !gesture ||
       !cameraMethod(object_getClass(nativeZoomPoint), nativeBuildPoints, "@40@0:8@16@24@32") ||
       !cameraMethod(viewfinder, nativeZoomControl, "@16@0:8") ||
       !cameraMethod(viewfinder, nativeCurrentGraph, "@16@0:8") ||
@@ -1462,6 +1481,8 @@ static void installLogicalPhotoZoom(NSArray *devices) {
       !cameraMethod(control, nativeZoomFactor, "d16@0:8")) return;
   originalConfigureZoomControl = (void *)method_setImplementation(configure, (IMP)configureLogicalPhotoZoom);
   originalViewfinderZoomAllowed = (void *)method_setImplementation(allowed, (IMP)viewfinderLogicalZoomAllowed);
+  originalReportedMinimumZoom = (void *)method_setImplementation(reported, (IMP)reportLogicalMinimumZoom);
+  originalNativeZoomGesture = (void *)method_setImplementation(gesture, (IMP)logicalZoomGesture);
   cameraZoomLog("native logical photo zoom installed wide=%d tele=%d", nativeWidePoint, nativeTelePoint);
 }
 
