@@ -519,9 +519,9 @@ static bool is_output_dictionary_property(CFStringRef k) {
 // dictionary loses every earlier output; merge per outputID instead.
 static NSDictionary *merge_output_dictionary(NSDictionary *existing,
                                              NSDictionary *incoming) {
-  if (!incoming.count) return existing ? [existing retain] : nil;
+  if (!incoming.count) return existing;
   NSMutableDictionary *merged =
-      existing ? [existing mutableCopy] : [NSMutableDictionary dictionary];
+      existing ? [[existing mutableCopy] autorelease] : [NSMutableDictionary dictionary];
   for (id key in incoming) {
     if (![key isKindOfClass:[NSString class]]) continue;
     id value = incoming[key];
@@ -530,7 +530,7 @@ static NSDictionary *merge_output_dictionary(NSDictionary *existing,
     else
       merged[key] = value;
   }
-  return (NSDictionary *)[merged copy];
+  return [[merged copy] autorelease];
 }
 
 static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
@@ -585,7 +585,9 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     fprintf(stderr, "camera-diag: set prop=%s scalar=%s\n", name.UTF8String,
             v ? "yes" : "no");
   }
-  old = state->properties[name];
+  // Keep the removed value alive until after unlocking. Its blocks and pools
+  // may release objects that call into the stream. The dictionary owns the new value.
+  old = [state->properties[name] retain];
   if (v && outputProperty && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
     NSDictionary *incoming = (NSDictionary *)v;
     state->properties[name] =
@@ -596,7 +598,7 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
             name.UTF8String, (unsigned long)incoming.count,
             (unsigned long)[state->properties[name] count]);
   } else if (v) {
-    state->properties[name] = [(id)v retain];
+    state->properties[name] = (id)v;
   } else {
     [state->properties removeObjectForKey:name];
   }

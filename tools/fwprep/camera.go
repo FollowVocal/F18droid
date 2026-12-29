@@ -14,6 +14,7 @@ import (
 )
 
 type cameraLens struct {
+	Camera2ZoomMax                      float64 `json:"Camera2ZoomMax"`
 	Width, Height                       int
 	PixelSize, FocalLength, LensFNumber *float64
 	HasAutoFocus                        *bool
@@ -293,6 +294,11 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			}
 		}
 		device["iDroidLensProperties"] = props
+		if name == "Back Camera" && lens.Camera2ZoomMax >= 5 {
+			device["iDroidCamera2ZoomMax"] = lens.Camera2ZoomMax
+		} else {
+			delete(device, "iDroidCamera2ZoomMax")
+		}
 		kind := cameraLensKinds[name]
 		device["iDroidStream"] = kind.stream
 		device["iDroidPortType"] = kind.port

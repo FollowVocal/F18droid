@@ -88,11 +88,11 @@ final class CameraLink implements Closeable {
         boolean asked; // UI thread only, once per guest connection
         // The guest reads the frame sizes once, at the start of its connection: what it was
         // told, as the streams deliver them (before rotation), for every camera opened after.
-        String sentCameraId;
+        volatile String sentCameraId;
         Size sentPreview, sentStill;
         Boolean sentStillJpeg;
-        Float userGuestZoom;
-        volatile float maxGuestZoom = -1f;
+        volatile CameraSelection.ZoomRequest userGuestZoom;
+        volatile Source zoomSource;
         // Host side Guest StillImage ACK state for this Peer only (R117-CAMERA-10.11).
         final StillAck.Tracker stillAcks = new StillAck.Tracker();
         volatile boolean sceneMetaEnabled;
@@ -167,7 +167,7 @@ final class CameraLink implements Closeable {
     private final Runnable aePrecaptureTimeout = this::finishAePrecapture;
     private boolean afTimeoutScheduled;
     private final Runnable afCaptureTimeout = this::firePendingAfCaptures;
-    private volatile Float pendingGuestZoom;
+    private volatile CameraSelection.ZoomRequest pendingGuestZoom;
     private final Runnable applyZoomTask = this::applyPendingZoom;
     private String lastPhysicalId;
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
@@ -355,6 +355,7 @@ final class CameraLink implements Closeable {
                 case 9: modeName = "video-encoder-hevc"; break;
                 case 10: modeName = "camera-zoom"; break;
                 case 11: modeName = "still-heif"; break;
+                case 12: modeName = "camera-absolute-zoom"; break;
                 default: modeName = "invalid"; break;
             }
             // Mode 11 is pure software/host MediaCodec still-image encoding: it never opens CameraDevice,
@@ -409,10 +410,11 @@ final class CameraLink implements Closeable {
                 }
                 return;
             }
-            if (mode == 10) {
-                // Rear zoom channel from /dev/idroid-camera-zoom:
-                //   host -> guest handshake: float32 LE maxGuestZoom (1.0f if unavailable)
-                //   guest -> host commands:  [1, float32 LE guestZoom]
+            if (mode == 10 || mode == 12) {
+                // Mode 10 remains source-relative for previously deployed Guest code.
+                // Mode 12 carries CameraUI display ratios, with an absolute Camera2 min/max
+                // handshake, so a mode-6 stream cannot apply its starting ratio a second time.
+                boolean absolute = mode == 12;
                 final Client owner;
                 final long peerEpoch;
                 synchronized (this) {
@@ -420,32 +422,22 @@ final class CameraLink implements Closeable {
                     owner = current;
                     peerEpoch = zoomEpoch;
                     if (owner == null || owner.front) {
-                        // Do not advertise hardware zoom or accept commands before a rear stream
-                        // exists; closing the socket prompts the guest to renegotiate once ready.
-                        byte[] unavailable = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-                                .putFloat(1.0f).array();
-                        socket.getOutputStream().write(unavailable);
-                        diag("camera-zoom handshake max=1.0 reason=no-rear-stream");
+                        socket.getOutputStream().write(zoomHandshake(absolute, null));
                         return;
                     }
                     zoomPeers.add(socket);
                 }
                 try {
-                    float maxZoom = rearMaxGuestZoom(owner);
+                    Source source = rearZoomSource(owner);
                     if (peerEpoch != currentZoomEpoch) return;
-                    byte[] handshake = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-                            .putFloat(maxZoom).array();
-                    socket.getOutputStream().write(handshake);
+                    socket.getOutputStream().write(zoomHandshake(absolute, source));
                     socket.setSoTimeout(0);
-                    diag("camera-zoom handshake max=" + maxZoom);
-                    int tag;
-                    while ((tag = in.read()) == 1) {
-                        byte[] raw = new byte[4];
-                        if (!readFully(in, raw)) break;
+                    byte[] raw = new byte[4];
+                    while (in.read() == 1 && readFully(in, raw)) {
                         float zoom = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).getFloat();
                         if (Float.isFinite(zoom) && zoom > 0f) {
-                            diag("camera-zoom command zoom=" + zoom);
-                            setZoomRatio(zoom, peerEpoch);
+                            diag("camera-zoom command zoom=" + zoom + " absolute=" + absolute);
+                            setZoomRatio(new CameraSelection.ZoomRequest(zoom, absolute), peerEpoch);
                         }
                     }
                 } finally {
@@ -638,14 +630,14 @@ final class CameraLink implements Closeable {
                         cameraAperture = apertures != null && apertures.length > 0 ? apertures[0] : 1.8f;
                         cameraRotation = rotation;
                         baseZoomRatio = source.zoom;
-                        if (!client.front) {
-                            float maxGuest = sourceMaxGuestZoom(source);
-                            float prevMax = client.maxGuestZoom;
-                            client.maxGuestZoom = maxGuest;
-                            if (prevMax > 0f && Math.abs(prevMax - maxGuest) > 0.01f)
-                                resetZoomPeers();
+                        Source advertised;
+                        synchronized (client) {
+                            advertised = client.zoomSource;
+                            client.zoomSource = source;
                         }
-                        Float guestZoom = !client.front ? pendingGuestZoom : null;
+                        if (!client.front && advertised != null && !advertised.id.equals(source.id))
+                            resetZoomPeers();
+                        CameraSelection.ZoomRequest guestZoom = !client.front ? pendingGuestZoom : null;
                         if (guestZoom == null && !client.front) guestZoom = client.userGuestZoom;
                         zoomRatio = resolveZoom(info, baseZoomRatio, guestZoom);
                         if (guestZoom != null && zoomRatio != null) client.userGuestZoom = guestZoom;
@@ -934,7 +926,15 @@ final class CameraLink implements Closeable {
         if (manager == null) return lenses;
         CameraSelection<Source> cameras = sources(context, manager, Request.INVENTORY, null);
         if (cameras.front != null) lenses.put("Front Camera", lens(cameras.front));
-        if (cameras.back != null) lenses.put("Back Camera", lens(cameras.back));
+        if (cameras.back != null) {
+            JSONObject back = lens(cameras.back);
+            if (Device.current(context) == Device.IPHONE16PRO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.util.Range<Float> bounds = cameras.back.info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if (bounds != null && CameraSelection.validZoomRange(bounds.getLower(), bounds.getUpper()))
+                    back.put("Camera2ZoomMax", bounds.getUpper());
+            }
+            lenses.put("Back Camera", back);
+        }
         if (!noUltraWide && cameras.wide != null) {
             CameraCharacteristics info = cameras.wide.info;
             Size still = cameras.wide.still;
@@ -1024,11 +1024,11 @@ final class CameraLink implements Closeable {
         return false;
     }
 
-    private static Float resolveZoom(CameraCharacteristics info, Float baseZoom, Float guestZoom) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || info == null) return baseZoom;
+    private static Float resolveZoom(CameraCharacteristics info, Float baseZoom, CameraSelection.ZoomRequest guestZoom) {
+        if (guestZoom == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R || info == null) return baseZoom;
         android.util.Range<Float> range = info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-        if (range == null) return baseZoom;
-        return CameraSelection.effectiveZoomRatio(baseZoom, guestZoom, range.getLower(), range.getUpper());
+        if (range == null || !CameraSelection.validZoomRange(range.getLower(), range.getUpper())) return baseZoom;
+        return guestZoom.resolve(baseZoom, range.getLower(), range.getUpper());
     }
 
     private static float sourceMaxGuestZoom(Source source) {
@@ -1039,19 +1039,30 @@ final class CameraLink implements Closeable {
         return CameraSelection.maxGuestZoom(source.zoom, range.getLower(), range.getUpper());
     }
 
-    private float rearMaxGuestZoom(Client owner) {
-        if (owner != null && !owner.front && owner.maxGuestZoom > 0f) return owner.maxGuestZoom;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 1.0f;
+    private static byte[] zoomHandshake(boolean absolute, Source source) {
+        ByteBuffer buffer = ByteBuffer.allocate(absolute ? 8 : 4).order(ByteOrder.LITTLE_ENDIAN);
+        if (!absolute) return buffer.putFloat(sourceMaxGuestZoom(source)).array();
+        android.util.Range<Float> range = source == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                ? null : source.info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+        if (range == null || !CameraSelection.validZoomRange(range.getLower(), range.getUpper()))
+            return buffer.putFloat(1.0f).putFloat(1.0f).array();
+        return buffer.putFloat(range.getLower()).putFloat(range.getUpper()).array();
+    }
+
+    private Source rearZoomSource(Client owner) {
+        Source opened = owner.zoomSource;
+        if (opened != null) return opened;
         CameraManager manager = activity.getSystemService(CameraManager.class);
-        if (manager == null) return 1.0f;
+        if (manager == null) return null;
         try {
-            Request req = (owner != null && !owner.front && owner.wide) ? Request.WIDE : Request.BACK;
-            Source source = sources(activity, manager, req, owner != null ? owner.sentCameraId : null).selected();
-            float max = sourceMaxGuestZoom(source);
-            if (owner != null && !owner.front && owner.maxGuestZoom <= 0f) owner.maxGuestZoom = max;
-            return max;
+            Source inferred = sources(activity, manager, owner.wide ? Request.WIDE : Request.BACK,
+                    owner.sentCameraId).selected();
+            synchronized (owner) {
+                if (owner.zoomSource == null) owner.zoomSource = inferred;
+                return owner.zoomSource;
+            }
         } catch (CameraAccessException | SecurityException e) {
-            return 1.0f;
+            return null;
         }
     }
 
@@ -1075,56 +1086,58 @@ final class CameraLink implements Closeable {
     /** Production UI: last Guest-visible zoom factor for the rear camera, 1x by default. */
     float uiZoom() {
         Client client = current;
-        return client != null && client.userGuestZoom != null ? client.userGuestZoom : 1.0f;
+        CameraSelection.ZoomRequest zoom = client == null ? null : client.userGuestZoom;
+        if (zoom == null) return 1.0f;
+        Source source = client.zoomSource;
+        return zoom.absolute || source == null || source.zoom == null ? zoom.ratio : zoom.ratio * source.zoom;
     }
 
     /** Production UI: set the rear zoom through the same path as the Guest zoom socket. */
     void setUiZoom(float guestZoom) {
         if (!Float.isFinite(guestZoom) || guestZoom <= 0f) return;
         diag("camera-zoom ui command zoom=" + guestZoom);
-        setZoomRatio(guestZoom, currentZoomEpoch);
+        setZoomRatio(new CameraSelection.ZoomRequest(guestZoom, true), currentZoomEpoch);
     }
 
-    private void setZoomRatio(float targetZoom, long peerEpoch) {
-        Float previousPending;
+    private void setZoomRatio(CameraSelection.ZoomRequest targetZoom, long peerEpoch) {
+        CameraSelection.ZoomRequest previousPending;
         synchronized (this) {
             if (closed || peerEpoch != zoomEpoch) return;
             previousPending = pendingGuestZoom;
             pendingGuestZoom = targetZoom;
         }
-        if (previousPending != null && Math.abs(previousPending - targetZoom) >= 0.005f) {
-            diag("camera-zoom ramp replace previous=" + previousPending + " next=" + targetZoom);
+        if (previousPending != null && Math.abs(previousPending.ratio - targetZoom.ratio) >= 0.005f) {
+            diag("camera-zoom ramp replace previous=" + previousPending.ratio + " next=" + targetZoom.ratio);
         }
         handler.removeCallbacks(applyZoomTask);
-        diag("camera-zoom ramp pending cancel_previous=true next=" + targetZoom);
+        diag("camera-zoom ramp pending cancel_previous=true next=" + targetZoom.ratio);
         handler.post(applyZoomTask);
     }
 
     private void applyPendingZoom() {
-        Float requested = pendingGuestZoom;
+        CameraSelection.ZoomRequest requested = pendingGuestZoom;
         Client client = activeClient;
         if (requested == null || closed || paused || session == null || camera == null
                 || reader == null || client == null || client != current || client.front) return;
         Float target = resolveZoom(cameraInfo, baseZoomRatio, requested);
         if (target == null) {
-            diag("camera-zoom apply skipped requested=" + requested + " reason=no-zoom-range");
+            diag("camera-zoom apply skipped requested=" + requested.ratio + " reason=no-zoom-range");
             return;
         }
         if (zoomRatio != null && Math.abs(zoomRatio - target) < 0.005f) {
-            diag("camera-zoom apply noop requested=" + requested + " ratio=" + target);
+            diag("camera-zoom apply noop requested=" + requested.ratio + " ratio=" + target);
             client.userGuestZoom = requested;
             return;
         }
         Float previous = zoomRatio;
         zoomRatio = target;
-        livePhotos.resetBuffer("zoom " + previous + "->" + target);
         try {
             Float rangeMin = null, rangeMax = null;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cameraInfo != null) {
                 android.util.Range<Float> range = cameraInfo.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
                 if (range != null) { rangeMin = range.getLower(); rangeMax = range.getUpper(); }
             }
-            diag("camera-zoom apply requested=" + requested + " ratio=" + target
+            diag("camera-zoom apply requested=" + requested.ratio + " ratio=" + target
                     + " previous=" + previous + " base=" + baseZoomRatio
                     + " range=" + rangeMin + ".." + rangeMax
                     + " physical=" + (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -1132,8 +1145,20 @@ final class CameraLink implements Closeable {
             session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()),
                     previewCallback, handler);
             client.userGuestZoom = requested;
+            livePhotos.resetBuffer("zoom " + previous + "->" + target);
+        } catch (IllegalArgumentException e) {
+            // Camera2 rejected this ratio before replacing the repeating request.
+            // Keep the running preview and do not replay the rejected ratio on reopen.
+            zoomRatio = previous;
+            synchronized (this) {
+                if (pendingGuestZoom == requested) pendingGuestZoom = client.userGuestZoom;
+            }
+            Log.w(TAG, "Camera2 rejected zoom " + target, e);
         } catch (CameraAccessException | IllegalStateException e) {
-            client.userGuestZoom = requested;
+            zoomRatio = previous;
+            synchronized (this) {
+                if (pendingGuestZoom == requested) pendingGuestZoom = client.userGuestZoom;
+            }
             Log.w(TAG, "Failed to apply zoom " + target + ", recovering", e);
             releaseCamera();
             lose();
@@ -1259,7 +1284,7 @@ final class CameraLink implements Closeable {
                 try {
                     // Consume any zoom update that arrived while the capture session was configuring.
                     if (!client.front) {
-                        Float guestZoom = pendingGuestZoom != null ? pendingGuestZoom : client.userGuestZoom;
+                        CameraSelection.ZoomRequest guestZoom = pendingGuestZoom != null ? pendingGuestZoom : client.userGuestZoom;
                         Float resolved = resolveZoom(cameraInfo, baseZoomRatio, guestZoom);
                         if (resolved != null) {
                             zoomRatio = resolved;

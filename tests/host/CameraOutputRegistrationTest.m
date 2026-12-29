@@ -64,7 +64,7 @@ static CVPixelBufferPoolRef make_pool(void) {
 }
 
 static void add_handler(NSString *name, id block, NSString *innerKey) {
-  NSDictionary *inner = @{innerKey: [block copy]};
+  NSDictionary *inner = @{innerKey: [[block copy] autorelease]};
   set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{name: inner});
 }
 
@@ -192,7 +192,44 @@ static void lifecycle_restart_test(void) {
   stream_dispose(stream);
   puts("StreamLifecycleTest: PASS");
   puts("CameraRestartTest: PASS");
-  puts("OutputReleaseTest: PARTIAL (pump buffers/fds released; handler dict retained until dispose)");
+
+}
+
+@interface OutputOwnerProbe : NSObject
+@end
+static unsigned releasedOwners;
+@implementation OutputOwnerProbe
+- (void)dealloc {
+  assert(!pthread_mutex_trylock(&state.lock));
+  pthread_mutex_unlock(&state.lock);
+  ++releasedOwners;
+  [super dealloc];
+}
+@end
+
+static void output_release_test(void) {
+  reset_state("/dev/null");
+  releasedOwners = 0;
+  @autoreleasepool {
+    OutputOwnerProbe *probe = [OutputOwnerProbe new];
+    FrameHandler block = Block_copy(^(CVPixelBufferRef image, CMTime pts) {
+      (void)image; (void)pts; [probe description];
+    });
+    add_handler(kPrimary, block, @"PixelBufferHandler");
+    Block_release(block);
+    [probe release];
+  }
+  assert(releasedOwners == 0);
+  assert(stop_stream(stream) == 0);
+  // CMCapture can restart without registering again. Unregister explicitly,
+  // then require the callback's captured owner to be released.
+  assert(releasedOwners == 0);
+  @autoreleasepool {
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{kPrimary: [NSNull null]});
+  }
+  assert(releasedOwners == 1);
+  stream_dispose(stream);
+  puts("OutputReleaseTest: PASS (stop retains registration; unregister releases callback)");
 }
 
 static void error_tests(void) {
@@ -285,6 +322,7 @@ int main(void) {
     pixel_handler_and_start_tests();
     still_handler_ready_test();
     lifecycle_restart_test();
+    output_release_test();
     error_tests();
     puts("CameraOutputRegistrationTest: PASS");
   }

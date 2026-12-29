@@ -258,11 +258,11 @@ Sys open_video_encoder(int flags, uint8_t stream) {
 }
 
 // Rear zoom channel opened by guest CameraZoom.m in Camera.app (or cameracaptured).
-Sys open_camera_zoom(int flags) {
+Sys open_camera_zoom(int flags, uint8_t mode) {
   bool allowed = !strcmp(g_exe_path, "/usr/libexec/cameracaptured") ||
                  std::string_view(g_exe_path).ends_with("/Camera.app/Camera");
   if (!allowed || (flags & O_ACCMODE) == O_RDONLY) return Sys::fail(d::EACCES_);
-  return open_camera_bridge(flags, 10);
+  return open_camera_bridge(flags, mode);
 }
 
 // The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
@@ -407,7 +407,8 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     if ((lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
     return open_video_encoder(lflags, 11);
   }
-  if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
+  if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags, 10);
+  if (!strcmp(host_path, "/dev/idroid-camera-absolute-zoom")) return open_camera_zoom(lflags, 12);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
   if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);

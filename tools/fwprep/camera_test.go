@@ -254,8 +254,40 @@ func TestCameraUltraWide(t *testing.T) {
 	}
 }
 
-// D27 on an S24 Ultra: the ultra wide device has no session presets of its own. It takes the
-// back camera's names.
+func TestCameraPhotoZoomCapabilityOnlyOnPreparedBackStream(t *testing.T) {
+	makeDevice := func(name string) map[string]any {
+		return map[string]any{"uniqueName": name, "iDroidCamera2ZoomMax": 99.0,
+			"MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{"Photo": map[string]any{}}}}
+	}
+	source, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{
+		makeDevice("Back Camera"), makeDevice("Front Camera"), makeDevice(ultraWideCamera),
+	}}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, max := range []float64{0, 4, 20} {
+		lens := cameraLens{Width: 1920, Height: 1440, Camera2ZoomMax: max}
+		out, err := configureCameraProfile(source, map[string]cameraLens{
+			"Back Camera": lens, "Front Camera": lens, ultraWideCamera: lens,
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ AVCaptureDevices []map[string]any }
+		if _, err := plist.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		for _, device := range got.AVCaptureDevices {
+			value, present := device["iDroidCamera2ZoomMax"]
+			want := max >= 5 && device["uniqueName"] == "Back Camera"
+			if present != want || want && value != max {
+				t.Fatalf("max=%g device=%v has stale or invalid photo cap %v", max, device["uniqueName"], value)
+			}
+		}
+	}
+}
+
+// D27 on an S24 Ultra: the ultra wide device takes the back camera's session preset names.
 func TestCameraUltraWideWithoutPresets(t *testing.T) {
 	device := func(name string, presets bool) map[string]any {
 		multi := map[string]any{}
@@ -767,7 +799,7 @@ func TestDefaultCameraEncodingForcesJPEG(t *testing.T) {
 	if err := writePlist(path, map[string]any{
 		"CAMUserPreferenceCaptureEncodingBehavior":       0,
 		"CAMUserPreferenceCaptureEncodingBehaviorSource": 2,
-		"Unrelated":                                      "keep",
+		"Unrelated": "keep",
 	}); err != nil {
 		t.Fatal(err)
 	}

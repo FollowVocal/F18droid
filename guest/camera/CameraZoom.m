@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 
-#define CAMERA_ZOOM_DEVICE "/dev/idroid-camera-zoom"
+#define CAMERA_ZOOM_DEVICE "/dev/idroid-camera-absolute-zoom"
 
 // fwprep publishes separate Camera2 streams. A physical wide stream already
 // starts at 1x, even when a separate ultra wide stream is available.
@@ -57,31 +57,47 @@ static void cameraZoomLog(const char *format, ...) {
   fflush(stderr);
 }
 
-static void splitZoomFactor(double requested, double hostMaxZoom,
+// 22G100 CAMCaptureCapabilities uses this getter for the single rear camera's
+// photo mode. Leave Apple's video, front, portrait and composite-camera caps alone.
+static double (*originalBackPhotoZoomMax)(id, SEL);
+static double camera2PhotoZoomMax;
+
+static double nativePhotoZoomLimit(double original, double hostMaximum) {
+  if (!isfinite(original) || original <= 1.0 || !isfinite(hostMaximum) || hostMaximum < 5.0)
+    return original;
+  // Hardware supplies up to hostMaximum. Only the remainder uses the original
+  // Guest crop budget, which is still limited by the capture device.
+  return fmax(original, fmin(25.0, hostMaximum * original));
+}
+
+static double backPhotoZoomMax(id self, SEL cmd) {
+  return nativePhotoZoomLimit(originalBackPhotoZoomMax(self, cmd), camera2PhotoZoomMax);
+}
+
+static void installBackPhotoZoomLimit(Class capabilities, NSArray *devices) {
+  for (NSDictionary *device in devices) {
+    if (![device[@"uniqueName"] isEqual:@"Back Camera"] || ![device[@"iDroidStream"] isEqual:@5])
+      continue;
+    NSNumber *reported = device[@"iDroidCamera2ZoomMax"];
+    if (![reported isKindOfClass:[NSNumber class]]) return;
+    double maximum = reported.doubleValue;
+    if (!isfinite(maximum) || maximum < 5.0) return;
+    Method method = class_getInstanceMethod(capabilities, NSSelectorFromString(@"_backPhotoModeMaximumZoomFactor"));
+    if (!method || strcmp(method_getTypeEncoding(method), "d16@0:8")) return;
+    camera2PhotoZoomMax = maximum;
+    originalBackPhotoZoomMax = (void *)method_setImplementation(method, (IMP)backPhotoZoomMax);
+    return;
+  }
+}
+
+static void splitZoomFactor(double requested, double hostMinZoom, double hostMaxZoom,
                             double *outHardware, double *outDigital) {
-  if (isnan(requested) || isinf(requested) || requested <= 0.0) {
-    *outHardware = 1.0;
-    *outDigital = 1.0;
-    return;
-  }
-  if (isnan(hostMaxZoom) || isinf(hostMaxZoom) || hostMaxZoom <= 1.001) {
-    *outHardware = 1.0;
-    *outDigital = requested > 1.0 ? requested : 1.0;
-    return;
-  }
-  if (requested < 1.0) {
-    // Logical rear Camera2 camera supports sub-1x CONTROL_ZOOM_RATIO (e.g. 0.6x
-    // ultra wide). Forward the requested factor and let the host clamp to its
-    // real minimum; never fake ultra wide with digital crop below 1x.
-    *outHardware = requested;
-    *outDigital = 1.0;
-    return;
-  }
-  double hw = requested < hostMaxZoom ? requested : hostMaxZoom;
-  double digital = requested / hw;
-  if (digital < 1.0) digital = 1.0;
+  if (!isfinite(requested) || requested <= 0.0) requested = 1.0;
+  double hw = fmax(hostMinZoom, fmin(hostMaxZoom, requested));
   *outHardware = hw;
-  *outDigital = digital;
+  // A wider request saturates at the physical lens. Only over-range magnification
+  // can use digital crop, so no software path pretends to supply a wider lens.
+  *outDigital = fmax(1.0, requested / hw);
 }
 
 // AVFoundation reports UI zoom separately from videoZoomFactor. When the device
@@ -134,6 +150,7 @@ static int defaultOpenZoomDevice(void) {
 static pthread_mutex_t zoomLock = PTHREAD_MUTEX_INITIALIZER;
 static int (*zoomOpenDevice)(void) = defaultOpenZoomDevice;
 static int zoomFd = -1;
+static double hostMinZoom = 1.0;
 static double hostMaxZoom = 1.0;
 static uint64_t zoomConnGen = 0;
 static BOOL hooksInstalled = NO;
@@ -230,20 +247,22 @@ static BOOL ensureZoomConnectionLocked(BOOL allowReconnect, uint64_t expectedCon
     if (fd < 0) return NO;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    float maxZoom = 1.0f;
-    if (!readHandshakeFloat(fd, &maxZoom) || isnan(maxZoom) || isinf(maxZoom)) {
+    float minZoom = 1.0f, maxZoom = 1.0f;
+    if (!readHandshakeFloat(fd, &minZoom) || !readHandshakeFloat(fd, &maxZoom) ||
+        !isfinite(minZoom) || !isfinite(maxZoom) || minZoom <= 0.0f || maxZoom < minZoom) {
       close(fd);
       return NO;
     }
     zoomFd = fd;
-    hostMaxZoom = maxZoom > 1.0f ? (double)maxZoom : 1.0;
+    hostMinZoom = minZoom;
+    hostMaxZoom = maxZoom;
     zoomConnGen++;
-    cameraZoomLog("camera-zoom handshake host_max=%.3f gen=%llu",
-                  hostMaxZoom, (unsigned long long)zoomConnGen);
+    cameraZoomLog("camera-zoom handshake host_range=%.3f..%.3f gen=%llu",
+                  hostMinZoom, hostMaxZoom, (unsigned long long)zoomConnGen);
   }
   if (outMaxZoom) *outMaxZoom = hostMaxZoom;
   if (outConnGen) *outConnGen = zoomConnGen;
-  return hostMaxZoom > 1.001;
+  return hostMaxZoom > 1.001 || hostMinZoom < 0.999;
 }
 
 static BOOL hostSupportsHardwareZoom(BOOL allowReconnect, uint64_t expectedConnGen,
@@ -286,6 +305,7 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
   if (isnan(requested) || isinf(requested) || requested <= 0.0) return ZoomSendUnsupported;
   double multiplier = zoomDisplayMultiplier(self);
   double displayRequested = requested * multiplier;
+  if (!isfinite(displayRequested)) return ZoomSendUnsupported;
   pthread_mutex_lock(&zoomLock);
   ZoomSendResult result = ZoomSendUnsupported;
   double digital = 1.0;
@@ -296,7 +316,7 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
     double maxZoom = 1.0;
     if (!ensureZoomConnectionLocked(allowReconnect, expectedConnGen, &maxZoom, &connGen)) break;
     double hwZoom = 1.0;
-    splitZoomFactor(displayRequested, maxZoom, &hwZoom, &digital);
+    splitZoomFactor(displayRequested, hostMinZoom, maxZoom, &hwZoom, &digital);
     float value = (float)hwZoom;
     uint8_t pkt[5];
     pkt[0] = 1;
@@ -1258,15 +1278,18 @@ __attribute__((constructor)) static void installCameraZoom(void) {
         ? NULL
         : class_getInstanceMethod(capabilities,
             NSSelectorFromString(@"superWideToWideZoomFactorForDevicePosition:"));
-    if (!method || strcmp(method_getTypeEncoding(method), "d24@0:8q16")) return;
     NSDictionary *profile93 = [NSDictionary dictionaryWithContentsOfFile:
         @"/System/Library/PrivateFrameworks/CMCapture.framework/D93/AVCaptureSession.plist"];
     if (profile93) {
-      originalFactor = (void *)method_setImplementation(method, (IMP)probeWideFactor);
-      cameraZoomLog("superWideToWide probe installed D93 devices=%lu",
-                    (unsigned long)[profile93[@"AVCaptureDevices"] count]);
+      installBackPhotoZoomLimit(capabilities, profile93[@"AVCaptureDevices"]);
+      if (method && !strcmp(method_getTypeEncoding(method), "d24@0:8q16")) {
+        originalFactor = (void *)method_setImplementation(method, (IMP)probeWideFactor);
+        cameraZoomLog("superWideToWide probe installed D93 devices=%lu",
+                      (unsigned long)[profile93[@"AVCaptureDevices"] count]);
+      }
       return;
     }
+    if (!method || strcmp(method_getTypeEncoding(method), "d24@0:8q16")) return;
     NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
         @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
     if (!separateWideStream(profile[@"AVCaptureDevices"])) return;

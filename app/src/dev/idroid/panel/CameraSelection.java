@@ -48,6 +48,26 @@ final class CameraSelection<T> {
         }
     }
 
+    /** A native absolute ratio or a legacy command relative to the source's starting lens. */
+    static final class ZoomRequest {
+        final float ratio;
+        final boolean absolute;
+
+        ZoomRequest(float ratio, boolean absolute) {
+            this.ratio = ratio;
+            this.absolute = absolute;
+        }
+
+        Float resolve(Float base, Float min, Float max) {
+            return effectiveZoomRatio(absolute ? 1.0f : base, ratio, min, max);
+        }
+    }
+
+    static boolean validZoomRange(Float min, Float max) {
+        return min != null && max != null && Float.isFinite(min) && Float.isFinite(max)
+                && min > 0f && max >= min;
+    }
+
     /**
      * Translates a guest zoom factor (>= 1x) relative to the selected Camera2 source's
      * baseline ratio (e.g., 0.6x for ultra-wide or 1.0x for main wide), clamped to the
@@ -56,7 +76,7 @@ final class CameraSelection<T> {
      */
     static Float effectiveZoomRatio(Float baseZoom, Float guestZoom, Float minZoom, Float maxZoom) {
         if (guestZoom == null) return baseZoom;
-        if (minZoom == null || maxZoom == null || maxZoom < minZoom || maxZoom <= 0f) return baseZoom;
+        if (!validZoomRange(minZoom, maxZoom)) return baseZoom;
         if (!Float.isFinite(guestZoom) || guestZoom <= 0f) return baseZoom;
         float base = baseZoom != null && Float.isFinite(baseZoom) && baseZoom > 0f ? baseZoom : 1.0f;
         float target = base * guestZoom;
@@ -68,7 +88,7 @@ final class CameraSelection<T> {
      * satisfy optically/in-hardware. Returns 1.0f when Camera2 zoom is unavailable.
      */
     static float maxGuestZoom(Float baseZoom, Float minZoom, Float maxZoom) {
-        if (minZoom == null || maxZoom == null || maxZoom < minZoom || maxZoom <= 0f) return 1.0f;
+        if (!validZoomRange(minZoom, maxZoom)) return 1.0f;
         float base = baseZoom != null && Float.isFinite(baseZoom) && baseZoom > 0f ? baseZoom : 1.0f;
         float relativeMax = maxZoom / base;
         return Float.isFinite(relativeMax) && relativeMax > 1.0f ? relativeMax : 1.0f;
