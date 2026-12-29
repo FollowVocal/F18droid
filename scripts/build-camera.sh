@@ -52,3 +52,12 @@ xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 -Wall \
     -Wl,-install_name,/System/Library/VideoEncoders/H264H7.videoencoder \
     guest/airplay/plugin.m guest/camera/encoder.m -o "$venc"
 codesign -fs - "$venc"
+
+heif=build/camera/libidroid_heif.dylib
+xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 -Wall \
+    -dynamiclib -Wl,-not_for_dyld_shared_cache -fobjc-arc -fvisibility=hidden \
+    -framework Foundation -framework CoreFoundation -framework CoreGraphics \
+    -framework CoreVideo -framework VideoToolbox \
+    -install_name /System/Library/VideoEncoders/libidroid_heif.dylib \
+    guest/camera/heif_bridge.m -o "$heif"
+codesign -fs - "$heif"

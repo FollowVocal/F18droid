@@ -358,10 +358,26 @@ final class CameraLink implements Closeable {
                 case 8: modeName = "video-encoder"; break;
                 case 9: modeName = "video-encoder-hevc"; break;
                 case 10: modeName = "camera-zoom"; break;
+                case 11: modeName = "still-heif"; break;
                 default: modeName = "invalid"; break;
             }
             diag("camera-preview client uid peer=" + peerUid + " self=" + selfUid + " result=pass");
             diag("camera-preview client mode=" + mode + " kind=" + modeName);
+            if (mode == 11) {
+                // Generic Guest still-HEIF bridge (/dev/idroid-heif-encoder); independent of camera shutter.
+                synchronized (this) {
+                    if (closed) return;
+                    encoders.add(socket);
+                }
+                try {
+                    StillHeifLink.serve(socket, activity);
+                } catch (RuntimeException e) {
+                    Log.e(TAG, "still-heif bridge failed", e);
+                } finally {
+                    synchronized (this) { encoders.remove(socket); }
+                }
+                return;
+            }
             if (disabled) {
                 diag("camera-preview client mode=" + mode + " reject reason=camera-disabled");
                 return;

@@ -403,6 +403,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_video_encoder(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-screen-encoder")) return open_video_encoder(lflags, 9);
+  if (!strcmp(host_path, "/dev/idroid-heif-encoder")) return open_video_encoder(lflags, 11);
   if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);

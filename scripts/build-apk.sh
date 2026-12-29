@@ -160,6 +160,7 @@ done
 if [ -f build/camera/H264H7.videoencoder ]; then
   mkdir -p "$O/assets/airplay"
   cp build/camera/H264H7.videoencoder "$O/assets/airplay/"
+  [ ! -f build/camera/libidroid_heif.dylib ] || cp build/camera/libidroid_heif.dylib "$O/assets/airplay/"
   (cd "$O" && zip -q -r base.apk assets/airplay)
 else
   echo "build-apk.sh: no build/camera/H264H7.videoencoder: generic video encoding unavailable"
