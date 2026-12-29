@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.os.Handler;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -54,7 +55,7 @@ final class LivePhotoCompat {
   private volatile boolean cameraActive = false;
   private volatile boolean audioRunning = false;
   private volatile int audioGeneration = 0;
-  private int cameraGeneration = 0;
+  private volatile int cameraGeneration = 0;
   private AudioRecord activeRecord;
   private Thread audioThread;
 
@@ -90,8 +91,11 @@ final class LivePhotoCompat {
     final int exifOrientation;
     final String model;
     final String productType;
+    final Handler fallbackHandler;
+    final Runnable fallback;
     Pending(byte[] jpeg, long captureTimeMillis, String suffix, Burst burst,
-            int exifOrientation, String model, String productType) {
+            int exifOrientation, String model, String productType,
+            Handler fallbackHandler, Runnable fallback) {
       this.jpeg = jpeg;
       this.generation = burst.generation;
       this.burst = burst;
@@ -103,6 +107,8 @@ final class LivePhotoCompat {
       this.exifOrientation = exifOrientation;
       this.model = model;
       this.productType = productType;
+      this.fallbackHandler = fallbackHandler;
+      this.fallback = fallback;
     }
   }
 
@@ -119,14 +125,13 @@ final class LivePhotoCompat {
 
   /** True while the Guest Camera UI toggle is ON (default ON when Camera opens). */
   void setLiveEnabled(boolean on) {
-    liveEnabled = on;
+    synchronized (this) {
+      if (liveEnabled == on) return;
+      liveEnabled = on;
+      if (!on) resetBuffer("toggle off");
+    }
     Log.i(TAG, "camera-live state enabled=" + on + " camera_active=" + cameraActive
         + " supported=" + enabled);
-    if (!on) {
-      synchronized (this) {
-        ring.clear(); bursts.clear(); pending = null;
-      }
-    }
     if (enabled) {
       if (on && cameraActive) startAudio();
       else if (!on) stopAudio();
@@ -136,11 +141,10 @@ final class LivePhotoCompat {
   /** Camera preview session lifecycle: microphone ring is held only while the camera is open. */
   void setCameraActive(boolean active) {
     synchronized (this) {
-      cameraGeneration++;
-      ring.clear();
-      if (!active) { pending = null; bursts.clear(); }
+      if (cameraActive == active) return;
+      cameraActive = active;
+      resetBuffer(active ? "camera start" : "camera stop");
     }
-    cameraActive = active;
     Log.i(TAG, "camera-live session active=" + active + " generation=" + cameraGeneration
         + " live_enabled=" + liveEnabled + " audio_running=" + audioRunning);
     if (!enabled) return;
@@ -150,18 +154,39 @@ final class LivePhotoCompat {
 
   /** Drop buffered pre-roll frames when the lens/zoom or session changes. */
   synchronized void resetBuffer(String reason) {
+    cameraGeneration++;
     ring.clear();
+    bursts.clear();
+    if (pending != null) {
+      fallBack(pending);
+      pending = null;
+    }
     Log.i(TAG, "camera-live buffer reset reason=" + reason + " pending=" + (pending != null)
         + " generation=" + cameraGeneration);
   }
 
+  private static void fallBack(Pending shot) {
+    shot.fallbackHandler.post(shot.fallback);
+  }
+
+  int bufferGeneration() { return cameraGeneration; }
+
+  private synchronized void expire(Pending shot) {
+    if (pending != shot) return;
+    pending = null;
+    fallBack(shot);
+  }
+
   /** Called on the Camera handler thread for every preview frame. */
   void offerPreview(byte[] frame, int payloadOffset, int srcW, int srcH) {
-    if (!enabled || frame == null || srcW <= 0 || srcH <= 0) return;
-    if (payloadOffset + srcW * srcH * 3 / 2 > frame.length) return;
+    if (!enabled || !liveEnabled || !cameraActive || frame == null || payloadOffset < 0
+        || srcW <= 0 || srcH <= 0 || (srcW & 1) != 0 || (srcH & 1) != 0
+        || (long) payloadOffset + (long) srcW * srcH * 3 / 2 > frame.length) return;
+    int generation = cameraGeneration;
     byte[] small = downscale(frame, payloadOffset, srcW, srcH);
     Pending write = null;
     synchronized (this) {
+      if (!liveEnabled || !cameraActive || generation != cameraGeneration) return;
       if (pending != null) {
         if (pending.generation == cameraGeneration) {
           pending.frames.add(small);
@@ -173,6 +198,7 @@ final class LivePhotoCompat {
         } else {
           Log.i(TAG, "camera-live drop stale pending gen=" + pending.generation
               + " now=" + cameraGeneration);
+          fallBack(pending);
           pending = null;
         }
       } else {
@@ -185,7 +211,7 @@ final class LivePhotoCompat {
 
   /** Snapshot the pre-roll frame ring at the shutter request, before JPEG encode. */
   synchronized void noteShutter(long requestElapsedMs) {
-    if (!enabled || !liveEnabled) return;
+    if (!enabled || !liveEnabled || !cameraActive) return;
     Burst burst = new Burst(new ArrayList<>(ring), requestElapsedMs, cameraGeneration);
     ring.clear();
     bursts.addLast(burst);
@@ -225,8 +251,11 @@ final class LivePhotoCompat {
         if (wait > 0) {
           try { Thread.sleep(wait); } catch (InterruptedException ignored) {}
         }
-        burst.pcm = collectAudio(burst.shutterElapsedMs - WINDOW_MS,
-            burst.shutterElapsedMs + WINDOW_MS);
+        synchronized (LivePhotoCompat.this) {
+          if (burst.generation == cameraGeneration)
+            burst.pcm = collectAudio(burst.shutterElapsedMs - WINDOW_MS,
+                burst.shutterElapsedMs + WINDOW_MS);
+        }
       } finally {
         burst.audioDone.countDown();
       }
@@ -238,7 +267,9 @@ final class LivePhotoCompat {
    * Returns true only when a Live pair will be produced for this shutter, so the caller
    * can defer the standalone HEIC fallback until it is actually needed.
    */
-  boolean captureStill(byte[] jpeg, long captureTimeMillis, String captureId, int exifOrientation) {
+  boolean captureStill(byte[] jpeg, long captureTimeMillis, String captureId,
+                       int exifOrientation, int expectedGeneration,
+                       Handler fallbackHandler, Runnable fallback) {
     if (!enabled || jpeg == null || jpeg.length == 0) return false;
     if (!liveEnabled) {
       Log.i(TAG, "camera-live skip guest_toggle=off suffix=" + suffixOf(captureId));
@@ -247,7 +278,9 @@ final class LivePhotoCompat {
     String suffix = suffixOf(captureId);
     Pending next;
     synchronized (this) {
+      if (!liveEnabled || !cameraActive || expectedGeneration != cameraGeneration) return false;
       if (pending != null) {
+        bursts.pollFirst();
         Log.i(TAG, "camera-live skip pending suffix=" + suffix);
         return false;
       }
@@ -263,9 +296,10 @@ final class LivePhotoCompat {
       Device guest = Device.current(context);
       next = new Pending(jpeg, captureTimeMillis, suffix, burst,
           exifOrientation, VirtualCameraMetadata.model(guest),
-          VirtualCameraMetadata.productType(guest));
+          VirtualCameraMetadata.productType(guest), fallbackHandler, fallback);
       pending = next;
     }
+    fallbackHandler.postDelayed(() -> expire(next), 3500L);
     Log.i(TAG, "camera-live trigger suffix=" + suffix + " pre=" + next.preCount
         + " window_ms=" + (2 * WINDOW_MS) + " audio_ring=" + audioRunning
         + " orientation=" + exifOrientation + " shutter_ms=" + next.burst.shutterElapsedMs);
@@ -393,8 +427,9 @@ final class LivePhotoCompat {
   private void writeJob(final Pending job) {
     Thread t = new Thread(() -> {
       long start = SystemClock.elapsedRealtime();
-      if (!inbox.isDirectory() && !inbox.mkdirs()) {
+      if (!inbox.isDirectory() && !inbox.mkdirs() && !inbox.isDirectory()) {
         Log.w(TAG, "camera-live mkdir failed path=" + inbox);
+        fallBack(job);
         return;
       }
       String base = "Live_" + job.captureTimeMillis + "_" + job.suffix;
@@ -428,10 +463,12 @@ final class LivePhotoCompat {
         if (pcm != null && pcm.length > 0) {
           try (FileOutputStream out = new FileOutputStream(pcmTmp)) { out.write(pcm); }
         }
+        if (!jpgTmp.renameTo(jpgDst)) throw new IOException("rename jpg failed");
+        if (!metaTmp.renameTo(metaDst)) throw new IOException("rename meta failed");
+        if (pcm != null && pcm.length > 0 && !pcmTmp.renameTo(pcmDst))
+          throw new IOException("rename pcm failed");
+        // The importer uses the raw clip as the ready marker. Publish it last.
         if (!rawTmp.renameTo(rawDst)) throw new IOException("rename raw failed");
-        if (!jpgTmp.renameTo(jpgDst)) { rawDst.delete(); throw new IOException("rename jpg failed"); }
-        if (!metaTmp.renameTo(metaDst)) { rawDst.delete(); jpgDst.delete(); throw new IOException("rename meta failed"); }
-        if (pcm != null && pcm.length > 0 && !pcmTmp.renameTo(pcmDst)) pcmDst.delete();
         Log.i(TAG, "camera-live exported suffix=" + job.suffix + " frames=" + job.frames.size()
             + " pre=" + job.preCount + " jpeg=" + job.jpeg.length
             + " raw=" + (28L + job.frames.size() * FRAME_BYTES)
@@ -441,6 +478,7 @@ final class LivePhotoCompat {
         rawTmp.delete(); jpgTmp.delete(); rawDst.delete(); jpgDst.delete();
         metaTmp.delete(); metaDst.delete(); pcmTmp.delete(); pcmDst.delete();
         Log.w(TAG, "camera-live export failed suffix=" + job.suffix + " error=" + e);
+        fallBack(job);
       }
     }, "live-photo-writer");
     t.start();

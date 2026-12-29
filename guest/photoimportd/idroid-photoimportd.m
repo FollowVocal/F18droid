@@ -602,10 +602,9 @@ static void pollInbox(void) {
       continue;
     }
     if ([lower hasSuffix:@".heic"] || [lower hasSuffix:@".jpg"] || [lower hasSuffix:@".jpeg"]) {
-      // A Live pair jpg is owned by its .raw clip; a raw-only partial waits for the jpg.
-      NSString *rawName = [[name stringByDeletingPathExtension] stringByAppendingString:@".raw"];
-      if ([lower hasPrefix:@"live_"] && [fm fileExistsAtPath:[kInbox stringByAppendingPathComponent:rawName]])
-        continue;
+      // Live JPEGs are staging inputs. Only the final .raw publication
+      // makes the pair visible to the importer.
+      if ([lower hasPrefix:@"live_"]) continue;
       [ready addObject:name];
     }
   }

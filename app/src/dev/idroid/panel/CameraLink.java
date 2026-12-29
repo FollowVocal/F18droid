@@ -1616,6 +1616,7 @@ final class CameraLink implements Closeable {
                         if (delivered && galleryWriter != null) {
                             // Mirror the original Camera2 JPEG only after the Guest still frame
                             // was handed to the socket. The writer runs off preview/decoder threads.
+                            int liveGeneration = livePhotos.bufferGeneration();
                             galleryWriter.post(() -> {
                                 // One shutter = one Guest asset. When the Live recorder accepts
                                 // this shutter, defer the standalone HEIC and the Android static
@@ -1626,20 +1627,22 @@ final class CameraLink implements Closeable {
                                         exifOrientation, captureMetadata.sensorOrientation,
                                         captureMetadata.lensFacing, captureMetadata.deviceRotationDegrees,
                                         captureMetadata.pixelRotationDegrees);
-                                boolean livePair = livePhotos.captureStill(jpeg,
-                                        captureMetadata.captureTimeMillis, captureId, liveOrientation);
+                                Runnable staticFallback = () -> {
+                                    mirrorToGallery(jpeg, ts, rotation, captureId,
+                                            wireW, wireH, captureMetadata);
+                                    // Export only to the Guest that originated this shutter.
+                                    if (current == client)
+                                        exportHostHeic(frame, wireW, wireH, captureId,
+                                                captureMetadata.captureTimeMillis, liveOrientation);
+                                };
+                                boolean livePair = current == client && livePhotos.captureStill(jpeg,
+                                        captureMetadata.captureTimeMillis, captureId, liveOrientation,
+                                        liveGeneration, galleryWriter, staticFallback);
                                 if (livePair) {
                                     diag("camera-live deferred-static captureId=" + captureId
                                             + " guest_live=1 standalone_heic=deferred android_static=deferred");
                                 } else {
-                                    mirrorToGallery(jpeg, ts, rotation, captureId,
-                                            wireW, wireH, captureMetadata);
-                                    int hostExifOrientation = CameraExifMetadata.orientationForCapture(
-                                            exifOrientation, captureMetadata.sensorOrientation,
-                                            captureMetadata.lensFacing, captureMetadata.deviceRotationDegrees,
-                                            captureMetadata.pixelRotationDegrees);
-                                    exportHostHeic(frame, wireW, wireH, captureId,
-                                            captureMetadata.captureTimeMillis, hostExifOrientation);
+                                    staticFallback.run();
                                 }
                             });
                         }
