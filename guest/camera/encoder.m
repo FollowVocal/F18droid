@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -253,6 +254,31 @@ static int start(CFTypeRef object, void *session, CMVideoDimensions size) {
 #endif
 }
 
+static CVPixelBufferRef convertTo420v(CVPixelBufferRef src, int w, int h) {
+  OSType inFmt = CVPixelBufferGetPixelFormatType(src);
+  fprintf(stderr, "[H2647-DIAG] convertTo420v inFmt=%c%c%c%c %zux%zu target=%dx%d\n",
+          (char)(inFmt>>24), (char)(inFmt>>16), (char)(inFmt>>8), (char)inFmt,
+          CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src), w, h);
+  VTPixelTransferSessionRef ts = NULL;
+  OSStatus cs = VTPixelTransferSessionCreate(kCFAllocatorDefault, &ts);
+  if (cs != 0 || !ts) return NULL;
+  NSDictionary *attrs = @{
+    (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    (id)kCVPixelBufferWidthKey : @(w),
+    (id)kCVPixelBufferHeightKey : @(h),
+    (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
+  };
+  CVPixelBufferRef dst = NULL;
+  CVReturn pr = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                    (__bridge CFDictionaryRef)attrs, &dst);
+  OSStatus tr = (pr == kCVReturnSuccess && dst) ? VTPixelTransferSessionTransferImage(ts, src, dst) : -1;
+  fprintf(stderr, "[H2647-DIAG] convertTo420v cvRet=%d tr=%d\n", pr, (int)tr);
+  VTPixelTransferSessionInvalidate(ts);
+  CFRelease(ts);
+  if (tr != 0) { if (dst) CVPixelBufferRelease(dst); return NULL; }
+  return dst;
+}
+
 static bool sendPixel(struct Encoder *e, CVPixelBufferRef pixel, bool sync) {
 #ifdef IDROID_FTVC_ENCODER
   if (!pixel || CVPixelBufferGetWidth(pixel) != (size_t)e->width ||
@@ -263,9 +289,19 @@ static bool sendPixel(struct Encoder *e, CVPixelBufferRef pixel, bool sync) {
   e->pixels[0] = sync;
   return packed && transfer(e->socket, e->pixels, 1 + (size_t)e->width * e->height * 3 / 2, true);
 #else
-  if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-      CVPixelBufferGetWidth(pixel) != e->width || CVPixelBufferGetHeight(pixel) != e->height ||
-      CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly)) return false;
+  OSType origFmt = pixel ? CVPixelBufferGetPixelFormatType(pixel) : 0;
+  CVPixelBufferRef conv = NULL;
+  if (pixel && origFmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    conv = convertTo420v(pixel, e->width, e->height);
+  CVPixelBufferRef use = conv ? conv : pixel;
+  if (!use || CVPixelBufferGetPixelFormatType(use) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+      CVPixelBufferGetWidth(use) != (size_t)e->width || CVPixelBufferGetHeight(use) != (size_t)e->height ||
+      CVPixelBufferLockBaseAddress(use, kCVPixelBufferLock_ReadOnly)) {
+    fprintf(stderr, "[H2647-DIAG] sendPixel bad pixel fmt=%x w=%zu h=%zu\n", origFmt,
+            pixel ? CVPixelBufferGetWidth(pixel) : 0, pixel ? CVPixelBufferGetHeight(pixel) : 0);
+    if (conv) CVPixelBufferRelease(conv);
+    return false;
+  }
   uint8_t *p = e->pixels;
   *p++ = sync;
   if (e->screen) {
@@ -274,16 +310,19 @@ static bool sendPixel(struct Encoder *e, CVPixelBufferRef pixel, bool sync) {
     p += sizeof(bitrate);
   }
   for (int i = 0; i < 2; ++i) {
-    const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(pixel, i);
-    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, i);
+    const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(use, i);
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(use, i);
     size_t rows = e->height >> i;
     for (size_t y = 0; y < rows; ++y) {
       memcpy(p, src + y * stride, e->width);
       p += e->width;
     }
   }
-  CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
-  return transfer(e->socket, e->pixels, p - e->pixels, true);
+  CVPixelBufferUnlockBaseAddress(use, kCVPixelBufferLock_ReadOnly);
+  if (conv) CVPixelBufferRelease(conv);
+  bool ok = transfer(e->socket, e->pixels, p - e->pixels, true);
+  fprintf(stderr, "[H2647-DIAG] sendPixel sent bytes=%zu sync=%d ok=%d\n", (size_t)(p - e->pixels), (int)sync, (int)ok);
+  return ok;
 #endif
 }
 
@@ -340,24 +379,29 @@ fail:
 static OSStatus receiveSample(struct Encoder *e, CMTime pts, CMTime duration,
                          CMSampleBufferRef *out) {
   uint32_t word;
-  if (!transfer(e->socket, &word, sizeof(word), false))
+  fprintf(stderr, "[H2647-DIAG] receiveSample enter fd=%d\n", e->socket);
+  if (!transfer(e->socket, &word, sizeof(word), false)) {
+    fprintf(stderr, "[H2647-DIAG] receiveSample word read fail errno=%d\n", errno);
     return kVTVideoEncoderMalfunctionErr;
+  }
   int32_t length = ntohl(word);
   size_t size = llabs(length);
   if (!size || size > 4 * 1024 * 1024) return kVTVideoEncoderMalfunctionErr;
   NSMutableData *bytes = [NSMutableData dataWithLength:size];
-  if (!transfer(e->socket, bytes.mutableBytes, size, false)) return kVTVideoEncoderMalfunctionErr;
+  if (!transfer(e->socket, bytes.mutableBytes, size, false)) { fprintf(stderr, "[H2647-DIAG] receiveSample payload read fail\n"); return kVTVideoEncoderMalfunctionErr; }
+  fprintf(stderr, "[H2647-DIAG] receiveSample got word=%d size=%zu first4=%02x%02x%02x%02x features=%d\n", (int)length, size, ((const uint8_t*)bytes.bytes)[0], ((const uint8_t*)bytes.bytes)[1], ((const uint8_t*)bytes.bytes)[2], ((const uint8_t*)bytes.bytes)[3], (int)e->features);
 #ifdef IDROID_FTVC_ENCODER
   CMBlockBufferRef block = accessUnit(bytes.bytes, size);
 #else
   CMBlockBufferRef block = accessUnit(bytes.bytes, size, e->features);
 #endif
-  if (!block) return kVTVideoEncoderMalfunctionErr;
+  if (!block) { fprintf(stderr, "[H2647-DIAG] accessUnit failed\n"); return kVTVideoEncoderMalfunctionErr; }
   size_t count = CMBlockBufferGetDataLength(block);
   CMSampleTimingInfo timing = {duration, pts, kCMTimeInvalid};
   CMSampleBufferRef sample = NULL;
   OSStatus status = CMSampleBufferCreateReady(NULL, block, e->format, 1, 1, &timing, 1, &count, &sample);
   CFRelease(block);
+  fprintf(stderr, "[H2647-DIAG] CMSampleBufferCreateReady status=%d\n", (int)status);
   if (status) return status;
 #ifdef IDROID_FTVC_ENCODER
   // The display sender needs an explicit random access indication to
@@ -433,6 +477,7 @@ static int encode(CFTypeRef object, void *source, CVPixelBufferRef pixel, CMTime
     dispatch_semaphore_signal(e->slots);
     return failure;
   }
+  fprintf(stderr, "[H2647-DIAG] encode submit ok pts=%lld/%d dur=%lld/%d -> async queue\n", pts.value, pts.timescale, duration.value, duration.timescale);
   if (flags) *flags = kVTEncodeInfo_Asynchronous;
 #ifdef IDROID_FTVC_ENCODER
   CFRetain(object);
@@ -443,13 +488,16 @@ static int encode(CFTypeRef object, void *source, CVPixelBufferRef pixel, CMTime
       OSStatus status = atomic_load(&e->failure);
       if (!status) {
         status = receiveSample(e, pts, duration, &sample);
-        if (status) status = failSession(e, status);
+        fprintf(stderr, "[H2647-DIAG] queue receiveSample returned status=%d sample=%p\n", (int)status, (void*)sample);
+      if (status) status = failSession(e, status);
+      fprintf(stderr, "[H2647-DIAG] calling emit status=%d source=%p\n", (int)status, source);
       }
 #ifdef IDROID_FTVC_ENCODER
       OSStatus sent = emit(e->session, source, status, kVTEncodeInfo_Asynchronous, sample);
       if (sent) failSession(e, sent);
 #else
       emit(e->session, source, status, kVTEncodeInfo_Asynchronous, sample);
+      fprintf(stderr, "[H2647-DIAG] emit returned\n");
 #endif
       if (sample) CFRelease(sample);
       dispatch_semaphore_signal(e->slots);
@@ -470,7 +518,9 @@ static int complete(CFTypeRef object, CMTime until) {
   if (!e->queue) return kVTInvalidSessionErr;
   if (dispatch_get_specific(&displayQueueKey) == e) return atomic_load(&e->failure);
 #endif
+  fprintf(stderr, "[H2647-DIAG] complete enter\n");
   dispatch_sync(e->queue, ^{});
+  fprintf(stderr, "[H2647-DIAG] complete queue drained failure=%d\n", atomic_load(&e->failure));
   return atomic_load(&e->failure);
 }
 
