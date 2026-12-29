@@ -471,7 +471,7 @@ static void importLive(NSString *rawName, NSString *jpgName) {
   int orientation = headerLen == 28 ? (int)rd32(h + 24) : 6;
   if (orientation < 1 || orientation > 8) orientation = 1;
   if (pre < 0 || pre >= (int)count) pre = (int)count / 2;
-  if (magic != 0x4556494c || w != 480 || ht != 360 || fps != 24 || count < 6 || count > 120 ||
+  if (magic != 0x4556494c || w != 480 || ht != 360 || fps < 8 || fps > 30 || count < 6 || count > 120 ||
       raw.length < (NSUInteger)headerLen + (NSUInteger)count * 480 * 360 * 3 / 2) {
     appendStatus([NSString stringWithFormat:@"%@ fail-live file=%@ reason=bad_header", timestamp(), rawName]);
     importing = NO;

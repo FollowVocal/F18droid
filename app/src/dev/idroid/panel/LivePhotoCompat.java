@@ -29,14 +29,14 @@ import java.util.concurrent.TimeUnit;
  * Compatibility recorder for the Guest Camera, whose provider exposes StillImage +
  * PrimaryScaler only (no native Movie Output). Keeps a bounded 1.5 s preview ring and a
  * continuous 1.5 s audio ring while the Camera session is active, then snapshots exactly
- * PRE + POST real preview frames and a matching real microphone PCM window around the
+ * real preview and microphone samples from the same window around the
  * shutter. idroid-photoimportd encodes the clip and creates one Live Photo asset.
  */
 final class LivePhotoCompat {
   private static final String TAG = "iDroidCamera";
-  static final int OUT_W = 480, OUT_H = 360, FPS = 24;
-  static final int PRE = 36, POST = 36;            // 1.5 s before + 1.5 s after shutter @ 24 fps
-  static final int MIN_PRE = 12;                   // fall back to a still if preview just started
+  static final int OUT_W = 480, OUT_H = 360;
+  private static final int MAX_HISTORY_FRAMES = 96;
+  private static final int MIN_PRE = 10;
   static final int WINDOW_MS = 1500;
   private static final int FRAME_BYTES = OUT_W * OUT_H * 3 / 2;
   private static final int MAGIC = 0x4556494c; // 'LIVE'
@@ -48,7 +48,7 @@ final class LivePhotoCompat {
   private final File inbox;
   private final Device guest;
   private final boolean enabled;
-  private final ArrayDeque<byte[]> ring = new ArrayDeque<>();
+  private final ArrayDeque<PreviewFrame> ring = new ArrayDeque<>();
   private final ArrayDeque<AudioChunk> audioRing = new ArrayDeque<>();
   private Pending pending;
   private final ArrayDeque<Burst> bursts = new ArrayDeque<>();
@@ -66,15 +66,22 @@ final class LivePhotoCompat {
     AudioChunk(long endMs, byte[] data) { this.endMs = endMs; this.data = data; }
   }
 
+  private static final class PreviewFrame {
+    final long elapsedMs;
+    final byte[] data;
+    PreviewFrame(long elapsedMs, byte[] data) {
+      this.elapsedMs = elapsedMs;
+      this.data = data;
+    }
+  }
+
   private static final class Burst {
-    final List<byte[]> frames;
     final int generation;
     volatile long shutterElapsedMs;
     volatile boolean audioStarted;
     final CountDownLatch audioDone = new CountDownLatch(1);
     volatile byte[] pcm;
-    Burst(List<byte[]> frames, long shutterElapsedMs, int generation) {
-      this.frames = frames;
+    Burst(long shutterElapsedMs, int generation) {
       this.shutterElapsedMs = shutterElapsedMs;
       this.generation = generation;
     }
@@ -86,7 +93,7 @@ final class LivePhotoCompat {
     final Burst burst;
     final long captureTimeMillis;
     final String suffix;
-    final List<byte[]> frames;
+    final List<PreviewFrame> frames;
     final int preCount;
     final long shutterElapsedMs;
     final int exifOrientation;
@@ -95,15 +102,15 @@ final class LivePhotoCompat {
     final Handler fallbackHandler;
     final Runnable fallback;
     Pending(byte[] jpeg, long captureTimeMillis, String suffix, Burst burst,
-            int exifOrientation, String model, String productType,
+            List<PreviewFrame> frames, int preCount, int exifOrientation, String model, String productType,
             Handler fallbackHandler, Runnable fallback) {
       this.jpeg = jpeg;
       this.generation = burst.generation;
       this.burst = burst;
       this.captureTimeMillis = captureTimeMillis;
       this.suffix = suffix;
-      this.frames = new ArrayList<>(burst.frames);
-      this.preCount = burst.frames.size();
+      this.frames = frames;
+      this.preCount = preCount;
       this.shutterElapsedMs = burst.shutterElapsedMs;
       this.exifOrientation = exifOrientation;
       this.model = model;
@@ -182,43 +189,34 @@ final class LivePhotoCompat {
         || srcW <= 0 || srcH <= 0 || (srcW & 1) != 0 || (srcH & 1) != 0
         || (long) payloadOffset + (long) srcW * srcH * 3 / 2 > frame.length) return;
     int generation = cameraGeneration;
-    byte[] small = downscale(frame, payloadOffset, srcW, srcH);
+    long elapsedMs = SystemClock.elapsedRealtime();
+    PreviewFrame sample = new PreviewFrame(elapsedMs, downscale(frame, payloadOffset, srcW, srcH));
     Pending write = null;
     synchronized (this) {
       if (!liveEnabled || !cameraActive || generation != cameraGeneration) return;
+      ring.addLast(sample);
+      while (ring.size() > MAX_HISTORY_FRAMES || ring.peekFirst().elapsedMs < elapsedMs - 2 * WINDOW_MS)
+        ring.removeFirst();
       if (pending != null) {
-        if (pending.generation == cameraGeneration) {
-          pending.frames.add(small);
-          if (pending.frames.size() >= pending.preCount + POST) {
-            write = pending;
-            pending = null;
-            ring.clear();
-          }
+        long endMs = pending.shutterElapsedMs + WINDOW_MS;
+        if (elapsedMs <= endMs && pending.frames.size() < MAX_HISTORY_FRAMES) {
+          pending.frames.add(sample);
         } else {
-          Log.i(TAG, "camera-live drop stale pending gen=" + pending.generation
-              + " now=" + cameraGeneration);
-          fallBack(pending);
+          write = pending;
           pending = null;
         }
-      } else {
-        ring.addLast(small);
-        while (ring.size() > PRE) ring.removeFirst();
       }
     }
     if (write != null) writeJob(write);
   }
 
-  /** Snapshot the pre-roll frame ring at the shutter request, before JPEG encode. */
+  /** Start tracking a shutter, then align it to the actual Camera2 exposure. */
   synchronized void noteShutter(long requestElapsedMs) {
     if (!enabled || !liveEnabled || !cameraActive) return;
-    Burst burst = new Burst(new ArrayList<>(ring), requestElapsedMs, cameraGeneration);
-    ring.clear();
+    Burst burst = new Burst(requestElapsedMs, cameraGeneration);
     bursts.addLast(burst);
-    while (bursts.size() > 4) {
-      Burst dropped = bursts.removeFirst();
-      dropped.audioDone.countDown();
-    }
-    Log.i(TAG, "camera-live shutter-request frames=" + burst.frames.size()
+    while (bursts.size() > 4) bursts.removeFirst().audioDone.countDown();
+    Log.i(TAG, "camera-live shutter-request frames=" + ring.size()
         + " audio_ring=" + audioRunning + " generation=" + burst.generation);
   }
 
@@ -234,7 +232,7 @@ final class LivePhotoCompat {
     Burst burst = bursts.pollFirst();
     if (burst != null) {
       burst.audioDone.countDown();
-      Log.i(TAG, "camera-live shutter cancelled frames=" + burst.frames.size());
+      Log.i(TAG, "camera-live shutter cancelled");
     }
   }
 
@@ -283,16 +281,23 @@ final class LivePhotoCompat {
         Log.i(TAG, "camera-live skip pending suffix=" + suffix);
         return false;
       }
-      Burst burst = bursts.peekFirst();
-      if (burst == null || burst.frames.size() < MIN_PRE) {
-        Log.i(TAG, "camera-live skip pre=" + (burst == null ? 0 : burst.frames.size())
-            + " suffix=" + suffix);
-        if (burst != null) bursts.pollFirst();
+      Burst burst = bursts.pollFirst();
+      if (burst == null || burst.generation != cameraGeneration) return false;
+      long start = burst.shutterElapsedMs - WINDOW_MS;
+      long end = burst.shutterElapsedMs + WINDOW_MS;
+      List<PreviewFrame> frames = new ArrayList<>();
+      int preCount = 0;
+      for (PreviewFrame frame : ring) {
+        if (frame.elapsedMs < start || frame.elapsedMs > end) continue;
+        frames.add(frame);
+        if (frame.elapsedMs < burst.shutterElapsedMs) ++preCount;
+      }
+      if (preCount < MIN_PRE || frames.get(0).elapsedMs > start + 250) {
+        Log.i(TAG, "camera-live insufficient pre-roll frames=" + preCount + " suffix=" + suffix);
         return false;
       }
-      bursts.pollFirst();
       if (!burst.audioStarted) startBurstAudio(burst);
-      next = new Pending(jpeg, captureTimeMillis, suffix, burst,
+      next = new Pending(jpeg, captureTimeMillis, suffix, burst, frames, preCount,
           exifOrientation, VirtualCameraMetadata.model(guest),
           VirtualCameraMetadata.productType(guest), fallbackHandler, fallback);
       pending = next;
@@ -423,6 +428,14 @@ final class LivePhotoCompat {
   }
 
   private void writeJob(final Pending job) {
+    long first = job.frames.get(0).elapsedMs;
+    long last = job.frames.get(job.frames.size() - 1).elapsedMs;
+    if (last < job.shutterElapsedMs + WINDOW_MS - 250 || job.frames.size() <= job.preCount) {
+      fallBack(job);
+      return;
+    }
+    int fps = (int) Math.max(8, Math.min(30,
+        Math.round(1000.0 * (job.frames.size() - 1) / (last - first))));
     Thread t = new Thread(() -> {
       long start = SystemClock.elapsedRealtime();
       if (!inbox.isDirectory() && !inbox.mkdirs() && !inbox.isDirectory()) {
@@ -445,10 +458,10 @@ final class LivePhotoCompat {
           // Header v2 (28 bytes): legacy 24-byte header + EXIF orientation of the paired JPEG.
           ByteBuffer header = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN);
           int pre = Math.min(job.preCount, job.frames.size());
-          header.putInt(MAGIC).putInt(OUT_W).putInt(OUT_H).putInt(FPS)
+          header.putInt(MAGIC).putInt(OUT_W).putInt(OUT_H).putInt(fps)
               .putInt(job.frames.size()).putInt(pre).putInt(job.exifOrientation);
           out.write(header.array());
-          for (byte[] f : job.frames) out.write(f);
+          for (PreviewFrame f : job.frames) out.write(f.data);
         }
         try (FileOutputStream out = new FileOutputStream(jpgTmp)) { out.write(job.jpeg); }
         try (FileOutputStream out = new FileOutputStream(metaTmp)) {
@@ -468,7 +481,8 @@ final class LivePhotoCompat {
         // The importer uses the raw clip as the ready marker. Publish it last.
         if (!rawTmp.renameTo(rawDst)) throw new IOException("rename raw failed");
         Log.i(TAG, "camera-live exported suffix=" + job.suffix + " frames=" + job.frames.size()
-            + " pre=" + job.preCount + " jpeg=" + job.jpeg.length
+            + " pre=" + job.preCount + " fps=" + fps + " span_ms=" + (last - first)
+            + " jpeg=" + job.jpeg.length
             + " raw=" + (28L + job.frames.size() * FRAME_BYTES)
             + " pcm=" + (pcm == null ? 0 : pcm.length)
             + " elapsed_ms=" + (SystemClock.elapsedRealtime() - start));
