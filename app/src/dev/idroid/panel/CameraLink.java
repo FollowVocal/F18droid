@@ -933,7 +933,9 @@ final class CameraLink implements Closeable {
         for (String id : logical.getPhysicalCameraIds()) {
             try {
                 double scale = horizontalLensScale(manager.getCameraCharacteristics(id));
-                if (scale >= main * 3.5) return true;
+                // Optical reach alone can be below the selected 5x position:
+                // Camera2 switches the sensor and applies its remaining crop.
+                if (scale >= main * 2.8) return true;
             } catch (CameraAccessException | IllegalArgumentException e) {
                 diag("camera-source cannot read physical lens geometry");
             }

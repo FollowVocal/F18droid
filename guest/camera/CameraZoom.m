@@ -1398,18 +1398,28 @@ static BOOL continuousPhotoZoom(id self, SEL cmd, NSInteger mode, NSInteger devi
                                 NSArray **factors, NSArray **display) {
   BOOL continuous = originalContinuousPhotoZoom(self, cmd, mode, device, video, stabilization,
                                                  factors, display);
-  if (!usesLogicalPhotoZoom(mode, device) || !continuous || !factors || !display ||
-      (*factors).count == 0 || (*factors).count != (*display).count) return continuous;
-  NSUInteger wide = [*display indexOfObject:@1];
-  if (wide == NSNotFound || fabs([(*factors)[wide] doubleValue] - 1.0) > 0.001) return continuous;
-  NSMutableArray *internal = [[*factors mutableCopy] autorelease];
-  NSMutableArray *labels = [[*display mutableCopy] autorelease];
+  if (!usesLogicalPhotoZoom(mode, device) || !factors || !display) return continuous;
+  NSMutableArray *internal = nil, *labels = nil;
+  if (continuous && (*factors).count && (*factors).count == (*display).count) {
+    NSUInteger wide = [*display indexOfObject:@1];
+    if (wide == NSNotFound || fabs([(*factors)[wide] doubleValue] - 1.0) > 0.001) return continuous;
+    internal = [[*factors mutableCopy] autorelease];
+    labels = [[*display mutableCopy] autorelease];
+  } else {
+    // The stock single-wide graph uses a selection-only platter. Keep its
+    // stream and initialize Apple's continuous platter with the logical ratios.
+    internal = [NSMutableArray arrayWithArray:@[@1, @2]];
+    labels = [NSMutableArray arrayWithArray:internal];
+  }
   if (nativeWidePoint) insertZoomPoint(internal, labels, 0.5);
-  if (nativeTelePoint && [[labels lastObject] doubleValue] >= 5.0)
-    insertZoomPoint(internal, labels, 5.0);
+  if (nativeTelePoint) insertZoomPoint(internal, labels, 5.0);
+  double ceiling = camera2PhotoZoomMax >= 5.0 ? nativePhotoZoomLimit(10.0, camera2PhotoZoomMax)
+                                             : 10.0;
+  insertZoomPoint(internal, labels, ceiling);
   *factors = internal;
   *display = labels;
-  cameraZoomLog("native photo zoom factors=%s", labels.description.UTF8String);
+  cameraZoomLog("native photo zoom mode=%ld device=%ld continuous=%d factors=%s",
+                (long)mode, (long)device, continuous, labels.description.UTF8String);
   return YES;
 }
 
