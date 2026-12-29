@@ -61,7 +61,9 @@ inline unsigned mac_codecs(const char* exe) {
 }
 
 inline bool is_service(const char* exe) {
-  return exe && (!strcmp(exe, kService) || mac_codecs(exe));
+  // AVPlayer (AVPlayerItem/AVPlayerLayer) decodes inside mediaplaybackd on iOS 18, not in
+  // videocodecd; both load VideoToolbox in-process and register their own avc1 factory.
+  return exe && (!strcmp(exe, kService) || !strcmp(exe, "/usr/libexec/mediaplaybackd") || mac_codecs(exe));
 }
 
 struct Target {
