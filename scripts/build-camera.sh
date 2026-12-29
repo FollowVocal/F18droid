@@ -25,7 +25,7 @@ codesign -fs - "$zoom"
 sbar=build/camera/idroid-status-bar.dylib
 xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall \
     -dynamiclib -Wl,-not_for_dyld_shared_cache -fno-objc-msgsend-selector-stubs \
-    -framework Foundation \
+    -framework Foundation -framework UIKit \
     -install_name /usr/libexec/idroid-status-bar.dylib \
     guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m -o "$sbar"
 codesign -fs - "$sbar"

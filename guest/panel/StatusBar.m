@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
@@ -79,7 +80,8 @@ static struct Extent (*originalSensors)(id, SEL);
 static struct Insets (*originalInsets)(id, SEL);
 
 static double sensorScale(id self) {
-  return ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName("_deviceMainScreenScale"));
+  (void)self;
+  return UIScreen.mainScreen ? UIScreen.mainScreen.scale : 0;
 }
 
 static struct Extent island(double wide, double scale) {
@@ -96,7 +98,11 @@ static struct Extent island(double wide, double scale) {
 static double contentScale;  // of what the island shows, to its own size
 
 static struct Extent sensors(id self, SEL cmd) {
-  struct Extent points = ((struct Extent (*)(id, SEL))objc_msgSend)(self, sel_registerName("_deviceNativeScreenSizeInPoints"));
+  // iOS 18.6.2's SBUISystemApertureLayoutMetrics does not expose the _deviceNativeScreenSizeInPoints /
+  // _deviceMainScreenScale methods of the build upstream targeted; the main screen carries the
+  // same native points and scale in SpringBoard.
+  CGSize points = UIScreen.mainScreen ? UIScreen.mainScreen.bounds.size
+                                      : CGSizeMake(0, 0);
   double scale = sensorScale(self), wide = points.width < points.height ? points.width : points.height;
   if (!(scale > 0 && wide > 0)) return originalSensors(self, cmd);
   struct Extent size = island(wide, scale);
@@ -168,18 +174,12 @@ __attribute__((constructor)) static void installStatusBar(void) {
   Class fixed = objc_lookUpClass("STUIStatusBarVisualProvider_FixedSplit");
   split = objc_lookUpClass("STUIStatusBarVisualProvider_Split1170_Wide");
   const char *select = "visualProviderSubclassForScreen:visualProviderInfo:";
-  if (!fixed || !split) { fprintf(stderr, "[idroid-status-bar] missing fixed/split\n"); return; }
-  const bool c1 = returns(object_getClass(fixed), select, "#32@0:8@16@24");
-  const bool c2 = returns(fixed, "notchRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8");
-  const bool c3 = returns(fixed, "leadingCenteringEdgeInset", "d16@0:8");
-  const bool c4 = returns(fixed, "trailingCenteringEdgeInset", "d16@0:8");
-  const bool c5 = returns(object_getClass(split), "baseFontSize", "d16@0:8");
-  if (!(c1 && c2 && c3 && c4 && c5)) {
-    fprintf(stderr, "[idroid-status-bar] check failed %d%d%d%d%d\n", c1, c2, c3, c4, c5);
-    return;
-  }
+  if (!fixed || !split || !returns(object_getClass(fixed), select, "#32@0:8@16@24") ||
+      !returns(fixed, "notchRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8") ||
+      !returns(fixed, "leadingCenteringEdgeInset", "d16@0:8") ||
+      !returns(fixed, "trailingCenteringEdgeInset", "d16@0:8") ||
+      !returns(object_getClass(split), "baseFontSize", "d16@0:8")) return;
   const char *camera = getenv("IDROID_CAMERA_HOLE");
-  fprintf(stderr, "[idroid-status-bar] loaded hole=%s fixed=%p split=%p\n", camera ? camera : "(null)", (void *)fixed, (void *)split);
   double hole[3] = {0};
   for (int i = 0; camera && i < 3; ++i) {
     char *end = NULL;
@@ -208,25 +208,18 @@ __attribute__((constructor)) static void installStatusBar(void) {
     class_replaceMethod(object_getClass(island), sel_registerName("baseFontSize"), (IMP)fontSize, "d16@0:8");
   }
   Class metrics = objc_lookUpClass("SBUISystemApertureLayoutMetrics");
-  fprintf(stderr, "[idroid-status-bar] core installed line=%.2f hole=%.2fx%.2f island=%p shape=%p metrics=%p\n", line, holeWidth, holeHeight, (void *)island, (void *)shape, (void *)metrics);
-  const bool m1 = metrics && returns(metrics, "sensorRegionSize", "{CGSize=dd}16@0:8");
-  const bool m2 = metrics && returns(metrics, "minimumScreenEdgeInsets", "{NSDirectionalEdgeInsets=dddd}16@0:8");
-  const bool m3 = metrics && returns(metrics, "_deviceNativeScreenSizeInPoints", "{CGSize=dd}16@0:8");
-  const bool m4 = metrics && returns(metrics, "_deviceMainScreenScale", "d16@0:8");
   Class controller = objc_lookUpClass("SBSystemApertureViewController");
-  const bool k1 = controller && returns(controller, "_currentFirstElement", "@16@0:8");
-  const bool k2 = controller && returns(controller, "_frameForSensorRegionInBounds:",
-      "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16");
-  Class side = objc_lookUpClass("_SAUIProvidedViewContainerView"), element = objc_lookUpClass("SAUIElementView");
-  const bool s1 = side && returns(side, "layoutSubviews", "v16@0:8");
-  const bool s2 = side && returns(side, "elementView", "@16@0:8");
-  const bool s3 = element && returns(element, "customTransformView", "@16@0:8");
-  fprintf(stderr, "[idroid-status-bar] checks metrics=%p/%d%d%d%d ctrl=%p/%d%d side=%p/%d%d element=%p/%d\n",
-          (void *)metrics, m1, m2, m3, m4, (void *)controller, k1, k2, (void *)side, s1, s2, (void *)element, s3);
-  if (!(m1 && m2 && m3 && m4 && k1 && k2)) return;
+  if (!metrics || !controller ||
+      !returns(metrics, "sensorRegionSize", "{CGSize=dd}16@0:8") ||
+      !returns(metrics, "minimumScreenEdgeInsets", "{NSDirectionalEdgeInsets=dddd}16@0:8") ||
+      !returns(controller, "_currentFirstElement", "@16@0:8") ||
+      !returns(controller, "_frameForSensorRegionInBounds:",
+               "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16")) return;
   originalFrame = replace(controller, "_frameForSensorRegionInBounds:", sensorFrame);
   originalSensors = replace(metrics, "sensorRegionSize", sensors);
   originalInsets = replace(metrics, "minimumScreenEdgeInsets", insets);
-  if (s1 && s2 && s3) originalContent = replace(side, "layoutSubviews", content);
-  fprintf(stderr, "[idroid-status-bar] aperture side=%p element=%p content=%p controller=%p\n", (void *)side, (void *)element, (void *)originalContent, (void *)controller);
+  Class side = objc_lookUpClass("_SAUIProvidedViewContainerView"), element = objc_lookUpClass("SAUIElementView");
+  if (side && element && returns(side, "layoutSubviews", "v16@0:8") && returns(side, "elementView", "@16@0:8") &&
+      returns(element, "customTransformView", "@16@0:8"))
+    originalContent = replace(side, "layoutSubviews", content);
 }
