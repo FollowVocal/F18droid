@@ -168,11 +168,12 @@ public final class PhoneDisplayTest {
         check(new PhoneDisplay(PhoneDisplay.D93, 360, 3, false, 1256, 2760).points == 360,
                 "D93 optional 360 pt accepted");
         PhoneDisplay d93 = new PhoneDisplay(PhoneDisplay.D93, -1, 3, false, 0, 0);
-        check(d93.points == 402 && d93.mode().equals("1206x2622") && d93.scale == 3 && d93.standard(),
-                "D93 default resolves 402@3 1206x2622 standard");
+        check(d93.points == 402 && d93.mode().equals("1206x2622") && d93.scale == 3,
+                "D93 default resolves 402@3 1206x2622");
         PhoneDisplay d93Host = new PhoneDisplay(PhoneDisplay.D93, 402, 3, false, 1206, 2622);
-        check(d93Host.mode().equals("1206x2622") && d93Host.standard(), "D93 host 1206x2622 standard");
-        check(d93Host.effective(Collections.emptyList()) == null, "D93 standard suppressed without args");
+        check(d93Host.mode().equals("1206x2622"), "D93 host 1206x2622");
+        check(!d93Host.standard() && d93Host.effective(Collections.emptyList()) == d93Host,
+                "D93 native 402 is not ikernel's built-in 390 default and must be passed as --phone-display");
         PhoneDisplay d93Fast = new PhoneDisplay(PhoneDisplay.D93, 402, 2, false, 1206, 2622);
         check(d93Fast.mode().equals("804x1748") && d93Fast.scale == 2, "D93 402@2 native");
         PhoneDisplay d93AutoSaving = new PhoneDisplay(PhoneDisplay.D93, 402, PhoneDisplay.AUTO, true, 1206, 2622);

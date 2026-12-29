@@ -253,7 +253,10 @@ final class PhoneDisplay {
     }
 
     boolean standard() {
-        return width == profile.defaultPoints * 3 && height == profile.standardHeight();
+        // Only D27's stock 390x844@3 is ikernel's built-in default when --phone-display is
+        // omitted. D93's 402x874@3 still has to be passed explicitly: ikernel otherwise
+        // boots with the D27 1170x2532 default, so the guest sees 390 pt on a 402 pt panel.
+        return profile == D27 && width == profile.defaultPoints * 3 && height == profile.standardHeight();
     }
     String mode() { return width + "x" + height; }
 }

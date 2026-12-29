@@ -302,12 +302,6 @@ int guest_env(const char* gpath, const char** out) {
         }
       }
     }
-    if (std::string_view(gpath) == "/Applications/Preferences.app/Preferences" ||
-        std::string_view(gpath).find("KeyboardManagement") != std::string_view::npos) {
-      char host[path::kMax];
-      if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib");
-    }
     if (std::string_view(gpath) == "/usr/libexec/cameracaptured") {
       char host[path::kMax];
       if (path::resolve("/usr/libexec/idroid-h13isp.dylib", true, host) == 0 && access(host, R_OK) == 0)
