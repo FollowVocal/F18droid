@@ -66,7 +66,6 @@ final class CameraLink implements Closeable {
     static final String HAS_WIDE = "camera_has_ultra_wide";
     static final String PREFER_WIDE = "iphone_prefer_ultra_wide";
     static final String GALLERY_SYNC = CameraGallery.SYNC_KEY;
-    private static final String GUEST_LIVE_PREF = "guest_live_photo_on";
     static final int REQUEST = 71;
     private final Activity activity;
     private final HandlerThread thread = new HandlerThread("camera-frames");
@@ -186,7 +185,7 @@ final class CameraLink implements Closeable {
     private int jpegScalerRotationDegrees;
     private final LivePhotoCompat livePhotos;
     private final PanelView panel;
-    private volatile boolean guestLivePhotoOn;
+    private LocalSocket liveStatePeer; // guarded by this
     /** Camera handler only. Sequence for shutter requests, logged through the still lifecycle. */
     private long stillRequestSequence;
     /** Camera handler only. Last CONTROL_ZOOM_RATIO reported by Camera2 capture results. */
@@ -240,11 +239,7 @@ final class CameraLink implements Closeable {
         this.activity = activity;
         this.panel = panel;
         livePhotos = new LivePhotoCompat(activity);
-        instance = this;
         prefs = CameraControl.prefs(activity);
-        guestLivePhotoOn = prefs.getBoolean(GUEST_LIVE_PREF, false);
-        livePhotos.setLiveEnabled(guestLivePhotoOn);
-        diag("camera-live initial enabled=" + guestLivePhotoOn + " (explicit persisted state)");
         disabled = !prefs.getBoolean(ENABLED, true);
         prefs.registerOnSharedPreferenceChangeListener(prefListener);
         File path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
@@ -364,6 +359,7 @@ final class CameraLink implements Closeable {
                 case 10: modeName = "camera-zoom"; break;
                 case 11: modeName = "still-heif"; break;
                 case 12: modeName = "camera-absolute-zoom"; break;
+                case 13: modeName = "camera-live-state"; break;
                 default: modeName = "invalid"; break;
             }
             // Mode 11 is pure software/host MediaCodec still-image encoding: it never opens CameraDevice,
@@ -379,6 +375,10 @@ final class CameraLink implements Closeable {
                 } catch (RuntimeException e) {
                     Log.e(TAG, "still-heif bridge failed", e);
                 }
+                return;
+            }
+            if (mode == 13) {
+                serveLiveState(socket, in);
                 return;
             }
             if (disabled) {
@@ -459,13 +459,7 @@ final class CameraLink implements Closeable {
             }
             socket.setSoTimeout(0);
             client = new Client(socket, mode == 7, mode == 6);
-            // Never force Live Photo back ON when the Guest reconnects a preview/lens.
-            // Keep the tracked Guest toggle (or the initial ON for a fresh Camera open).
-            if (Device.current(activity) == Device.IPHONE16PRO) {
-                livePhotos.setLiveEnabled(guestLivePhotoOn);
-            }
-            diag("camera-preview client accepted mode=" + mode + " front=" + (mode == 7) + " wide=" + (mode == 6)
-                    + " live=" + guestLivePhotoOn);
+            diag("camera-preview client accepted mode=" + mode + " front=" + (mode == 7) + " wide=" + (mode == 6));
             Client previous;
             List<LocalSocket> staleZoomPeers = null;
             synchronized (this) {
@@ -491,7 +485,6 @@ final class CameraLink implements Closeable {
                     final int flashMode = tag;
                     if (disabled) diag("camera-still reject reason=camera-disabled");
                     else {
-                        sampleGuestLiveState();
                         handler.post(() -> captureStill(active, flashMode));
                     }
                 } else if (tag == CameraFlash.CMD_ENABLE_SCENE_META) {
@@ -1887,34 +1880,29 @@ final class CameraLink implements Closeable {
         return images;
     }
 
-    /**
-     * D93's Guest Camera exposes its Live Photo toggle only in its own UI; the capture
-     * provider sees identical PrimaryScaler + StillImage outputs either way. Track that
-     * toggle from taps on the Host panel (its initial state is ON when Camera opens) so
-     * the compatibility recorder exports a paired movie only when Live Photo is ON.
-     */
-    private static volatile CameraLink instance;
-
-    static void notePanelTap(float x, float y, int w, int h) {
-        CameraLink c = instance;
-        if (c == null || w <= 0 || h <= 0) return;
-        if (Device.current(c.activity) != Device.IPHONE16PRO) return;
-        float cx = w * 0.8487f, cy = h * 0.0848f, r = w * 0.055f;
-        float dx = x - cx, dy = y - cy;
-        if (dx * dx + dy * dy <= r * r) {
-            c.guestLivePhotoOn = !c.guestLivePhotoOn;
-            c.prefs.edit().putBoolean(GUEST_LIVE_PREF, c.guestLivePhotoOn).apply();
-            c.livePhotos.setLiveEnabled(c.guestLivePhotoOn);
-            diag("camera-live explicit toggle enabled=" + c.guestLivePhotoOn);
+    // The Camera app holds this peer only while the visible photo graph requests
+    // Live ON. EOF also covers process crashes and Guest shutdown.
+    private void serveLiveState(LocalSocket socket, InputStream in) throws IOException {
+        if (in.read() != 1) return;
+        socket.setSoTimeout(0);
+        LocalSocket previous;
+        synchronized (this) {
+            if (closed) return;
+            previous = liveStatePeer;
+            liveStatePeer = socket;
+            livePhotos.setLiveEnabled(true);
         }
-    }
-
-    private void sampleGuestLiveState() {
-        if (Device.current(activity) != Device.IPHONE16PRO) {
-            livePhotos.setLiveEnabled(false);
-            return;
+        if (previous != null) disconnect(previous);
+        try {
+            in.read();
+        } finally {
+            synchronized (this) {
+                if (liveStatePeer == socket) {
+                    liveStatePeer = null;
+                    livePhotos.setLiveEnabled(false);
+                }
+            }
         }
-        livePhotos.setLiveEnabled(guestLivePhotoOn);
     }
 
     private void captureStill(Client client, int flashMode) {
@@ -2313,6 +2301,7 @@ final class CameraLink implements Closeable {
             current = null;
             for (LocalSocket encoder : encoders) disconnect(encoder);
             for (LocalSocket zoomPeer : zoomPeers) disconnect(zoomPeer);
+            if (liveStatePeer != null) disconnect(liveStatePeer);
             shutdown(bound);  // wake accept(); the listener thread owns the descriptors
             bound = null;
             notifyAll();

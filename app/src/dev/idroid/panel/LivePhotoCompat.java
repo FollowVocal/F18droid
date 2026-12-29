@@ -26,7 +26,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Compatibility recorder for D93's Guest Camera, whose provider exposes StillImage +
+ * Compatibility recorder for the Guest Camera, whose provider exposes StillImage +
  * PrimaryScaler only (no native Movie Output). Keeps a bounded 1.5 s preview ring and a
  * continuous 1.5 s audio ring while the Camera session is active, then snapshots exactly
  * PRE + POST real preview frames and a matching real microphone PCM window around the
@@ -46,6 +46,7 @@ final class LivePhotoCompat {
 
   private final Context context;
   private final File inbox;
+  private final Device guest;
   private final boolean enabled;
   private final ArrayDeque<byte[]> ring = new ArrayDeque<>();
   private final ArrayDeque<AudioChunk> audioRing = new ArrayDeque<>();
@@ -114,16 +115,14 @@ final class LivePhotoCompat {
 
   LivePhotoCompat(Context context) {
     this.context = context;
-    File home = new File(Device.current(context).home(context),
-        "root/private/var/mobile/Media/iDroidPhotoInbox");
-    inbox = home;
-    String name = Device.current(context).name;
-    enabled = name != null && name.contains("iPhone 16");
+    guest = Device.current(context);
+    inbox = new File(guest.home(context), "root/private/var/mobile/Media/iDroidPhotoInbox");
+    enabled = guest == Device.IOS18 || guest == Device.IPHONE16PRO;
   }
 
   boolean isEnabled() { return enabled; }
 
-  /** True while the Guest Camera UI toggle is ON (default ON when Camera opens). */
+  /** The recorder arms only while the Guest requests explicit Live ON. */
   void setLiveEnabled(boolean on) {
     synchronized (this) {
       if (liveEnabled == on) return;
@@ -293,7 +292,6 @@ final class LivePhotoCompat {
       }
       bursts.pollFirst();
       if (!burst.audioStarted) startBurstAudio(burst);
-      Device guest = Device.current(context);
       next = new Pending(jpeg, captureTimeMillis, suffix, burst,
           exifOrientation, VirtualCameraMetadata.model(guest),
           VirtualCameraMetadata.productType(guest), fallbackHandler, fallback);
@@ -455,7 +453,7 @@ final class LivePhotoCompat {
         try (FileOutputStream out = new FileOutputStream(jpgTmp)) { out.write(job.jpeg); }
         try (FileOutputStream out = new FileOutputStream(metaTmp)) {
           String meta = "make=Apple\nmodel=" + job.model + "\nproductType=" + job.productType
-              + "\nsoftware=" + VirtualCameraMetadata.software(Device.current(context))
+              + "\nsoftware=" + VirtualCameraMetadata.software(guest)
               + "\norientation=" + job.exifOrientation + "\n";
           out.write(meta.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }

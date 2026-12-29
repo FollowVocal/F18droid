@@ -1263,9 +1263,117 @@ __attribute__((used)) static struct {
   (const void *)&dlopen,
 };
 
+// The 22G100 menu labels map mode 0 to Off, 1 to On and 2 to Auto.
+static const NSInteger liveModeOn = 1;
+static SEL liveResolvedMode, liveConfiguredGraph, liveGraphSupported;
+static void (*originalSetLiveResolvedMode)(id, SEL, NSInteger);
+static void (*originalSetLiveConfiguredGraph)(id, SEL, id);
+static void (*originalLiveDidAppear)(id, SEL, BOOL);
+static void (*originalLiveWillDisappear)(id, SEL, BOOL);
+static __unsafe_unretained id liveVisibleController;
+static BOOL liveApplicationActive = YES;
+static BOOL liveRequested;
+static dispatch_queue_t liveStateQueue;
+static int liveStateFd = -1; // owned by liveStateQueue
+
+static void publishLiveState(void) {
+  BOOL on = liveVisibleController && liveApplicationActive && liveRequested;
+  dispatch_async(liveStateQueue, ^{
+    if (!on) {
+      if (liveStateFd >= 0) close(liveStateFd);
+      liveStateFd = -1;
+      return;
+    }
+    if (liveStateFd >= 0) return;
+    int fd = open("/dev/idroid-camera-live-state", O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    uint8_t enabled = 1;
+    if (fd >= 0 && send(fd, &enabled, 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1) {
+      liveStateFd = fd;
+      cameraZoomLog("camera-live native state ON");
+    } else if (fd >= 0) {
+      close(fd);
+    }
+  });
+}
+
+static void updateLiveState(id owner) {
+  if (owner != liveVisibleController) return;
+  NSInteger mode = ((NSInteger (*)(id, SEL))objc_msgSend)(owner, liveResolvedMode);
+  id graph = ((id (*)(id, SEL))objc_msgSend)(owner, liveConfiguredGraph);
+  liveRequested = mode == liveModeOn && graph &&
+      ((BOOL (*)(id, SEL, id))objc_msgSend)(owner, liveGraphSupported, graph);
+  publishLiveState();
+}
+
+static void setLiveResolvedMode(id self, SEL cmd, NSInteger mode) {
+  originalSetLiveResolvedMode(self, cmd, mode);
+  updateLiveState(self);
+}
+
+static void setLiveConfiguredGraph(id self, SEL cmd, id graph) {
+  originalSetLiveConfiguredGraph(self, cmd, graph);
+  updateLiveState(self);
+}
+
+static void liveDidAppear(id self, SEL cmd, BOOL animated) {
+  originalLiveDidAppear(self, cmd, animated);
+  liveVisibleController = self;
+  updateLiveState(self);
+}
+
+static void liveWillDisappear(id self, SEL cmd, BOOL animated) {
+  if (self == liveVisibleController) {
+    liveVisibleController = nil;
+    liveRequested = NO;
+    publishLiveState();
+  }
+  originalLiveWillDisappear(self, cmd, animated);
+}
+
+static Method cameraMethod(Class cls, SEL sel, const char *encoding) {
+  Method method = class_getInstanceMethod(cls, sel);
+  return method && !strcmp(method_getTypeEncoding(method), encoding) ? method : NULL;
+}
+
+static void installLiveStateHooks(void) {
+  if (liveStateQueue) return;
+  Class cls = NSClassFromString(@"CAMViewfinderViewController");
+  if (!cls) return;
+  liveResolvedMode = NSSelectorFromString(@"_resolvedLivePhotoMode");
+  liveConfiguredGraph = NSSelectorFromString(@"_configuredGraphConfiguration");
+  liveGraphSupported = NSSelectorFromString(@"_isLivePhotoSupportedForGraphConfiguration:");
+  Method mode = cameraMethod(cls, NSSelectorFromString(@"_setResolvedLivePhotoMode:"), "v24@0:8q16");
+  Method graph = cameraMethod(cls, NSSelectorFromString(@"_setConfiguredGraphConfiguration:"), "v24@0:8@16");
+  Method appear = cameraMethod(cls, NSSelectorFromString(@"viewDidAppear:"), "v20@0:8B16");
+  Method disappear = cameraMethod(cls, NSSelectorFromString(@"viewWillDisappear:"), "v20@0:8B16");
+  if (!mode || !graph || !appear || !disappear ||
+      !cameraMethod(cls, liveResolvedMode, "q16@0:8") ||
+      !cameraMethod(cls, liveConfiguredGraph, "@16@0:8") ||
+      !cameraMethod(cls, liveGraphSupported, "B24@0:8@16")) return;
+  liveStateQueue = dispatch_queue_create("dev.idroid.camera-live-state", DISPATCH_QUEUE_SERIAL);
+  originalSetLiveResolvedMode = (void *)method_setImplementation(mode, (IMP)setLiveResolvedMode);
+  originalSetLiveConfiguredGraph = (void *)method_setImplementation(graph, (IMP)setLiveConfiguredGraph);
+  originalLiveDidAppear = (void *)method_setImplementation(appear, (IMP)liveDidAppear);
+  originalLiveWillDisappear = (void *)method_setImplementation(disappear, (IMP)liveWillDisappear);
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  [center addObserverForName:@"UIApplicationWillResignActiveNotification"
+                     object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+    liveApplicationActive = NO;
+    publishLiveState();
+  }];
+  [center addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+                     object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+    liveApplicationActive = YES;
+    publishLiveState();
+  }];
+  cameraZoomLog("camera-live native state hooks installed");
+}
+
 __attribute__((constructor)) static void installCameraZoom(void) {
   @autoreleasepool {
     installShutterHook();
+    installLiveStateHooks();
+    if (!liveStateQueue) dispatch_async(dispatch_get_main_queue(), ^{ installLiveStateHooks(); });
     installHardwareZoomForwarding();
     if (!hooksInstalled) {
       cameraZoomLog("camera-zoom forwarding deferred to main queue");

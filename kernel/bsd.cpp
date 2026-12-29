@@ -409,6 +409,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags, 10);
   if (!strcmp(host_path, "/dev/idroid-camera-absolute-zoom")) return open_camera_zoom(lflags, 12);
+  if (!strcmp(host_path, "/dev/idroid-camera-live-state")) {
+    if (!std::string_view(g_exe_path).ends_with("/Camera.app/Camera") ||
+        (lflags & O_ACCMODE) != O_WRONLY) return Sys::fail(d::EACCES_);
+    return open_camera_bridge(lflags, 13);
+  }
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
   if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
