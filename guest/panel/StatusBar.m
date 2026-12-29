@@ -170,7 +170,46 @@ static void *replace(Class cls, const char *name, void *with) {
   return (void *)method_setImplementation(class_getInstanceMethod(cls, sel_registerName(name)), (IMP)with);
 }
 
+
+// R118.4-6 diagnostic: Settings keyboard/screen geometry probe (injected only into Preferences).
+#import <UIKit/UIKit.h>
+#include <mach-o/dyld.h>
+static void kbdLog(NSString *line) {
+  static NSString *path = @"/private/var/mobile/Media/MediaTest2/kbdprobe.txt";
+  NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
+  if (!h) { [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil]; h = [NSFileHandle fileHandleForWritingAtPath:path]; }
+  [h seekToEndOfFile]; [h writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile];
+}
+static void kbdDumpView(UIView *v, int depth) {
+  if (!v || depth > 4) return;
+  kbdLog([NSString stringWithFormat:@"%@view %@ frame=%@ bounds=%@ hidden=%d", [@"" stringByPaddingToLength:depth*2 withString:@" " startingAtIndex:0], NSStringFromClass(v.class), NSStringFromCGRect(v.frame), NSStringFromCGRect(v.bounds), v.hidden]);
+  for (UIView *s in v.subviews) kbdDumpView(s, depth + 1);
+}
+@interface IdroidKbdProbe : NSObject
++ (void)show:(NSNotification *)n;
+@end
+@implementation IdroidKbdProbe
++ (void)show:(NSNotification *)n {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    UIScreen *sc = UIScreen.mainScreen;
+    kbdLog([NSString stringWithFormat:@"KB SHOW screen bounds=%@ nativeBounds=%@ scale=%.2f nativeScale=%.2f", NSStringFromCGRect(sc.bounds), NSStringFromCGRect(sc.nativeBounds), sc.scale, sc.nativeScale]);
+    kbdLog([NSString stringWithFormat:@"notif frame=%@", n.userInfo ? NSStringFromCGRect([n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue]) : @"none"]);
+    for (UIWindow *w in UIApplication.sharedApplication.windows)
+      kbdLog([NSString stringWithFormat:@"window %@ frame=%@ bounds=%@ level=%.1f hidden=%d root=%@", NSStringFromClass(w.class), NSStringFromCGRect(w.frame), NSStringFromCGRect(w.bounds), w.windowLevel, w.hidden, NSStringFromClass(w.rootViewController.class)]);
+    for (UIWindow *w in UIApplication.sharedApplication.windows)
+      if ([NSStringFromClass(w.class) containsString:@"Keyboard"] || [NSStringFromClass(w.class) containsString:@"Remote"] || [NSStringFromClass(w.class) containsString:@"Text"]) kbdDumpView(w, 0);
+  });
+}
+@end
+static void installKbdProbe(void) {
+  char buf[4096]; uint32_t sz = sizeof buf;
+  if (_NSGetExecutablePath(buf, &sz) != 0 || strcmp(buf, "/Applications/Preferences.app/Preferences") != 0) return;
+  UIScreen *sc = UIScreen.mainScreen;
+  kbdLog([NSString stringWithFormat:@"PROBE start path=%s screen bounds=%@ nativeBounds=%@ scale=%.2f nativeScale=%.2f", buf, NSStringFromCGRect(sc.bounds), NSStringFromCGRect(sc.nativeBounds), sc.scale, sc.nativeScale]);
+  [[NSNotificationCenter defaultCenter] addObserver:[IdroidKbdProbe class] selector:@selector(show:) name:UIKeyboardDidShowNotification object:nil];
+}
 __attribute__((constructor)) static void installStatusBar(void) {
+  installKbdProbe();
   Class fixed = objc_lookUpClass("STUIStatusBarVisualProvider_FixedSplit");
   split = objc_lookUpClass("STUIStatusBarVisualProvider_Split1170_Wide");
   const char *select = "visualProviderSubclassForScreen:visualProviderInfo:";
