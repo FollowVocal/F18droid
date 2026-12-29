@@ -239,8 +239,7 @@ static void installKbdProbe(void) {
   BOOL sb = strstr(buf, "SpringBoard") != NULL;
   BOOL km = strstr(buf, "KeyboardManagement") != NULL;
   if (!pref && !sb && !km) return;
-  UIScreen *sc = UIScreen.mainScreen;
-  kbdLog([NSString stringWithFormat:@"PROBE start path=%s screen bounds=%@ nativeBounds=%@ scale=%.2f nativeScale=%.2f", buf, NSStringFromCGRect(sc.bounds), NSStringFromCGRect(sc.nativeBounds), sc.scale, sc.nativeScale]);
+  kbdLog([NSString stringWithFormat:@"PROBE start path=%s", buf]);
   [[NSNotificationCenter defaultCenter] addObserver:[IdroidKbdProbe class] selector:@selector(show:) name:UIKeyboardDidShowNotification object:nil];
   if (sb || km) [NSTimer scheduledTimerWithTimeInterval:2.0 target:[IdroidKbdProbe class] selector:@selector(tick:) userInfo:nil repeats:YES];
 }
