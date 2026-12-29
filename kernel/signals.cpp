@@ -1354,6 +1354,9 @@ void probes_enable(bool on) {
   // The AVC decoder uses the existing process-local probe for registration only.
   // An explicit debugger session takes precedence. Nothing is written to firmware,
   // and the probe retires after the avc1 factory registration.
+  if (avc::requested && strstr(g_exe_path, "mediaplaybackd"))
+    logf("ikernel: avc arm check exe=%s probes_configured=%d is_service=%d abi=%d", g_exe_path,
+         probes_configured() ? 1 : 0, avc::is_service(g_exe_path) ? 1 : 0, has_decoder_abi() ? 1 : 0);
   if (avc::requested && !probes_configured() && avc::is_service(g_exe_path) && has_decoder_abi()) {
     g_decoder_registration = true;
     g_probes_on = false;
