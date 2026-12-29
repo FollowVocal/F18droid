@@ -256,7 +256,7 @@ func TestCameraUltraWide(t *testing.T) {
 
 func TestCameraPhotoZoomCapabilityOnlyOnPreparedBackStream(t *testing.T) {
 	makeDevice := func(name string) map[string]any {
-		return map[string]any{"uniqueName": name, "iDroidCamera2ZoomMax": 99.0,
+		return map[string]any{"uniqueName": name, "iDroidCamera2ZoomMax": 99.0, "iDroidCamera2LogicalZoomMin": 0.1, "iDroidCamera2OpticalTelephoto": true,
 			"MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{"Photo": map[string]any{}}}}
 	}
 	source, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{
@@ -266,7 +266,7 @@ func TestCameraPhotoZoomCapabilityOnlyOnPreparedBackStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, max := range []float64{0, 4, 20} {
-		lens := cameraLens{Width: 1920, Height: 1440, Camera2ZoomMax: max}
+		lens := cameraLens{Width: 1920, Height: 1440, Camera2ZoomMax: max, Camera2LogicalZoomMin: 0.6, Camera2OpticalTelephoto: true}
 		out, err := configureCameraProfile(source, map[string]cameraLens{
 			"Back Camera": lens, "Front Camera": lens, ultraWideCamera: lens,
 		}, false)
@@ -280,6 +280,12 @@ func TestCameraPhotoZoomCapabilityOnlyOnPreparedBackStream(t *testing.T) {
 		for _, device := range got.AVCaptureDevices {
 			value, present := device["iDroidCamera2ZoomMax"]
 			want := max >= 5 && device["uniqueName"] == "Back Camera"
+			isBack := device["uniqueName"] == "Back Camera"
+			_, wide := device["iDroidCamera2LogicalZoomMin"]
+			_, tele := device["iDroidCamera2OpticalTelephoto"]
+			if wide != isBack || (wide && device["iDroidCamera2LogicalZoomMin"] != 0.6) || tele != want {
+				t.Fatalf("max=%g device=%v has invalid lens capabilities", max, device)
+			}
 			if present != want || want && value != max {
 				t.Fatalf("max=%g device=%v has stale or invalid photo cap %v", max, device["uniqueName"], value)
 			}

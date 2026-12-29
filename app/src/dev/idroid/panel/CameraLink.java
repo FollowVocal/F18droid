@@ -916,19 +916,29 @@ final class CameraLink implements Closeable {
     }
 
     static JSONObject capabilities(Context context) throws CameraAccessException, JSONException {
-        // D93: the Android logical back camera exposes 0.6x CONTROL_ZOOM_RATIO, but the Guest
-        // Camera app switches to the separate "Back Ultra Wide Camera" stream (mode 6) and
-        // stalls with a frozen preview; the Host never receives the new preview connection.
-        // Do not advertise that device in the Guest capture profile until the switch path is
-        // fixed. This keeps the 0.5x button from entering a permanently wedged state.
-        // D93 uses the logical back camera's sub-1x CONTROL_ZOOM_RATIO (0.6..20.0)
-        // instead of a separate Back Ultra Wide Camera stream, which wedges when the
-        // Guest closes the old preview and does not open mode 6. Keep the separate
-        // ultra-wide device out of the profile so the Guest Camera UI drives 0.5x via
-        // videoZoomFactor; CameraZoom forwards <1x to the logical camera below.
-        // Keep the .5 entry visible on D93 while the logical zoom path is validated.
-        boolean noUltraWide = Device.current(context) == Device.IPHONE16PRO;
-        return capabilities(context, noUltraWide);
+        return capabilities(context, Device.current(context) == Device.IPHONE16PRO);
+    }
+
+    private static double horizontalLensScale(CameraCharacteristics info) {
+        float[] lengths = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        SizeF sensor = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        if (lengths == null || lengths.length == 0 || sensor == null) return 0;
+        double width = Math.max(sensor.getWidth(), sensor.getHeight());
+        return width > 0 ? lengths[0] / width : 0;
+    }
+
+    private static boolean hasOpticalTelephoto(CameraManager manager, CameraCharacteristics logical) {
+        double main = horizontalLensScale(logical);
+        if (!(main > 0)) return false;
+        for (String id : logical.getPhysicalCameraIds()) {
+            try {
+                double scale = horizontalLensScale(manager.getCameraCharacteristics(id));
+                if (scale >= main * 3.5) return true;
+            } catch (CameraAccessException | IllegalArgumentException e) {
+                diag("camera-source cannot read physical lens geometry");
+            }
+        }
+        return false;
     }
 
     static JSONObject capabilities(Context context, boolean noUltraWide) throws CameraAccessException, JSONException {
@@ -939,10 +949,20 @@ final class CameraLink implements Closeable {
         if (cameras.front != null) lenses.put("Front Camera", lens(cameras.front));
         if (cameras.back != null) {
             JSONObject back = lens(cameras.back);
-            if (Device.current(context) == Device.IPHONE16PRO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                android.util.Range<Float> bounds = cameras.back.info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-                if (bounds != null && CameraSelection.validZoomRange(bounds.getLower(), bounds.getUpper()))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                CameraCharacteristics info = cameras.back.info;
+                Range<Float> bounds = info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if (bounds != null && CameraSelection.validZoomRange(bounds.getLower(), bounds.getUpper())) {
                     back.put("Camera2ZoomMax", bounds.getUpper());
+                    if (info.getPhysicalCameraIds().size() >= 2 && bounds.getLower() <= 0.75f) {
+                        back.put("Camera2LogicalZoomMin", bounds.getLower());
+                        // Use a single logical preview instead of reconnecting a second
+                        // scaler graph to select the Android ultra-wide lens.
+                        noUltraWide = true;
+                    }
+                    if (Device.current(context) == Device.IPHONE16PRO && bounds.getUpper() >= 5f
+                            && hasOpticalTelephoto(manager, info)) back.put("Camera2OpticalTelephoto", true);
+                }
             }
             lenses.put("Back Camera", back);
         }

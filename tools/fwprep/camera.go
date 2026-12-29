@@ -15,6 +15,8 @@ import (
 
 type cameraLens struct {
 	Camera2ZoomMax                      float64 `json:"Camera2ZoomMax"`
+	Camera2LogicalZoomMin               float64 `json:"Camera2LogicalZoomMin"`
+	Camera2OpticalTelephoto             bool    `json:"Camera2OpticalTelephoto"`
 	Width, Height                       int
 	PixelSize, FocalLength, LensFNumber *float64
 	HasAutoFocus                        *bool
@@ -298,6 +300,16 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			device["iDroidCamera2ZoomMax"] = lens.Camera2ZoomMax
 		} else {
 			delete(device, "iDroidCamera2ZoomMax")
+		}
+		delete(device, "iDroidCamera2LogicalZoomMin")
+		delete(device, "iDroidCamera2OpticalTelephoto")
+		if name == "Back Camera" {
+			if lens.Camera2LogicalZoomMin > 0 && lens.Camera2LogicalZoomMin <= 0.75 {
+				device["iDroidCamera2LogicalZoomMin"] = lens.Camera2LogicalZoomMin
+			}
+			if lens.Camera2OpticalTelephoto && lens.Camera2ZoomMax >= 5 {
+				device["iDroidCamera2OpticalTelephoto"] = true
+			}
 		}
 		kind := cameraLensKinds[name]
 		device["iDroidStream"] = kind.stream

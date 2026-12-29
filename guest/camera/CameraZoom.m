@@ -1369,6 +1369,99 @@ static void installLiveStateHooks(void) {
   cameraZoomLog("camera-live native state hooks installed");
 }
 
+static BOOL nativeWidePoint, nativeTelePoint;
+static char nativePhotoControlKey;
+static BOOL (*originalContinuousPhotoZoom)(id, SEL, NSInteger, NSInteger, NSInteger,
+                                           NSInteger, NSArray **, NSArray **);
+static void (*originalConfigureZoomControl)(id, SEL, id, BOOL);
+static double (*originalMinAvailableZoom)(id, SEL);
+static SEL nativeGraphMode, nativeGraphDevice, nativeZoomControl;
+
+static BOOL usesLogicalPhotoZoom(NSInteger mode, NSInteger device) {
+  // CameraUI 22G100: ordinary photo (0) on the standard rear device (0).
+  return mode == 0 && device == 0 && (nativeWidePoint || nativeTelePoint);
+}
+
+static void insertZoomPoint(NSMutableArray *factors, NSMutableArray *display, double value) {
+  NSUInteger i = 0;
+  for (NSNumber *factor in display) {
+    if (fabs(factor.doubleValue - value) < 0.001) return;
+    if (factor.doubleValue > value) break;
+    ++i;
+  }
+  [factors insertObject:@(value) atIndex:i];
+  [display insertObject:@(value) atIndex:i];
+}
+
+static BOOL continuousPhotoZoom(id self, SEL cmd, NSInteger mode, NSInteger device,
+                                NSInteger video, NSInteger stabilization,
+                                NSArray **factors, NSArray **display) {
+  BOOL continuous = originalContinuousPhotoZoom(self, cmd, mode, device, video, stabilization,
+                                                 factors, display);
+  if (!usesLogicalPhotoZoom(mode, device) || !continuous || !factors || !display ||
+      (*factors).count == 0 || (*factors).count != (*display).count) return continuous;
+  NSUInteger wide = [*display indexOfObject:@1];
+  if (wide == NSNotFound || fabs([(*factors)[wide] doubleValue] - 1.0) > 0.001) return continuous;
+  NSMutableArray *internal = [[*factors mutableCopy] autorelease];
+  NSMutableArray *labels = [[*display mutableCopy] autorelease];
+  if (nativeWidePoint) insertZoomPoint(internal, labels, 0.5);
+  if (nativeTelePoint && [[labels lastObject] doubleValue] >= 5.0)
+    insertZoomPoint(internal, labels, 5.0);
+  *factors = internal;
+  *display = labels;
+  cameraZoomLog("native photo zoom factors=%s", labels.description.UTF8String);
+  return YES;
+}
+
+static void configureLogicalPhotoZoom(id self, SEL cmd, id graph, BOOL animated) {
+  id control = ((id (*)(id, SEL))objc_msgSend)(self, nativeZoomControl);
+  BOOL logical = graph && usesLogicalPhotoZoom(
+      ((NSInteger (*)(id, SEL))objc_msgSend)(graph, nativeGraphMode),
+      ((NSInteger (*)(id, SEL))objc_msgSend)(graph, nativeGraphDevice));
+  if (control) objc_setAssociatedObject(control, &nativePhotoControlKey, logical ? @YES : nil,
+                                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  originalConfigureZoomControl(self, cmd, graph, animated);
+}
+
+static double minimumLogicalPhotoZoom(id self, SEL cmd) {
+  double minimum = originalMinAvailableZoom(self, cmd);
+  return nativeWidePoint && objc_getAssociatedObject(self, &nativePhotoControlKey)
+      ? fmin(minimum > 0 ? minimum : 1.0, 0.5) : minimum;
+}
+
+static void installLogicalPhotoZoom(NSArray *devices) {
+  if (originalContinuousPhotoZoom) return;
+  for (NSDictionary *device in devices) {
+    if (![device[@"uniqueName"] isEqual:@"Back Camera"] || ![device[@"iDroidStream"] isEqual:@5]) continue;
+    double minimum = [device[@"iDroidCamera2LogicalZoomMin"] doubleValue];
+    nativeWidePoint = isfinite(minimum) && minimum > 0 && minimum <= 0.75;
+    nativeTelePoint = [device[@"iDroidCamera2OpticalTelephoto"] boolValue];
+    break;
+  }
+  if (!nativeWidePoint && !nativeTelePoint) return;
+  Class utilities = NSClassFromString(@"CAMZoomControlUtilities");
+  Class viewfinder = NSClassFromString(@"CAMViewfinderViewController");
+  Class graph = NSClassFromString(@"CAMCaptureGraphConfiguration");
+  Class control = NSClassFromString(@"CAMZoomControl");
+  if (!utilities || !viewfinder || !graph || !control) return;
+  nativeGraphMode = NSSelectorFromString(@"mode");
+  nativeGraphDevice = NSSelectorFromString(@"device");
+  nativeZoomControl = NSSelectorFromString(@"_zoomControl");
+  SEL continuousSelector = NSSelectorFromString(
+      @"shouldApplyContinuousZoomForMode:device:videoConfiguration:videoStabilizationStrength:zoomFactors:displayZoomFactors:");
+  Method continuous = cameraMethod(object_getClass(utilities), continuousSelector, "B64@0:8q16q24q32q40^@48^@56");
+  Method configure = cameraMethod(viewfinder, NSSelectorFromString(
+      @"_configureZoomControlForGraphConfiguration:animated:"), "v28@0:8@16B24");
+  Method min = cameraMethod(control, NSSelectorFromString(@"minAvailableZoomFactor"), "d16@0:8");
+  if (!continuous || !configure || !min || !cameraMethod(viewfinder, nativeZoomControl, "@16@0:8") ||
+      !cameraMethod(graph, nativeGraphMode, "q16@0:8") ||
+      !cameraMethod(graph, nativeGraphDevice, "q16@0:8")) return;
+  originalContinuousPhotoZoom = (void *)method_setImplementation(continuous, (IMP)continuousPhotoZoom);
+  originalConfigureZoomControl = (void *)method_setImplementation(configure, (IMP)configureLogicalPhotoZoom);
+  originalMinAvailableZoom = (void *)method_setImplementation(min, (IMP)minimumLogicalPhotoZoom);
+  cameraZoomLog("native logical photo zoom installed wide=%d tele=%d", nativeWidePoint, nativeTelePoint);
+}
+
 __attribute__((constructor)) static void installCameraZoom(void) {
   @autoreleasepool {
     installShutterHook();
@@ -1390,6 +1483,7 @@ __attribute__((constructor)) static void installCameraZoom(void) {
         @"/System/Library/PrivateFrameworks/CMCapture.framework/D93/AVCaptureSession.plist"];
     if (profile93) {
       installBackPhotoZoomLimit(capabilities, profile93[@"AVCaptureDevices"]);
+      installLogicalPhotoZoom(profile93[@"AVCaptureDevices"]);
       if (method && !strcmp(method_getTypeEncoding(method), "d24@0:8q16")) {
         originalFactor = (void *)method_setImplementation(method, (IMP)probeWideFactor);
         cameraZoomLog("superWideToWide probe installed D93 devices=%lu",
@@ -1397,10 +1491,11 @@ __attribute__((constructor)) static void installCameraZoom(void) {
       }
       return;
     }
-    if (!method || strcmp(method_getTypeEncoding(method), "d24@0:8q16")) return;
     NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
         @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
-    if (!separateWideStream(profile[@"AVCaptureDevices"])) return;
+    installLogicalPhotoZoom(profile[@"AVCaptureDevices"]);
+    if (!method || strcmp(method_getTypeEncoding(method), "d24@0:8q16") ||
+        !separateWideStream(profile[@"AVCaptureDevices"])) return;
     originalFactor = (void *)method_setImplementation(method, (IMP)wideFactor);
   }
 }
