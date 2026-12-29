@@ -174,6 +174,50 @@ enum Device {
                 power != null && power.isPowerSaveMode(), sides[0], sides[1]);
     }
 
+    /**
+     * The Android camera cutout of the current panel as the Guest sees it, for SpringBoard's
+     * status bar / Dynamic Island (upstream 6e6ef80). Only D93 has a Dynamic Island identity;
+     * D27 keeps its notch layout and is never given IDROID_CAMERA_HOLE.
+     */
+    @SuppressWarnings("deprecation")
+    static String cameraHole(Context c, PhoneDisplay display) {
+        if (c == null || display == null) return null;
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 29) return null;
+            android.hardware.display.DisplayManager dm =
+                    c.getSystemService(android.hardware.display.DisplayManager.class);
+            android.view.Display d = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            if (d == null) return null;
+            android.view.DisplayCutout cutout = d.getCutout();
+            if (cutout == null) return null;
+            android.graphics.RectF hole = new android.graphics.RectF();
+            android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
+            if (outline != null) outline.computeBounds(hole, true);
+            if (hole.isEmpty() && cutout.getBoundingRects() != null && cutout.getBoundingRects().size() == 1) {
+                hole.set(cutout.getBoundingRects().get(0));
+            }
+            if (hole.isEmpty()) return null;
+            android.graphics.Point real = new android.graphics.Point();
+            d.getRealSize(real);
+            int width = display.width, height = display.height;
+            if (width < Math.min(real.x, real.y)
+                    && c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                            .getBoolean(PhoneDisplay.PIXEL_PERFECT, false)) return null;
+            int navigation = navigationRoom(c);
+            return PhoneDisplay.cameraHole(width, height, display.scale, navigation, d.getRotation(),
+                    real.x, real.y, hole.left, hole.top, hole.right, hole.bottom);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Persistent Android navigation bar room at the bottom, from the last real window insets. */
+    private static int navigationRoom(Context c) {
+        if (android.os.Build.VERSION.SDK_INT < 30) return 0;
+        if (!c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) return 0;
+        return Math.max(0, cachedNavigationInsets()[2]);
+    }
+
     /** What is downloaded, in all. */
     long downloadTotal() {
         long n = 0;

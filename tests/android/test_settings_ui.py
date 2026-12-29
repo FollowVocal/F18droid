@@ -562,7 +562,7 @@ class SettingsUiTest(unittest.TestCase):
         self.assertIn("display_profile_for_model", ident)
         self.assertIn("dp->allowed_points[i]", ident)
         prof = (ROOT / "kernel/device_profile.cpp").read_text(encoding="utf-8")
-        self.assertRegex(prof, r"kD27Display = \{[^}]*320, 346, 390, 406, 460, 520")
+        self.assertRegex(prof, r"kD27Display = \{[^}]*320, 346, 360, 390, 406, 460, 520")
         self.assertRegex(prof, r"kD93Display = \{[^}]*402,[^}]*1206,[^}]*2622")
         self.assertIn("default_points=*/402", prof)
         for folder in ("values", "values-zh", "values-b+zh+Hant"):

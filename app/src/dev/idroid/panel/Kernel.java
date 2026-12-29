@@ -269,7 +269,15 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder builder = new ProcessBuilder(cmd);
+            // D93 SpringBoard reads this to place the Dynamic Island over the Android camera
+            // hole; D27 keeps its stock notch and gets no IDROID_CAMERA_HOLE.
+            if (Device.current(c) == Device.IPHONE16PRO
+                    && (display != null || !PhoneDisplay.panel(extra))) {
+                String hole = Device.cameraHole(c, display);
+                if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);
+            }
+            process = builder
                     .directory(home)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))

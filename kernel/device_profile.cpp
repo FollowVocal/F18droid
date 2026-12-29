@@ -70,8 +70,8 @@ const CpuProfile kD93Cpu = {
 constexpr DisplayProfile kD27Display = {
     /*present=*/true,
     /*default_points=*/390,
-    {320, 346, 390, 406, 460, 520},
-    /*allowed_count=*/6,
+    {320, 346, 360, 390, 406, 460, 520},
+    /*allowed_count=*/7,
     /*native_width=*/1170,
     /*native_height=*/2532,
     /*native_ppi=*/460,
@@ -84,11 +84,12 @@ constexpr DisplayProfile kD27Display = {
 // R118-D: D93 native panel 402x874 pt = 1206x2622 px @3x, 460 ppi (fwprep writes the
 // native panel from the D93 build profile). 402 pt is added to the allowed widths;
 // 390 pt and the other upstream widths remain selectable without changing D27 defaults.
+// R118.4-6: 360 pt is an optional width on both profiles; defaults stay 390/402.
 constexpr DisplayProfile kD93Display = {
     /*present=*/true,
     /*default_points=*/402,
-    {320, 346, 390, 402, 406, 460, 520},
-    /*allowed_count=*/7,
+    {320, 346, 360, 390, 402, 406, 460, 520},
+    /*allowed_count=*/8,
     /*native_width=*/1206,
     /*native_height=*/2622,
     /*native_ppi=*/460,

@@ -57,22 +57,23 @@ static void checkDisplayD93(const device_profile::DisplayProfile& d) {
   check(d.default_points == 402, "D93 default 402 pt");
   check(d.native_width == 1206 && d.native_height == 2622 && d.native_ppi == 460, "D93 native panel");
   check(d.min_aspect_num == 874 && d.min_aspect_den == 402, "D93 native aspect 874/402");
-  bool has402 = false, has406 = false, has390 = false;
+  bool has402 = false, has406 = false, has390 = false, has360 = false;
   for (uint32_t i = 0; i < d.allowed_count; ++i) {
     has402 |= d.allowed_points[i] == 402;
     has406 |= d.allowed_points[i] == 406;
     has390 |= d.allowed_points[i] == 390;
+    has360 |= d.allowed_points[i] == 360;
   }
-  check(has402 && has406 && has390, "D93 allowed widths include 402/406/390");
-  check(d.allowed_count == 7, "D93 allowed width count");
+  check(has402 && has406 && has390 && has360, "D93 allowed widths include 360/390/402/406");
+  check(d.allowed_count == 8, "D93 allowed width count");
 }
 
 static void checkDisplayD27(const device_profile::DisplayProfile& d) {
   check(d.present, "present");
   check(d.default_points == 390, "D27 default 390 pt unchanged");
-  check(d.allowed_count == 6, "D27 width list count unchanged");
-  const uint32_t want[] = {320, 346, 390, 406, 460, 520};
-  for (uint32_t i = 0; i < 6; ++i) check(d.allowed_points[i] == want[i], "D27 width unchanged");
+  check(d.allowed_count == 7, "D27 width list includes optional 360");
+  const uint32_t want[] = {320, 346, 360, 390, 406, 460, 520};
+  for (uint32_t i = 0; i < 7; ++i) check(d.allowed_points[i] == want[i], "D27 width list");
   check(d.native_width == 1170 && d.native_height == 2532 && d.native_ppi == 460, "D27 native panel");
   check(d.min_aspect_num == 844 && d.min_aspect_den == 390, "D27 aspect unchanged");
 }
@@ -120,7 +121,7 @@ int main() {
   check(!device_profile::gpu_profile_consistent(badGpu, why, sizeof why), "unknown memory class rejected");
   device_profile::DisplayProfile badDisplay = *device_profile::display_profile_for_model("iPhone17,1");
   badDisplay.default_points = 402;
-  badDisplay.allowed_points[3] = 400;
+  badDisplay.allowed_points[4] = 400;
   check(!device_profile::display_profile_consistent(badDisplay, why, sizeof why), "default width not allowed rejected");
 
   if (failures) {

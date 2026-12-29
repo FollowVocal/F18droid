@@ -19,6 +19,16 @@ xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 \
     -dynamiclib -fno-objc-msgsend-selector-stubs -framework Foundation \
     -install_name /usr/libexec/idroid-camera-zoom.dylib guest/camera/CameraZoom.m -o "$zoom"
 codesign -fs - "$zoom"
+
+# Panel hooks for SpringBoard: status bar / Dynamic Island aligned to the Android camera
+# hole (upstream 6e6ef80) and the Home Screen/App Library layout for non-iPhone widths.
+sbar=build/camera/idroid-status-bar.dylib
+xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall \
+    -dynamiclib -Wl,-not_for_dyld_shared_cache -fno-objc-msgsend-selector-stubs \
+    -framework Foundation \
+    -install_name /usr/libexec/idroid-status-bar.dylib \
+    guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m -o "$sbar"
+codesign -fs - "$sbar"
 # The preload copy packaged as assets/daemons/idroid-h13isp.dylib is the same provider.
 cp "$out" build/camera/idroid-h13isp.dylib
 

@@ -165,7 +165,7 @@ def ensure_guest_camera(env: dict, logs_dir: Path) -> None:
     log("building guest camera provider from current source")
     run(["sh", "scripts/build-camera.sh"], env=env, log_path=logs_dir / "build-camera.log")
     for rel in ("build/camera/H13ISP.mediacapture", "build/camera/idroid-h13isp.dylib",
-                "build/camera/idroid-camera-zoom.dylib"):
+                "build/camera/idroid-camera-zoom.dylib", "build/camera/idroid-status-bar.dylib"):
         if not (REPO / rel).is_file():
             raise SystemExit(f"build-camera.sh did not produce {rel}")
 
@@ -270,6 +270,7 @@ def verify_apk(out: Path, *, bt: Path, code: int, vn: str, logs_dir: Path,
             "assets/daemons/idroid-installd", "assets/daemons/idroid-dns",
             "assets/daemons/idroid-photoimportd",
             "assets/daemons/idroid-camera-zoom.dylib", "assets/daemons/idroid-h13isp.dylib",
+            "assets/daemons/idroid-status-bar.dylib",
             "assets/share/Payload/Install.app/Install",
         }
         missing = sorted(required - names)
@@ -325,7 +326,8 @@ def classify_origin(path: str, prebuilt_by_apk: dict) -> str:
     if path == "assets/LICENSE":
         return "repo-license"
     if path in ("assets/camera/H13ISP.mediacapture", "assets/daemons/idroid-h13isp.dylib",
-                "assets/daemons/idroid-camera-zoom.dylib", "assets/airplay/H264H7.videoencoder"):
+                "assets/daemons/idroid-camera-zoom.dylib", "assets/daemons/idroid-status-bar.dylib",
+                "assets/airplay/H264H7.videoencoder"):
         return "rebuilt-camera-current-source"
     return "unknown"
 

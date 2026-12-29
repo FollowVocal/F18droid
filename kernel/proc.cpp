@@ -251,7 +251,7 @@ bool only_matches(const char* gpath) {
 // The strings added to a program's environment, into `out` (room for 23): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
-constexpr int kGuestEnvCapacity = 23;
+constexpr int kGuestEnvCapacity = 24;
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
   auto add = [&](const char* value) {
@@ -288,6 +288,20 @@ int guest_env(const char* gpath, const char** out) {
       break;
     }
   if (!dyldSet && identity::phone()) {
+    // D93 SpringBoard gets the status bar / Dynamic Island hook aligned with the Android
+    // camera hole (upstream 6e6ef80). D27 keeps its stock notch layout, so it is not injected.
+    if (std::string_view(identity::get().machine) == "iPhone17,1" &&
+        std::string_view(gpath) == "/System/Library/CoreServices/SpringBoard.app/SpringBoard") {
+      char host[path::kMax];
+      if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
+        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
+        static const char* const hole = getenv("IDROID_CAMERA_HOLE");
+        if (hole && *hole) {
+          static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + hole;
+          add(variable.c_str());
+        }
+      }
+    }
     if (std::string_view(gpath) == "/usr/libexec/cameracaptured") {
       char host[path::kMax];
       if (path::resolve("/usr/libexec/idroid-h13isp.dylib", true, host) == 0 && access(host, R_OK) == 0)

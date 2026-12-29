@@ -10,7 +10,7 @@ final class PhoneDisplay {
     static final int DEFAULT_WIDTH = 390;
     // The widths offered by the app and accepted by kernel/identity.cpp. #1896 adds 406 pt:
     // at 3x it is 1218 pixels wide, close to the native width of several tall Android panels.
-    static final int[] WIDTHS = {320, 346, 390, 406, 460, 520};
+    static final int[] WIDTHS = {320, 346, 360, 390, 406, 460, 520};
 
     /**
      * Hardware-profile-driven display limits. Every accepted points width, the default
@@ -49,7 +49,7 @@ final class PhoneDisplay {
     static final Profile D27 = new Profile("iPhone14,7", DEFAULT_WIDTH, WIDTHS,
             1170, 2532, 460, 844, 390, 21, 9);
     static final Profile D93 = new Profile("iPhone17,1", 402,
-            new int[]{320, 346, 390, 402, 406, 460, 520},
+            new int[]{320, 346, 360, 390, 402, 406, 460, 520},
             1206, 2622, 460, 874, 402, 21, 9);
 
     static Profile profileForModel(String productType) {
@@ -112,6 +112,43 @@ final class PhoneDisplay {
         return new int[]{Math.min(w, h), Math.max(w, h)};
     }
 
+
+    /**
+     * The camera hole in the middle of the panel's top edge as "centre,width,height" in the
+     * guest's points, the centre from the top; or null when there is none, or a picture of this
+     * shape cannot align with it. The panel content is fitted and centred in the area above the
+     * persistent navigation bar (PanelView), so a small centred letterbox (D93 402 pt: ~4.7 pt
+     * top and bottom) is accounted for rather than rejected: the hole's circular end is clamped
+     * to the visible frame. Pillarboxed tablets/foldables and oversized bars stay stock.
+     */
+    static String cameraHole(int width, int height, int scale, int navigation, int turns,
+            int panelWidth, int panelHeight, float left, float top, float right, float bottom) {
+        if (turns > 0) {
+            return cameraHole(width, height, scale, navigation, turns - 1, panelHeight, panelWidth,
+                    panelHeight - bottom, left, panelHeight - top, right);
+        }
+        if (width <= 0 || height <= 0 || scale <= 0 || panelWidth <= 0 || panelHeight <= panelWidth) return null;
+        int area = panelHeight - navigation;
+        if (area <= 0) return null;
+        float ratio = Math.min((float) panelWidth / width, (float) area / height);
+        float point = scale * ratio;
+        float frameW = width * ratio, frameH = height * ratio;
+        if (frameH > area + 0.01f || panelWidth - frameW > 2 * point) return null;
+        // F18 panels are taller than the matching iPhone aspect; allow the centred black seam
+        // seen on D93 at its native 402 pt (29 px total, 4.7 pt each side) and 360 pt, while
+        // still refusing a picture that stops well short of the panel.
+        if (area - frameH > 12 * point) return null;
+        float offX = Math.max(0, (panelWidth - frameW) / 2), offY = Math.max(0, (area - frameH) / 2);
+        left -= offX; right -= offX; top -= offY; bottom -= offY;
+        float across = right - left;
+        if (top <= 0) top = Math.max(0, bottom - across);
+        if (across <= 0 || across > panelWidth * 0.3f || bottom <= top
+                || bottom > panelHeight * 0.08f
+                || Math.abs((left + right) / 2 - panelWidth / 2f) > 2 * point) return null;
+        return String.format(java.util.Locale.ROOT, "%.2f,%.2f,%.2f",
+                (top + bottom) / 2 / point, across / point, (bottom - top) / point);
+    }
+
     String spec() { return mode() + "@" + scale; }
 
     /** Snap an initial contact at the host rim to the corresponding edge of a 1:1 frame. */
@@ -171,6 +208,11 @@ final class PhoneDisplay {
             }
         }
         return found;
+    }
+
+    /** Whether args gives the screen's size as --panel, which leaves no PhoneDisplay to know it by. */
+    static boolean panel(java.util.List<String> args) {
+        return scan(args).panel;
     }
 
     /** Whether args carries a real --phone-display option before the guest executable. */

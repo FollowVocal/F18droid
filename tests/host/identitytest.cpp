@@ -204,6 +204,10 @@ static void checkPhoneDisplay(const identity::Identity& id) {
         "390@2 geometry and scale");
   check(identity::configure_display("780x1736@2"), "390@2 tall accepted");
   check(!identity::configure_display("780x1738@2"), "390@2 bad parity rejected");
+  check(identity::configure_display("1080x2340@3"), "D27 optional 360@3 accepted");
+  check(id.panel_width == 1080 && id.panel_height == 2340 && id.panel_ppi == 425,
+        "D27 360@3 geometry/ppi");
+  check(!identity::configure_display("1080x2334@3"), "D27 360 shorter than stock rejected");
   check(!identity::configure_display("1170x2532@4"), "scale 4 rejected");
   check(!identity::configure_display("999x2532@3"), "unknown width rejected");
   check(!identity::configure_display("abc"), "malformed spec rejected");
@@ -224,6 +228,10 @@ static void checkD93(const identity::Identity& id) {
   check(identity::configure_display("804x1748@2"), "D93 402@2 native accepted");
   check(id.panel_width == 804 && id.panel_height == 1748 && identity::display_scale() == 2,
         "D93 402@2 geometry");
+  check(identity::configure_display("1080x2346@3"), "D93 optional 360@3 native aspect accepted");
+  check(id.panel_width == 1080 && id.panel_height == 2346 && id.panel_ppi == 412,
+        "D93 360@3 geometry/ppi");
+  check(!identity::configure_display("1080x2340@3"), "D93 360 below native aspect rejected");
   check(!identity::configure_display("1206x2616@3"), "D93 shorter than native aspect rejected");
   check(identity::configure_display("1206x2796@3"), "D93 taller within 21:9 accepted");
   check(!identity::configure_display("1206x2820@3"), "D93 beyond 21:9 rejected");
