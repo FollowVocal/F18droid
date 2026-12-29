@@ -287,13 +287,6 @@ int guest_env(const char* gpath, const char** out) {
       dyldSet = true;
       break;
     }
-  if (std::string_view(gpath) == "/System/Library/CoreServices/SpringBoard.app/SpringBoard") {
-    char host[path::kMax];
-    const char* h = getenv("IDROID_CAMERA_HOLE");
-    logf("ikernel: status-bar check machine=%s phone=%d dyld=%d hole=%s resolve=%d", identity::get().machine,
-         identity::phone() ? 1 : 0, dyldSet ? 1 : 0, h ? h : "(null)",
-         path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host));
-  }
   if (!dyldSet && identity::phone()) {
     // D93 SpringBoard gets the status bar / Dynamic Island hook aligned with the Android
     // camera hole (upstream 6e6ef80). D27 keeps its stock notch layout, so it is not injected.

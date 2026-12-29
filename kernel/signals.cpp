@@ -1026,9 +1026,6 @@ bool probe_hit(ucontext_t* uc) {
   // created.  R117.6 uses the 22G100 target whose factory pointer is captured here.
   if (g_decoder_registration && avc::active.registration &&
       m.pc == avc::active.registration) {
-    logf("ikernel: AVC registration hit exe=%s x0=%#llx x2=%#llx expected_factory=%#llx",
-         g_exe_path, (unsigned long long)m.regs[0], (unsigned long long)m.regs[2],
-         (unsigned long long)avc::active.factory);
     if ((avc::requested & avc::kAvc) && !(avc::registered.load(std::memory_order_acquire) & avc::kAvc) &&
         m.regs[0] == 0x61766331 &&
         (!avc::active.factory || m.regs[2] == avc::active.factory)) {
@@ -1357,9 +1354,6 @@ void probes_enable(bool on) {
   // The AVC decoder uses the existing process-local probe for registration only.
   // An explicit debugger session takes precedence. Nothing is written to firmware,
   // and the probe retires after the avc1 factory registration.
-  if (avc::requested && strstr(g_exe_path, "mediaplaybackd"))
-    logf("ikernel: avc arm check exe=%s probes_configured=%d is_service=%d abi=%d", g_exe_path,
-         probes_configured() ? 1 : 0, avc::is_service(g_exe_path) ? 1 : 0, has_decoder_abi() ? 1 : 0);
   if (avc::requested && !probes_configured() && avc::is_service(g_exe_path) && has_decoder_abi()) {
     g_decoder_registration = true;
     g_probes_on = false;

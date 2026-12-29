@@ -209,20 +209,24 @@ __attribute__((constructor)) static void installStatusBar(void) {
   }
   Class metrics = objc_lookUpClass("SBUISystemApertureLayoutMetrics");
   fprintf(stderr, "[idroid-status-bar] core installed line=%.2f hole=%.2fx%.2f island=%p shape=%p metrics=%p\n", line, holeWidth, holeHeight, (void *)island, (void *)shape, (void *)metrics);
-  if (!metrics || !returns(metrics, "sensorRegionSize", "{CGSize=dd}16@0:8") ||
-      !returns(metrics, "minimumScreenEdgeInsets", "{NSDirectionalEdgeInsets=dddd}16@0:8") ||
-      !returns(metrics, "_deviceNativeScreenSizeInPoints", "{CGSize=dd}16@0:8") ||
-      !returns(metrics, "_deviceMainScreenScale", "d16@0:8")) return;
+  const bool m1 = metrics && returns(metrics, "sensorRegionSize", "{CGSize=dd}16@0:8");
+  const bool m2 = metrics && returns(metrics, "minimumScreenEdgeInsets", "{NSDirectionalEdgeInsets=dddd}16@0:8");
+  const bool m3 = metrics && returns(metrics, "_deviceNativeScreenSizeInPoints", "{CGSize=dd}16@0:8");
+  const bool m4 = metrics && returns(metrics, "_deviceMainScreenScale", "d16@0:8");
   Class controller = objc_lookUpClass("SBSystemApertureViewController");
-  if (!controller || !returns(controller, "_currentFirstElement", "@16@0:8") ||
-      !returns(controller, "_frameForSensorRegionInBounds:",
-               "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16")) return;
+  const bool k1 = controller && returns(controller, "_currentFirstElement", "@16@0:8");
+  const bool k2 = controller && returns(controller, "_frameForSensorRegionInBounds:",
+      "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16");
+  Class side = objc_lookUpClass("_SAUIProvidedViewContainerView"), element = objc_lookUpClass("SAUIElementView");
+  const bool s1 = side && returns(side, "layoutSubviews", "v16@0:8");
+  const bool s2 = side && returns(side, "elementView", "@16@0:8");
+  const bool s3 = element && returns(element, "customTransformView", "@16@0:8");
+  fprintf(stderr, "[idroid-status-bar] checks metrics=%p/%d%d%d%d ctrl=%p/%d%d side=%p/%d%d element=%p/%d\n",
+          (void *)metrics, m1, m2, m3, m4, (void *)controller, k1, k2, (void *)side, s1, s2, (void *)element, s3);
+  if (!(m1 && m2 && m3 && m4 && k1 && k2)) return;
   originalFrame = replace(controller, "_frameForSensorRegionInBounds:", sensorFrame);
   originalSensors = replace(metrics, "sensorRegionSize", sensors);
   originalInsets = replace(metrics, "minimumScreenEdgeInsets", insets);
-  Class side = objc_lookUpClass("_SAUIProvidedViewContainerView"), element = objc_lookUpClass("SAUIElementView");
-  if (side && element && returns(side, "layoutSubviews", "v16@0:8") && returns(side, "elementView", "@16@0:8") &&
-      returns(element, "customTransformView", "@16@0:8"))
-    originalContent = replace(side, "layoutSubviews", content);
+  if (s1 && s2 && s3) originalContent = replace(side, "layoutSubviews", content);
   fprintf(stderr, "[idroid-status-bar] aperture side=%p element=%p content=%p controller=%p\n", (void *)side, (void *)element, (void *)originalContent, (void *)controller);
 }
