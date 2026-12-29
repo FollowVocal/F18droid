@@ -4,7 +4,10 @@ package dev.idroid.panel;
 
 /** A tap region relative to the active array's top left. */
 final class CameraMetering {
-    static final int CLEAR_POINT = 2;
+    // F18 already uses byte 2 for StillAck and 3-6 for flash/scene/FPS.
+    static final int CLEAR_POINT = 7;
+
+    static boolean isBias(int command) { return command >= 66 && command <= 126; }
 
     // Lives with the socket client across Camera2 session restarts.
     static final class Point {

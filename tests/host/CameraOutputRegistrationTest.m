@@ -315,6 +315,31 @@ static void error_tests(void) {
   puts("ErrorRepeatedStartStopTest: PASS");
 }
 
+// Exercise production metering serialization on a real local stream socket.
+static void metering_commands(void) {
+  reset_state("/dev/null");
+  int sockets[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+  start_controls(&state, sockets[0]);
+  assert(set(stream, CFSTR("ExposureBias"), (CFTypeRef)@1024) == 0);
+  unsigned char bytes[5];
+  assert(recv(sockets[1], bytes, 1, MSG_DONTWAIT) == 1 && bytes[0] == 108);
+  NSDictionary *point = @{@"hStart": @0, @"vStart": @0, @"width": @10, @"height": @10};
+  assert(set(stream, CFSTR("AFWindowParams"), (CFTypeRef)@[point]) == 0);
+  assert(recv(sockets[1], bytes, sizeof(bytes), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+  preview_crop(&state, 1920, 1080);
+  assert(recv(sockets[1], bytes, sizeof(bytes), MSG_DONTWAIT) == sizeof(bytes));
+  const unsigned char wanted[] = {128, 7, 128, 4, 56};
+  assert(memcmp(bytes, wanted, sizeof(bytes)) == 0);
+  assert(set(stream, CFSTR("AFWindowParams"), NULL) == 0);
+  assert(recv(sockets[1], bytes, 1, MSG_DONTWAIT) == 1 && bytes[0] == 7);
+  assert(set(stream, CFSTR("ExposureBias"), NULL) == 0);
+  assert(recv(sockets[1], bytes, 1, MSG_DONTWAIT) == 1 && bytes[0] == 96);
+  stop_stream(stream);
+  close(sockets[1]);
+  puts("CameraMeteringWireTest: PASS");
+}
+
 int main(void) {
   @autoreleasepool {
     if (!freopen(log_path, "w", stderr)) { perror("freopen"); return 2; }
@@ -324,6 +349,7 @@ int main(void) {
     lifecycle_restart_test();
     output_release_test();
     error_tests();
+    metering_commands();
     puts("CameraOutputRegistrationTest: PASS");
   }
   return 0;

@@ -7,6 +7,10 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.hardware.camera2.params.MeteringRectangle;
+import android.util.Range;
+import android.util.Rational;
 import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.display.DisplayManager;
@@ -80,6 +84,10 @@ final class CameraLink implements Closeable {
         final boolean wide;
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
+        final CameraMetering.Point meteringPoint = new CameraMetering.Point();
+        int exposureBias;
+        boolean focusScanning;
+        int sensorToGuestRotation;
         // Camera handler only. Shutters deferred during an AF scan survive pause/resume.
         // Each entry is the Guest flash command (CameraFlash.CMD_STILL_FLASH_*).
         final ArrayDeque<Integer> pendingStillShots = new ArrayDeque<>();
@@ -489,6 +497,15 @@ final class CameraLink implements Closeable {
                 } else if (tag == CameraFlash.CMD_ENABLE_SCENE_META) {
                     active.sceneMetaEnabled = true;
                     handler.post(() -> { if (activeClient == active) lastSentSceneMeta = null; });
+                } else if (tag >= 128) {
+                    byte[] crop = new byte[4];
+                    if (!readFully(in, crop)) break;
+                    ByteBuffer bounds = ByteBuffer.wrap(crop).order(ByteOrder.BIG_ENDIAN);
+                    int width = Short.toUnsignedInt(bounds.getShort());
+                    int height = Short.toUnsignedInt(bounds.getShort());
+                    handler.post(() -> meter(active, tag, width, height));
+                } else if (tag == CameraMetering.CLEAR_POINT || CameraMetering.isBias(tag)) {
+                    handler.post(() -> meter(active, tag, 0, 0));
                 } else if (tag == StillAck.TAG) {
                     byte[] lenBytes = new byte[4];
                     if (!readFully(in, lenBytes)) break;
@@ -620,6 +637,7 @@ final class CameraLink implements Closeable {
                         }
                         diag("camera-preview CameraDevice.onOpened id=" + device.getId());
                         camera = device;
+                        client.sensorToGuestRotation = degrees;
                         cameraInfo = info;
                         activeSource = source;
                         Float minFocus = info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
@@ -1118,7 +1136,8 @@ final class CameraLink implements Closeable {
         CameraSelection.ZoomRequest requested = pendingGuestZoom;
         Client client = activeClient;
         if (requested == null || closed || paused || session == null || camera == null
-                || reader == null || client == null || client != current || client.front) return;
+                || reader == null || client == null || client != current || client.front
+                || activeFlashCaptureMode != 0) return;
         Float target = resolveZoom(cameraInfo, baseZoomRatio, requested);
         if (target == null) {
             diag("camera-zoom apply skipped requested=" + requested.ratio + " reason=no-zoom-range");
@@ -1165,6 +1184,103 @@ final class CameraLink implements Closeable {
         }
     }
 
+    private void meter(Client client, int command, int cropWidth, int cropHeight) {
+        if (current != client) return;
+        boolean clear = command == CameraMetering.CLEAR_POINT;
+        if (clear || command >= 128) {
+            if (!clear && (cropWidth == 0 || cropHeight == 0)) return;
+            client.meteringPoint.update(command, cropWidth, cropHeight);
+        } else {
+            client.exposureBias = command;
+        }
+        // Keep the new values for the next preview request, without replacing the flash precapture.
+        if (activeClient != client || session == null || reader == null || activeFlashCaptureMode != 0) return;
+        try {
+            if (clear && client.focusScanning) {
+                handler.removeCallbacks(releaseFocus);
+                releaseFocus.run();
+            } else {
+                repeatMeteredPreview(client, command >= 128);
+            }
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+            Log.w(TAG, "Cannot update camera metering", e);
+        }
+    }
+
+    private final Runnable releaseFocus = this::finishFocusScan;
+
+    private void finishFocusScan() {
+        Client client = activeClient;
+        if (client == null || client != current || session == null || reader == null || !client.focusScanning)
+            return;
+        if (activeFlashCaptureMode != 0) {
+            handler.postDelayed(releaseFocus, 250);
+            return;
+        }
+        try {
+            try {
+                triggerFocus(CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+            } finally {
+                client.focusScanning = false;
+                repeatMeteredPreview(client, false);
+            }
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+            Log.w(TAG, "Cannot release camera focus", e);
+        }
+    }
+
+    private void triggerFocus(int trigger) throws CameraAccessException {
+        CaptureRequest.Builder builder = requestBuilder(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface(),
+                CameraFlash.CMD_STILL_FLASH_OFF, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger);
+        session.capture(builder.build(), null, handler);
+    }
+
+    private void repeatMeteredPreview(Client client, boolean tap) throws CameraAccessException {
+        Integer regions = cameraInfo.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+        boolean scan = tap && regions != null && regions > 0
+                && supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
+                                CaptureRequest.CONTROL_AF_MODE_AUTO);
+        if (scan) {
+            handler.removeCallbacks(releaseFocus);
+            client.focusScanning = true;
+            handler.postDelayed(releaseFocus, 3000);
+        }
+        session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()),
+                previewCallback, handler);
+        if (scan) {
+            triggerFocus(CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+            triggerFocus(CaptureRequest.CONTROL_AF_TRIGGER_START);
+        }
+    }
+
+    private void applyMetering(CaptureRequest.Builder builder) {
+        Client client = activeClient;
+        if (client == null || reader == null) return;
+        if (client.exposureBias != 0) {
+            Range<Integer> limits = cameraInfo.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            Rational step = cameraInfo.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            if (limits != null && step != null && Float.isFinite(step.floatValue()) && step.floatValue() > 0f)
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        limits.clamp(Math.round((client.exposureBias - 96) / (6 * step.floatValue()))));
+        }
+        if (client.focusScanning) builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+        CameraMetering.Point point = client.meteringPoint;
+        if (!point.hasPoint()) return;
+        Rect sensor = cameraInfo.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (sensor == null || sensor.isEmpty()) return;
+        boolean swap = copyRotation == 90 || copyRotation == 270;
+        CameraMetering box = new CameraMetering(sensor.width(), sensor.height(),
+                swap ? reader.getHeight() : reader.getWidth(), swap ? reader.getWidth() : reader.getHeight(),
+                point.cropWidth, point.cropHeight, client.sensorToGuestRotation, point.command);
+        MeteringRectangle[] areas = {new MeteringRectangle(sensor.left + box.left, sensor.top + box.top,
+                box.size, box.size, MeteringRectangle.METERING_WEIGHT_MAX)};
+        Integer ae = cameraInfo.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+        Integer af = cameraInfo.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+        if (ae != null && ae > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, areas);
+        if (af != null && af > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, areas);
+    }
+
     private CaptureRequest request(int template, Surface target) throws CameraAccessException {
         return request(template, target, CameraFlash.CMD_STILL_FLASH_OFF,
                 CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
@@ -1172,6 +1288,11 @@ final class CameraLink implements Closeable {
 
     private CaptureRequest request(int template, Surface target, int flashMode, int aePrecaptureTrigger)
             throws CameraAccessException {
+        return requestBuilder(template, target, flashMode, aePrecaptureTrigger).build();
+    }
+
+    private CaptureRequest.Builder requestBuilder(int template, Surface target, int flashMode,
+                                                   int aePrecaptureTrigger) throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
@@ -1212,8 +1333,9 @@ final class CameraLink implements Closeable {
         builder.set(CaptureRequest.FLASH_MODE, hwFlash);
         if (aePrecaptureTrigger != CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
             builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, aePrecaptureTrigger);
+        applyMetering(builder);
         builder.addTarget(target);
-        return builder.build();
+        return builder;
     }
 
     private void startPreview(Client client, Source source) {
@@ -1309,9 +1431,8 @@ final class CameraLink implements Closeable {
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight()
                           + (stillReaderIsJpeg ? " (JPEG)" : " (YUV)") + " copy rotation " + copyRotation
                           + (zoomRatio == null ? "" : " zoom " + zoomRatio));
-                    CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
                     diag("camera-preview setRepeatingRequest start camera_id=" + camera.getId());
-                    configured.setRepeatingRequest(preview, previewCallback, handler);
+                    repeatMeteredPreview(client, client.meteringPoint.hasPoint());
                     diag("camera-preview setRepeatingRequest result=ok camera_id=" + camera.getId());
                     TorchLink.cameraStreaming(camera.getId(), torch);
                     if (!client.pendingStillShots.isEmpty()) {
@@ -1986,6 +2107,7 @@ final class CameraLink implements Closeable {
             return;
         }
         if (!client.pendingStillShots.isEmpty()) drainDeferredStillShots(client);
+        handler.post(applyZoomTask);
     }
 
     private void maybeSendSceneMeta(TotalCaptureResult result) {
@@ -2067,6 +2189,8 @@ final class CameraLink implements Closeable {
         diag("camera-preview release camera=" + (camera != null) + " session=" + (session != null)
                 + " reader=" + (reader != null) + " still=" + (stillReader != null));
         generation++;
+        handler.removeCallbacks(releaseFocus);
+        if (activeClient != null) activeClient.focusScanning = false;
         handler.removeCallbacks(afCaptureTimeout);
         afTimeoutScheduled = false;
         handler.removeCallbacks(aePrecaptureTimeout);
