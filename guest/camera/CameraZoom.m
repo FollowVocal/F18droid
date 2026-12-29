@@ -1373,7 +1373,7 @@ static BOOL nativeWidePoint, nativeTelePoint;
 static void (*originalConfigureZoomControl)(id, SEL, id, BOOL);
 static BOOL (*originalViewfinderZoomAllowed)(id, SEL);
 static void (*originalReportedMinimumZoom)(id, SEL, id, double);
-static void (*originalUpdateNativeZoom)(id, SEL, double, double, NSInteger, id);
+static void (*originalNativeZoomGesture)(id, SEL, double, NSInteger);
 static SEL nativeSetCachedZoom, nativeUpdateZoomUI;
 static char logicalUltraWideActive;
 static SEL nativeGraphMode, nativeGraphDevice, nativeZoomControl, nativeCurrentGraph;
@@ -1432,8 +1432,7 @@ static void reportLogicalMinimumZoom(id self, SEL cmd, id controller, double fac
   originalReportedMinimumZoom(self, cmd, controller, factor);
 }
 
-static void updateLogicalZoom(id self, SEL cmd, double factor, double duration,
-                              NSInteger interaction, id deviceChanged) {
+static void updateLogicalZoom(id self, SEL cmd, double factor, NSInteger interaction) {
   id graph = ((id (*)(id, SEL))objc_msgSend)(self, nativeCurrentGraph);
   BOOL logical = nativeWidePoint && usesLogicalPhotoZoom(graph);
   BOOL wasWide = objc_getAssociatedObject(self, &logicalUltraWideActive) != nil;
@@ -1458,7 +1457,7 @@ static void updateLogicalZoom(id self, SEL cmd, double factor, double duration,
   }
   if (wasWide && !logical)
     objc_setAssociatedObject(self, &logicalUltraWideActive, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  originalUpdateNativeZoom(self, cmd, factor, duration, interaction, deviceChanged);
+  originalNativeZoomGesture(self, cmd, factor, interaction);
 }
 
 static void installLogicalPhotoZoom(NSArray *devices) {
@@ -1494,7 +1493,7 @@ static void installLogicalPhotoZoom(NSArray *devices) {
   nativeSetCachedZoom = NSSelectorFromString(@"_setCachedVideoZoomFactor:");
   nativeUpdateZoomUI = NSSelectorFromString(@"_updateZoomUIWithZoomFactor:animated:");
   Method gesture = cameraMethod(viewfinder, NSSelectorFromString(
-      @"_updateZoomFactorForZoomFactor:rampDuration:interactionType:didChangeDevice:"), "v48@0:8d16d24q32@?40");
+      @"_zoomControlDidChangeZoomFactor:interactionType:"), "v32@0:8d16q24");
   if (!configure || !allowed || !reported || !gesture ||
       !cameraMethod(object_getClass(nativeZoomPoint), nativeBuildPoints, "@40@0:8@16@24@32") ||
       !cameraMethod(viewfinder, nativeZoomControl, "@16@0:8") ||
@@ -1510,7 +1509,7 @@ static void installLogicalPhotoZoom(NSArray *devices) {
   originalConfigureZoomControl = (void *)method_setImplementation(configure, (IMP)configureLogicalPhotoZoom);
   originalViewfinderZoomAllowed = (void *)method_setImplementation(allowed, (IMP)viewfinderLogicalZoomAllowed);
   originalReportedMinimumZoom = (void *)method_setImplementation(reported, (IMP)reportLogicalMinimumZoom);
-  originalUpdateNativeZoom = (void *)method_setImplementation(gesture, (IMP)updateLogicalZoom);
+  originalNativeZoomGesture = (void *)method_setImplementation(gesture, (IMP)updateLogicalZoom);
   cameraZoomLog("native logical photo zoom installed wide=%d tele=%d", nativeWidePoint, nativeTelePoint);
 }
 
