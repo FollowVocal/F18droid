@@ -7,6 +7,7 @@ hard-coded personal paths, and pinned several native libraries to old bytes.  Th
 
   * reuses the repository's official scripts/build-apk.sh for Java, Manifest, resources,
     libikernel, libidroidpanel, libidroidrelay and libfwprep (all built from this source);
+  * rebuilds the GPU host, runtime and shader helper from the vendored sources;
   * builds the Vulkan shim, libadrenotools hooks and Mesa Turnip from the pinned sources in
     work/src when present (otherwise reuses an existing build/gpu/driver with a recorded hash);
   * stages only unchanged third-party/guest components from a verified component cache whose
@@ -309,6 +310,9 @@ def verify_apk(out: Path, *, bt: Path, code: int, vn: str, logs_dir: Path,
 
 
 def classify_origin(path: str, prebuilt_by_apk: dict) -> str:
+    if path in {"lib/arm64-v8a/libgpuhost.so", "lib/arm64-v8a/libreims_vgpu.so",
+                "lib/arm64-v8a/libreims_vgpu_compile.so"}:
+        return "built-from-vendored-gpu-sources"
     if path in prebuilt_by_apk:
         return "prebuilt-verified:" + prebuilt_by_apk[path]["id"]
     if path.startswith("lib/arm64-v8a/"):
@@ -411,6 +415,11 @@ def main() -> int:
     ensure_guest_camera(env, logs_dir)
 
     gpu_info = ensure_gpu_driver(args, env, logs_dir)
+    # The host libraries must include the translator in this checkout. In particular,
+    # the older prebuilt runtime refuses Spotlight's nearest pixel sampler without Maintenance8.
+    gpu_host_env = {**env, "IDROID_GPU_SRC": str(REPO / "third_party")}
+    run(["bash", "scripts/build-gpu.sh", "lib", "host"], env=gpu_host_env,
+        log_path=logs_dir / "build-gpu-host.log")
 
     if args.skip_kernel_build:
         log("--skip-kernel-build: reusing build/android/ikernel (manifest still verified below)")
