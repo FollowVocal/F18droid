@@ -427,15 +427,36 @@ final class LivePhotoCompat {
     return dst;
   }
 
+  // Select equally timed, distinct input frames on each side of the shutter.
+  // Exposure can slow the preview after the shutter, so an overall mean FPS
+  // would otherwise place the key photo late relative to the recorded audio.
+  private static void selectHalf(List<PreviewFrame> input, int begin, int end,
+                                 int count, long start, List<PreviewFrame> output) {
+    int index = begin;
+    for (int i = 0; i < count; ++i) {
+      long wanted = start + (long) i * WINDOW_MS / count;
+      int limit = end - (count - i);
+      while (index < limit &&
+          Math.abs(input.get(index + 1).elapsedMs - wanted) <=
+          Math.abs(input.get(index).elapsedMs - wanted)) ++index;
+      output.add(input.get(index++));
+    }
+  }
+
   private void writeJob(final Pending job) {
     long first = job.frames.get(0).elapsedMs;
     long last = job.frames.get(job.frames.size() - 1).elapsedMs;
-    if (last < job.shutterElapsedMs + WINDOW_MS - 250 || job.frames.size() <= job.preCount) {
+    int perSide = Math.min(45, Math.min(job.preCount, job.frames.size() - job.preCount));
+    perSide -= perSide % 3; // an integral FPS represents exactly 1.5 seconds
+    if (last < job.shutterElapsedMs + WINDOW_MS - 250 || perSide < 12) {
       fallBack(job);
       return;
     }
-    int fps = (int) Math.max(8, Math.min(30,
-        Math.round(1000.0 * (job.frames.size() - 1) / (last - first))));
+    int fps = perSide * 2 / 3;
+    final int pre = perSide;
+    List<PreviewFrame> frames = new ArrayList<>(2 * pre);
+    selectHalf(job.frames, 0, job.preCount, pre, job.shutterElapsedMs - WINDOW_MS, frames);
+    selectHalf(job.frames, job.preCount, job.frames.size(), pre, job.shutterElapsedMs, frames);
     Thread t = new Thread(() -> {
       long start = SystemClock.elapsedRealtime();
       if (!inbox.isDirectory() && !inbox.mkdirs() && !inbox.isDirectory()) {
@@ -457,11 +478,10 @@ final class LivePhotoCompat {
         try (FileOutputStream out = new FileOutputStream(rawTmp)) {
           // Header v2 (28 bytes): legacy 24-byte header + EXIF orientation of the paired JPEG.
           ByteBuffer header = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN);
-          int pre = Math.min(job.preCount, job.frames.size());
           header.putInt(MAGIC).putInt(OUT_W).putInt(OUT_H).putInt(fps)
-              .putInt(job.frames.size()).putInt(pre).putInt(job.exifOrientation);
+              .putInt(frames.size()).putInt(pre).putInt(job.exifOrientation);
           out.write(header.array());
-          for (PreviewFrame f : job.frames) out.write(f.data);
+          for (PreviewFrame f : frames) out.write(f.data);
         }
         try (FileOutputStream out = new FileOutputStream(jpgTmp)) { out.write(job.jpeg); }
         try (FileOutputStream out = new FileOutputStream(metaTmp)) {
@@ -480,10 +500,10 @@ final class LivePhotoCompat {
           throw new IOException("rename pcm failed");
         // The importer uses the raw clip as the ready marker. Publish it last.
         if (!rawTmp.renameTo(rawDst)) throw new IOException("rename raw failed");
-        Log.i(TAG, "camera-live exported suffix=" + job.suffix + " frames=" + job.frames.size()
-            + " pre=" + job.preCount + " fps=" + fps + " span_ms=" + (last - first)
+        Log.i(TAG, "camera-live exported suffix=" + job.suffix + " frames=" + frames.size()
+            + " pre=" + pre + " fps=" + fps + " span_ms=" + (last - first)
             + " jpeg=" + job.jpeg.length
-            + " raw=" + (28L + job.frames.size() * FRAME_BYTES)
+            + " raw=" + (28L + frames.size() * FRAME_BYTES)
             + " pcm=" + (pcm == null ? 0 : pcm.length)
             + " elapsed_ms=" + (SystemClock.elapsedRealtime() - start));
       } catch (IOException e) {
