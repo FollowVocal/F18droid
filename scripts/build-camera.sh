@@ -61,12 +61,3 @@ xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 -Wall \
     -install_name /System/Library/VideoEncoders/libidroid_heif.dylib \
     guest/camera/heif_bridge.m -o "$heif"
 codesign -fs - "$heif"
-
-shim=build/camera/idroid-heif-shim.dylib
-xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 -Wall \
-    -dynamiclib -Wl,-not_for_dyld_shared_cache -fobjc-arc -fvisibility=hidden \
-    -framework Foundation -framework CoreFoundation -framework CoreGraphics \
-    -framework CoreVideo -framework VideoToolbox -framework ImageIO \
-    -install_name /usr/libexec/idroid-heif-shim.dylib \
-    guest/camera/heif_shim.m guest/camera/heif_bridge.m -o "$shim"
-codesign -fs - "$shim"

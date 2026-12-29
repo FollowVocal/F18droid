@@ -330,33 +330,6 @@ int guest_env(const char* gpath, const char** out) {
     if (keyboard && !loaded)
       add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-keyboard-layout.dylib");
   }
-  // Generic ImageIO public.heic bridge shim: phone iOS 18 GUI apps only (Camera.app keeps its own
-  // working HEIC capture path; SpringBoard and launch daemons are excluded). Preserves existing shims.
-  static __thread char heifDyldBuf[1024];
-  if (!dyldSet && identity::phone() && std::string_view(identity::get().os_version).starts_with("18.")) {
-    const std::string_view exe(gpath);
-    const size_t es = exe.rfind('/');
-    const bool heifApp = es != std::string_view::npos && exe.substr(0, es).ends_with(".app") &&
-                         exe.find("/Camera.app/") == std::string_view::npos &&
-                         exe.find("/SpringBoard.app/") == std::string_view::npos;
-    const char* heifShim = "/usr/libexec/idroid-heif-shim.dylib";
-    char hh[path::kMax];
-    if (heifApp && path::resolve(heifShim, true, hh) == 0 && access(hh, R_OK) == 0) {
-      int idx = -1;
-      for (int i = 0; i < n; ++i)
-        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) { idx = i; break; }
-      if (idx >= 0) {
-        const char* val = out[idx] + strlen("DYLD_INSERT_LIBRARIES=");
-        if (!strstr(val, "idroid-heif-shim.dylib")) {
-          snprintf(heifDyldBuf, sizeof(heifDyldBuf), "DYLD_INSERT_LIBRARIES=%s:%s", val, heifShim);
-          out[idx] = heifDyldBuf;
-        }
-      } else {
-        snprintf(heifDyldBuf, sizeof(heifDyldBuf), "DYLD_INSERT_LIBRARIES=%s", heifShim);
-        add(heifDyldBuf);
-      }
-    }
-  }
   // Only the guest bluetoothd gets the VIRT transport, and only when main.cpp kept the
   // verified Bluetooth link enabled (null on the current 22G100 target).
   if (bluetooth::socket_path && bluetooth::daemon(gpath)) add(bluetooth::kTransport);
