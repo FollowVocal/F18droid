@@ -342,10 +342,6 @@ final class CameraLink implements Closeable {
                 diag("camera-preview client uid peer=" + peerUid + " self=" + selfUid + " result=reject");
                 return;
             }
-            if (disabled) {
-                diag("camera-preview client reject reason=camera-disabled");
-                return;
-            }
             socket.setSoTimeout(5000);
             InputStream in = new LocalSocketInput(socket.getInputStream());
             int mode = in.read();
@@ -361,27 +357,28 @@ final class CameraLink implements Closeable {
                 case 11: modeName = "still-heif"; break;
                 default: modeName = "invalid"; break;
             }
-            diag("camera-preview client uid peer=" + peerUid + " self=" + selfUid + " result=pass");
-            diag("camera-preview client mode=" + mode + " kind=" + modeName);
+            // Mode 11 is pure software/host MediaCodec still-image encoding: it never opens CameraDevice,
+            // mic, torch or preview hardware, so it stays available when the physical camera is disabled.
+            // UID self-check above and StillHeifLink capacity/timeout guards still apply. Mode 11 sockets
+            // are intentionally NOT stored in 'encoders' so applyEnabled(false) never disconnects them.
             if (mode == 11) {
-                // Generic Guest still-HEIF bridge (/dev/idroid-heif-encoder); independent of camera shutter.
-                synchronized (this) {
-                    if (closed) return;
-                    encoders.add(socket);
-                }
+                diag("camera-preview client uid peer=" + peerUid + " self=" + selfUid
+                        + " result=pass mode=11 kind=still-heif enabled=" + !disabled);
+                synchronized (this) { if (closed) return; }
                 try {
                     StillHeifLink.serve(socket, activity);
                 } catch (RuntimeException e) {
                     Log.e(TAG, "still-heif bridge failed", e);
-                } finally {
-                    synchronized (this) { encoders.remove(socket); }
                 }
                 return;
             }
             if (disabled) {
-                diag("camera-preview client mode=" + mode + " reject reason=camera-disabled");
+                diag("camera-preview client mode=" + mode + " kind=" + modeName
+                        + " reject reason=camera-disabled");
                 return;
             }
+            diag("camera-preview client uid peer=" + peerUid + " self=" + selfUid + " result=pass");
+            diag("camera-preview client mode=" + mode + " kind=" + modeName);
             if (mode == 8) {
                 synchronized (this) {
                     if (closed) return;
@@ -2169,6 +2166,7 @@ final class CameraLink implements Closeable {
             notifyAll();
         }
         if (peer != null) disconnect(peer.socket);
+        StillHeifLink.closeAll();
         try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (RuntimeException ignored) {}
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager != null) manager.unregisterAvailabilityCallback(availability);

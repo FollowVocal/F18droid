@@ -142,6 +142,8 @@ IDroidHeifEncodeCGImage(CGImageRef image, double quality, int degrees, char *err
     set_err(errBuf, errLen, "open /dev/idroid-heif-encoder failed errno=%d", errno);
     return NULL;
   }
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
   struct timeval tv = {45, 0};
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));

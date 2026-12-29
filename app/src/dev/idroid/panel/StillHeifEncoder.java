@@ -81,6 +81,7 @@ final class StillHeifEncoder {
         MediaCodec enc = null;
         MediaMuxer muxer = null;
         boolean muxStarted = false;
+        boolean encStarted = false;
         try {
             MediaFormat format = new MediaFormat();
             format.setString(MediaFormat.KEY_MIME, MIME_HEIC);
@@ -93,6 +94,7 @@ final class StillHeifEncoder {
             enc = MediaCodec.createEncoderByType(MIME_HEIC);
             enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             enc.start();
+            encStarted = true;
             muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_HEIF);
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             boolean inputQueued = false, eosQueued = false, eos = false;
@@ -106,8 +108,11 @@ final class StillHeifEncoder {
                         if (image == null) {
                             enc.queueInputBuffer(index, 0, 0, 0, 0);
                         } else {
-                            fillNv12(image, nv12, offset, width, height);
-                            image.close();
+                            try {
+                                fillNv12(image, nv12, offset, width, height);
+                            } finally {
+                                image.close();
+                            }
                             enc.queueInputBuffer(index, 0, width * height * 3 / 2, 0, 0);
                         }
                         inputQueued = true;
@@ -142,9 +147,10 @@ final class StillHeifEncoder {
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eos = true;
                 }
             }
-            enc.stop();
+            try { enc.stop(); } catch (RuntimeException ignored) {}
             enc.release();
             enc = null;
+            encStarted = false;
             if (muxStarted) {
                 muxer.stop();
                 muxer.release();
@@ -159,7 +165,10 @@ final class StillHeifEncoder {
             Log.w(TAG, "HEIC encode failed", e);
             return new Result(false, out.length(), e.toString());
         } finally {
-            if (enc != null) try { enc.release(); } catch (RuntimeException ignored) {}
+            if (enc != null) {
+                if (encStarted) try { enc.stop(); } catch (RuntimeException ignored) {}
+                try { enc.release(); } catch (RuntimeException ignored) {}
+            }
             if (muxer != null) {
                 if (muxStarted) try { muxer.stop(); } catch (RuntimeException ignored) {}
                 try { muxer.release(); } catch (RuntimeException ignored) {}
