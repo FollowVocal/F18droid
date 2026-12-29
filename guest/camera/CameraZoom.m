@@ -1370,77 +1370,60 @@ static void installLiveStateHooks(void) {
 }
 
 static BOOL nativeWidePoint, nativeTelePoint;
-static char nativePhotoControlKey;
-static BOOL (*originalContinuousPhotoZoom)(id, SEL, NSInteger, NSInteger, NSInteger,
-                                           NSInteger, NSArray **, NSArray **);
 static void (*originalConfigureZoomControl)(id, SEL, id, BOOL);
-static double (*originalMinAvailableZoom)(id, SEL);
-static SEL nativeGraphMode, nativeGraphDevice, nativeZoomControl;
+static BOOL (*originalViewfinderZoomAllowed)(id, SEL);
+static SEL nativeGraphMode, nativeGraphDevice, nativeZoomControl, nativeCurrentGraph;
+static SEL nativeBuildPoints, nativeConfigureContinuous, nativeMinZoom, nativeMaxZoom;
+static SEL nativeZoomFactor;
+static Class nativeZoomPoint;
 
-static BOOL usesLogicalPhotoZoom(NSInteger mode, NSInteger device) {
-  // CameraUI 22G100: ordinary photo (0) on the standard rear device (0).
-  return mode == 0 && device == 0 && (nativeWidePoint || nativeTelePoint);
+static BOOL usesLogicalPhotoZoom(id graph) {
+  if (!graph || !(nativeWidePoint || nativeTelePoint)) return NO;
+  NSInteger mode = ((NSInteger (*)(id, SEL))objc_msgSend)(graph, nativeGraphMode);
+  NSInteger device = ((NSInteger (*)(id, SEL))objc_msgSend)(graph, nativeGraphDevice);
+  // The 22G100 viewfinder's device-to-position table assigns the rear
+  // position to devices 0 and 2–7. The prepared Guest has one rear source.
+  return mode == 0 && (device == 0 || (device >= 2 && device <= 7));
 }
 
-static void insertZoomPoint(NSMutableArray *factors, NSMutableArray *display, double value) {
-  NSUInteger i = 0;
-  for (NSNumber *factor in display) {
-    if (fabs(factor.doubleValue - value) < 0.001) return;
-    if (factor.doubleValue > value) break;
-    ++i;
-  }
-  [factors insertObject:@(value) atIndex:i];
-  [display insertObject:@(value) atIndex:i];
-}
-
-static BOOL continuousPhotoZoom(id self, SEL cmd, NSInteger mode, NSInteger device,
-                                NSInteger video, NSInteger stabilization,
-                                NSArray **factors, NSArray **display) {
-  BOOL continuous = originalContinuousPhotoZoom(self, cmd, mode, device, video, stabilization,
-                                                 factors, display);
-  if (!usesLogicalPhotoZoom(mode, device) || !factors || !display) return continuous;
-  NSMutableArray *internal = nil, *labels = nil;
-  if (continuous && (*factors).count && (*factors).count == (*display).count) {
-    NSUInteger wide = [*display indexOfObject:@1];
-    if (wide == NSNotFound || fabs([(*factors)[wide] doubleValue] - 1.0) > 0.001) return continuous;
-    internal = [[*factors mutableCopy] autorelease];
-    labels = [[*display mutableCopy] autorelease];
-  } else {
-    // The stock single-wide graph uses a selection-only platter. Keep its
-    // stream and initialize Apple's continuous platter with the logical ratios.
-    internal = [NSMutableArray arrayWithArray:@[@1, @2]];
-    labels = [NSMutableArray arrayWithArray:internal];
-  }
-  if (nativeWidePoint) insertZoomPoint(internal, labels, 0.5);
-  if (nativeTelePoint) insertZoomPoint(internal, labels, 5.0);
-  double ceiling = camera2PhotoZoomMax >= 5.0 ? nativePhotoZoomLimit(10.0, camera2PhotoZoomMax)
-                                             : 10.0;
-  insertZoomPoint(internal, labels, ceiling);
-  *factors = internal;
-  *display = labels;
-  cameraZoomLog("native photo zoom mode=%ld device=%ld continuous=%d factors=%s",
-                (long)mode, (long)device, continuous, labels.description.UTF8String);
-  return YES;
+static NSArray *logicalPhotoFactors(BOOL wide, BOOL tele, double ceiling) {
+  NSMutableArray *zoom = [NSMutableArray array];
+  if (wide) [zoom addObject:@0.5];
+  [zoom addObject:@1];
+  [zoom addObject:@2];
+  if (tele && ceiling > 5) [zoom addObject:@5];
+  [zoom addObject:@(ceiling)];
+  return zoom;
 }
 
 static void configureLogicalPhotoZoom(id self, SEL cmd, id graph, BOOL animated) {
-  id control = ((id (*)(id, SEL))objc_msgSend)(self, nativeZoomControl);
-  BOOL logical = graph && usesLogicalPhotoZoom(
-      ((NSInteger (*)(id, SEL))objc_msgSend)(graph, nativeGraphMode),
-      ((NSInteger (*)(id, SEL))objc_msgSend)(graph, nativeGraphDevice));
-  if (control) objc_setAssociatedObject(control, &nativePhotoControlKey, logical ? @YES : nil,
-                                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   originalConfigureZoomControl(self, cmd, graph, animated);
+  if (!usesLogicalPhotoZoom(graph)) return;
+  id control = ((id (*)(id, SEL))objc_msgSend)(self, nativeZoomControl);
+  if (!control) return;
+  double ceiling = camera2PhotoZoomMax >= 5.0 ? nativePhotoZoomLimit(10.0, camera2PhotoZoomMax) : 10.0;
+  NSArray *factors = logicalPhotoFactors(nativeWidePoint, nativeTelePoint, ceiling);
+  NSArray *points = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+      nativeZoomPoint, nativeBuildPoints, factors, factors, nil);
+  double current = ((double (*)(id, SEL))objc_msgSend)(control, nativeZoomFactor);
+  double minimum = nativeWidePoint ? 0.5 : 1.0;
+  current = isfinite(current) && current > 0 ? fmax(minimum, fmin(current, ceiling)) : 1.0;
+  BOOL accepted = ((BOOL (*)(id, SEL, double, id, BOOL, BOOL, BOOL))objc_msgSend)(
+      control, nativeConfigureContinuous, current, points, NO, NO, animated);
+  if (!accepted) return;
+  ((void (*)(id, SEL, double))objc_msgSend)(control, nativeMinZoom, minimum);
+  ((void (*)(id, SEL, double))objc_msgSend)(control, nativeMaxZoom, ceiling);
+  cameraZoomLog("native photo zoom factors=%s", factors.description.UTF8String);
 }
 
-static double minimumLogicalPhotoZoom(id self, SEL cmd) {
-  double minimum = originalMinAvailableZoom(self, cmd);
-  return nativeWidePoint && objc_getAssociatedObject(self, &nativePhotoControlKey)
-      ? fmin(minimum > 0 ? minimum : 1.0, 0.5) : minimum;
+static BOOL viewfinderLogicalZoomAllowed(id self, SEL cmd) {
+  if (originalViewfinderZoomAllowed(self, cmd)) return YES;
+  id graph = ((id (*)(id, SEL))objc_msgSend)(self, nativeCurrentGraph);
+  return usesLogicalPhotoZoom(graph);
 }
 
 static void installLogicalPhotoZoom(NSArray *devices) {
-  if (originalContinuousPhotoZoom) return;
+  if (originalConfigureZoomControl) return;
   for (NSDictionary *device in devices) {
     if (![device[@"uniqueName"] isEqual:@"Back Camera"] || ![device[@"iDroidStream"] isEqual:@5]) continue;
     double minimum = [device[@"iDroidCamera2LogicalZoomMin"] doubleValue];
@@ -1449,26 +1432,36 @@ static void installLogicalPhotoZoom(NSArray *devices) {
     break;
   }
   if (!nativeWidePoint && !nativeTelePoint) return;
-  Class utilities = NSClassFromString(@"CAMZoomControlUtilities");
+  nativeZoomPoint = NSClassFromString(@"CAMZoomPoint");
   Class viewfinder = NSClassFromString(@"CAMViewfinderViewController");
   Class graph = NSClassFromString(@"CAMCaptureGraphConfiguration");
   Class control = NSClassFromString(@"CAMZoomControl");
-  if (!utilities || !viewfinder || !graph || !control) return;
+  if (!nativeZoomPoint || !viewfinder || !graph || !control) return;
   nativeGraphMode = NSSelectorFromString(@"mode");
   nativeGraphDevice = NSSelectorFromString(@"device");
+  nativeCurrentGraph = NSSelectorFromString(@"_currentGraphConfiguration");
   nativeZoomControl = NSSelectorFromString(@"_zoomControl");
-  SEL continuousSelector = NSSelectorFromString(
-      @"shouldApplyContinuousZoomForMode:device:videoConfiguration:videoStabilizationStrength:zoomFactors:displayZoomFactors:");
-  Method continuous = cameraMethod(object_getClass(utilities), continuousSelector, "B64@0:8q16q24q32q40^@48^@56");
+  nativeBuildPoints = NSSelectorFromString(@"zoomPointsWithFactors:displayZoomFactors:customLensGroup:");
+  nativeConfigureContinuous = NSSelectorFromString(
+      @"configureForContinuousZoomWithZoomFactor:zoomPoints:createButtonForMaxZoomFactor:compactPlatterLayout:animated:");
+  nativeMinZoom = NSSelectorFromString(@"setMinAvailableZoomFactor:");
+  nativeMaxZoom = NSSelectorFromString(@"setMaxAvailableZoomFactor:");
+  nativeZoomFactor = NSSelectorFromString(@"zoomFactor");
   Method configure = cameraMethod(viewfinder, NSSelectorFromString(
       @"_configureZoomControlForGraphConfiguration:animated:"), "v28@0:8@16B24");
-  Method min = cameraMethod(control, NSSelectorFromString(@"minAvailableZoomFactor"), "d16@0:8");
-  if (!continuous || !configure || !min || !cameraMethod(viewfinder, nativeZoomControl, "@16@0:8") ||
+  Method allowed = cameraMethod(viewfinder, NSSelectorFromString(@"_isZoomAllowedCurrently"), "B16@0:8");
+  if (!configure || !allowed ||
+      !cameraMethod(object_getClass(nativeZoomPoint), nativeBuildPoints, "@40@0:8@16@24@32") ||
+      !cameraMethod(viewfinder, nativeZoomControl, "@16@0:8") ||
+      !cameraMethod(viewfinder, nativeCurrentGraph, "@16@0:8") ||
       !cameraMethod(graph, nativeGraphMode, "q16@0:8") ||
-      !cameraMethod(graph, nativeGraphDevice, "q16@0:8")) return;
-  originalContinuousPhotoZoom = (void *)method_setImplementation(continuous, (IMP)continuousPhotoZoom);
+      !cameraMethod(graph, nativeGraphDevice, "q16@0:8") ||
+      !cameraMethod(control, nativeConfigureContinuous, "B44@0:8d16@24B32B36B40") ||
+      !cameraMethod(control, nativeMinZoom, "v24@0:8d16") ||
+      !cameraMethod(control, nativeMaxZoom, "v24@0:8d16") ||
+      !cameraMethod(control, nativeZoomFactor, "d16@0:8")) return;
   originalConfigureZoomControl = (void *)method_setImplementation(configure, (IMP)configureLogicalPhotoZoom);
-  originalMinAvailableZoom = (void *)method_setImplementation(min, (IMP)minimumLogicalPhotoZoom);
+  originalViewfinderZoomAllowed = (void *)method_setImplementation(allowed, (IMP)viewfinderLogicalZoomAllowed);
   cameraZoomLog("native logical photo zoom installed wide=%d tele=%d", nativeWidePoint, nativeTelePoint);
 }
 

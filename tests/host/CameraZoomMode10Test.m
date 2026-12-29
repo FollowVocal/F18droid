@@ -170,13 +170,9 @@ static int drainPeerPackets(int fd, float *lastOut) {
 
 int main(void) {
   @autoreleasepool {
-    NSMutableArray *factors = [NSMutableArray arrayWithArray:@[@1, @2, @10]];
-    NSMutableArray *labels = [NSMutableArray arrayWithArray:factors];
-    insertZoomPoint(factors, labels, 0.5);
-    insertZoomPoint(factors, labels, 5.0);
-    insertZoomPoint(factors, labels, 2.0);
-    assert([factors isEqual:(@[@0.5, @1, @2, @5, @10])]);
-    assert([labels isEqual:factors]);
+    assert([logicalPhotoFactors(YES, YES, 25) isEqual:(@[@0.5, @1, @2, @5, @25])]);
+    assert([logicalPhotoFactors(YES, NO, 10) isEqual:(@[@0.5, @1, @2, @10])]);
+    assert([logicalPhotoFactors(NO, YES, 5) isEqual:(@[@1, @2, @5])]);
 
     NSDictionary *wide = @{@"uniqueName": @"Back Camera", @"iDroidStream": @5};
     NSDictionary *dual = @{@"uniqueName": @"Back Dual Wide Camera"};
