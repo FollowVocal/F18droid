@@ -198,6 +198,8 @@ __attribute__((constructor)) static void installStatusBar(void) {
   originalProvider = replace(object_getClass(fixed), select, provider);
   if (!(line > 0)) return;
   Class island = objc_lookUpClass("STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland");
+  if (!island) island = objc_lookUpClass("STUIStatusBarVisualProvider_DynamicSplitMedium");
+  if (!island) island = objc_lookUpClass("STUIStatusBarVisualProvider_DynamicSplit");
   Class shape = objc_lookUpClass("UISDisplaySingleRectShape");
   if (island && shape && returns(object_getClass(island), "baseFontSize", "d16@0:8") &&
       returns(shape, "rect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8")) {
