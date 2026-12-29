@@ -288,34 +288,47 @@ int guest_env(const char* gpath, const char** out) {
       break;
     }
   if (!dyldSet && identity::phone()) {
-    // D93 SpringBoard gets the status bar / Dynamic Island hook aligned with the Android
-    // camera hole (upstream 6e6ef80). D27 keeps its stock notch layout, so it is not injected.
-    if (std::string_view(identity::get().machine) == "iPhone17,1" &&
-        std::string_view(gpath) == "/System/Library/CoreServices/SpringBoard.app/SpringBoard") {
+    const std::string_view executable(gpath);
+    const size_t slash = executable.rfind('/');
+    // Load the keyboard shim only into iOS 18 app executables. Launch daemons and
+    // extensions (including .appex processes) retain their existing preloads.
+    const bool app = slash != std::string_view::npos && executable.substr(0, slash).ends_with(".app");
+    auto readable = [](const char* guest) {
       char host[path::kMax];
-      if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
-        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
-        static const char* const hole = getenv("IDROID_CAMERA_HOLE");
-        if (hole && *hole) {
-          static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + hole;
-          add(variable.c_str());
-        }
+      return path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0;
+    };
+    const bool keyboard = app && std::string_view(identity::get().os_version).starts_with("18.") &&
+                          readable("/usr/libexec/idroid-keyboard-layout.dylib");
+    bool loaded = false;
+    // D93 SpringBoard keeps the status bar/Dynamic Island hook aligned to the camera hole.
+    if (std::string_view(identity::get().machine) == "iPhone17,1" &&
+        executable == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" &&
+        readable("/usr/libexec/idroid-status-bar.dylib")) {
+      add(keyboard ? "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib:/usr/libexec/idroid-keyboard-layout.dylib"
+                   : "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib");
+      loaded = true;
+      static const char* const hole = getenv("IDROID_CAMERA_HOLE");
+      if (hole && *hole) {
+        static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + hole;
+        add(variable.c_str());
       }
     }
-    if (std::string_view(gpath) == "/usr/libexec/cameracaptured") {
-      char host[path::kMax];
-      if (path::resolve("/usr/libexec/idroid-h13isp.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-h13isp.dylib");
-    }
-    if (std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+    if (executable == "/usr/libexec/cameracaptured" && readable("/usr/libexec/idroid-h13isp.dylib"))
+      add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-h13isp.dylib");
+    if (executable.ends_with("/Camera.app/Camera")) {
       // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted;
       // verify the signed Camera app before injecting.
-      char identifier[64], host[path::kMax];
+      char identifier[64];
       if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
           std::string_view(identifier) == "com.apple.camera" &&
-          path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib");
+          readable("/usr/libexec/idroid-camera-zoom.dylib")) {
+        add(keyboard ? "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib:/usr/libexec/idroid-keyboard-layout.dylib"
+                     : "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib");
+        loaded = true;
+      }
     }
+    if (keyboard && !loaded)
+      add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-keyboard-layout.dylib");
   }
   // Only the guest bluetoothd gets the VIRT transport, and only when main.cpp kept the
   // verified Bluetooth link enabled (null on the current 22G100 target).

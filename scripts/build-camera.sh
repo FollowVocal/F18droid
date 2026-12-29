@@ -29,6 +29,14 @@ xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall \
     -install_name /usr/libexec/idroid-status-bar.dylib \
     guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m -o "$sbar"
 codesign -fs - "$sbar"
+# The iOS 18 keyboard compatibility container used by phone apps.
+keyboard=build/camera/idroid-keyboard-layout.dylib
+xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall -Wextra -Werror \
+    -fobjc-arc -fblocks -dynamiclib -Wl,-not_for_dyld_shared_cache -fno-objc-msgsend-selector-stubs \
+    -framework Foundation -framework CoreGraphics \
+    -install_name /usr/libexec/idroid-keyboard-layout.dylib guest/panel/KeyboardLayout.m -o "$keyboard"
+codesign -fs - "$keyboard"
+
 # The preload copy packaged as assets/daemons/idroid-h13isp.dylib is the same provider.
 cp "$out" build/camera/idroid-h13isp.dylib
 
