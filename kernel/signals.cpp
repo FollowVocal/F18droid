@@ -1026,6 +1026,9 @@ bool probe_hit(ucontext_t* uc) {
   // created.  R117.6 uses the 22G100 target whose factory pointer is captured here.
   if (g_decoder_registration && avc::active.registration &&
       m.pc == avc::active.registration) {
+    logf("ikernel: AVC registration hit exe=%s x0=%#llx x2=%#llx expected_factory=%#llx",
+         g_exe_path, (unsigned long long)m.regs[0], (unsigned long long)m.regs[2],
+         (unsigned long long)avc::active.factory);
     if ((avc::requested & avc::kAvc) && !(avc::registered.load(std::memory_order_acquire) & avc::kAvc) &&
         m.regs[0] == 0x61766331 &&
         (!avc::active.factory || m.regs[2] == avc::active.factory)) {
