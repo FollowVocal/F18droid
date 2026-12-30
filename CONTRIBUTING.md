@@ -1,70 +1,63 @@
-# Contributing and Branch Policy
+# Contributing to F18droid
 
-Thanks for considering a contribution. F18droid is an early-stage experimental fork
-based on [tiann/iDroid](https://github.com/tiann/iDroid) (GPL-3.0-or-later).
+F18droid is an early-stage experimental fork based on [tiann/iDroid](https://github.com/tiann/iDroid). Contributions are welcome when they are small, evidence-based, and respectful of the project's licenses and users.
 
-## Scope
+## Before you start
 
-- Keep changes small, testable and tied to a documented issue or baseline item.
-- Current public release / stable baseline: **F18droid 0.4.0 / versionCode 1522**
-  (Git tag `v0.4.0`, commit `93ada4eb5a576da8913e787548cd2598c87be790`, release branch `release/v0.4.0`).
-- Historical rollback baseline: **1506** (`2a5e3dc357e37019835e568fa4d31be259b2c5fc`). GPU experimental asset: **1507** (`b897b4b35e66db4522165aeee5f114790c9b2516`). Historical device-acceptance candidate: **1521** (`446fc41f69ce6919140a4cab031b41161a737369`).
-- Keep 0.4.0 production source and APK frozen after public release; new work belongs on independent branches (for example `r119-photographic-styles`).
-- Do not submit changes intended to restore deferred wallpaper/Extended Range work,
-  enable PanVK, add upstream patches without review, or commit APKs/keys to Git.
-  Release APKs are attached to GitHub Releases only, using the existing Preview signing identity.
-- Respect the license boundaries: F18droid is GPL-3.0-or-later; `metal2vulkan` and
-  `reims-vgpu` are GPL-2.0-or-later OR LGPL-3.0-or-later; `libadrenotools` and
-  `linkernsbypass` are BSD-2-Clause. Preserve copyright/license/NOTICE files.
+- Current public release: **0.4.0** / versionCode `1522`, tag `v0.4.0`, commit `93ada4eb5a576da8913e787548cd2598c87be790`.
+- Read [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), and [SECURITY.md](SECURITY.md).
+- Check existing issues and pull requests before starting duplicate work.
 
-## Branches and history
+## Branch and commit workflow
 
-- Current development: dedicated feature branches (for example `r119-photographic-styles`); `dev` only for integration.
-- Experimental patches: `experiment/*` branches.
-- Release branches: `release/v0.4.0` (0.4.0 / 1522). Public release tag `v0.4.0` points to `93ada4eb5a576da8913e787548cd2598c87be790`.
-- Stable `main`: aligned with accepted public/frozen baselines only; merge release work through reviewed Pull Requests. History is not rewritten to hide private metadata that was never committed. Do not force-push `main`, rewrite `main`, or delete the R117.8/R117.9 recovery commits.
-- Do not rewrite already-public commits to scrub private author metadata; public
-  synchronization commits use the public GitHub noreply identity.
-- Do not force-push `main` or remove existing tags/releases.
+1. Start from the current stable tag or the development branch designated for the task.
+2. Create one independent branch for one primary issue or development round.
+3. Keep one topic per commit and avoid unrelated refactoring or generated output.
+4. Prefer reusing upstream implementations, but do not merge unreviewed upstream code wholesale.
+5. Do not modify stable tags, rewrite public release history, or force-push `main`.
+6. Keep production changes independently revertible.
+7. Resolve all review conversations before merge.
 
-## Privacy and artifacts
+## Testing and verification
+
+- Provide automated test commands and their actual results in the pull request.
+- Label real-device, host-only, static, and untested scopes separately: **Verified**, **Partially verified**, **Experimental**, **Not verified**, or **PASS / PARTIAL / FAIL**.
+- If a change was not verified on a real device, state that explicitly. Do not present offline or host tests as device validation.
+- Do not generalise a D93 result to D27 or to other Android devices.
+
+## Build and local checks
+
+A short local build outline is in [docs/BUILD.md](docs/BUILD.md); detailed pinned-source instructions are in [BUILDING.md](BUILDING.md). Typical checks:
+
+```sh
+cd tools/fwprep && go test ./...
+cd ../..
+python3 -m unittest tests/host/test_device_profile.py tests/host/test_install_ipa_profiles.py
+```
+
+Run component-specific tests under `scripts/test-*.sh` when relevant. Do not commit build output or caches.
+
+## What not to commit
 
 Never commit:
 
-- keystores, signing certificates, signing passwords, API keys or tokens;
-- personal email addresses or private Git author metadata;
-- local machine absolute paths, home directory names or private workspace configuration;
-- device serial numbers, account IDs, private logs or internal evidence;
-- unredacted screenshots, APK binaries, Guest data, Apple firmware/IPSW/system images;
-- unrelated historical build output or unlicensed third-party files.
+- keystores, signing certificates, signing passwords, API keys, or tokens;
+- APK/AAB binaries, `build/` or `work/` output, local properties, or generated caches;
+- personal email addresses, local absolute paths, private workspace configuration;
+- device serial numbers, account IDs, private logs, private screenshots, or local evidence directories;
+- Apple firmware, IPSW files, system images, or proprietary Apple binaries;
+- unlicensed third-party files or upstream images/logos without permission.
 
-When adding a third-party source or patch, include its exact upstream commit/version,
-license, NOTICE, and the corresponding-source instructions in `SOURCE-MAPPING.md` and
-`THIRD-PARTY-NOTICES.md`.
+When adding third-party code or patches, include the upstream commit, license, NOTICE, and corresponding-source mapping in [SOURCE-MAPPING.md](SOURCE-MAPPING.md) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-## Release and verification policy
+## Licensing
 
-- Release notes must distinguish `PASS / PARTIAL / FAIL / NOT VERIFIED / NOT STARTED / BLOCKED`; never report unexecuted device tests as PASS.
-- Keep the Preview signing certificate (`preview-test.jks`, SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`) unchanged for Preview-line releases; the certificate DN contains `NOT FOR RELEASE` and is not a Google Play production signature.
-- Verify `apksigner verify --print-certs`, versionCode/versionName, package ID, APK SHA-256 and upgrade continuity before publishing.
-- Publish GitHub Releases only after final review/authorization; never overwrite a published tag or delete historical Releases/Tags.
+F18droid's project license and third-party license boundaries are documented in [LICENSE](LICENSE), [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), [TRADEMARKS.md](TRADEMARKS.md), and [licenses/](licenses/). Preserve copyright, license, and NOTICE files. By contributing, you agree that your contribution is licensed under the applicable project and component licenses. Do not change the project license without maintainer and owner approval.
 
-## GPU patches and source snapshots
+## Pull requests and releases
 
-- Patch files live under `gpu/patches/<component>/` and should be generated in
-  `git format-patch` format with a sanitized public author identity. Do not embed
-  private hostnames or email addresses.
-- The default R116.8 recipe is `gpu/r116.8-series.conf`; keep patch count/order and
-  pinned `Cargo.lock` in sync with the vendored snapshot under `third_party/`.
-- Before proposing a change, run the relevant source/patch checks:
-  `scripts/test-gpu-patches.sh series` and, where practical, the host tests described in
-  `BUILDING.md`.
-- Record only actual verification results. Never mark unexecuted device tests as PASS.
-
-## Pull requests
-
-- Describe what changed and why, cited files/issue references, and verification evidence.
-- Note any known limitations, unverified GPUs/Vulkan paths, or follow-up work.
-- `main` is intended to be protected: no force push, no deletion, PR review with at least one maintainer approval, and conversation resolution. Protection changes require maintainer/admin confirmation so they do not block normal release flow.
-- By contributing, you agree your contribution is licensed under the project's and
-  affected component's applicable open-source licenses.
+- Use the [Pull Request template](.github/PULL_REQUEST_TEMPLATE.md).
+- Describe the purpose, scope, related issues, test results, Guest/CameraLink/GPU impact, device verification needs, and rollback.
+- Release APKs must include a published SHA-256 and stay attached to GitHub Releases only.
+- Do not build or upload a new Release APK from a documentation-only pull request.
+- Use the Bug Report or Feature Request issue templates; redact sensitive information before posting.
