@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 
 static const double kHeight = 36.67, kGap = 2, kContent = 28;
 
@@ -19,6 +20,14 @@ static inline bool apertureReadHole(const char *spec, double hole[3]) {
   // At most 0.015 pt combined error from formatting centre and height to two decimals.
   return hole[0] >= 12 && hole[0] <= 36 && hole[1] > 0 && hole[1] <= 130 &&
          hole[2] > 0 && hole[2] <= kHeight && padded <= 2 * (hole[0] - kGap) + 0.02;
+}
+
+// The file form used for live updates: -1 invalid (keep the previous geometry), 0 explicitly
+// disabled ("none", stock layout), 1 a valid "centre,width,height" triple.
+static inline int apertureParseHoleState(const char *text, double hole[3]) {
+  if (!text) return -1;
+  if (strcmp(text, "none") == 0) return 0;
+  return apertureReadHole(text, hole) ? 1 : -1;
 }
 
 static inline double apertureHeight(double nominal, double centre, double holeHeight, double scale) {

@@ -46,6 +46,38 @@ final class GuestFiles {
         timeZone(root);
     }
 
+    /**
+     * The camera-hole geometry the Guest's status bar follows while running. SpringBoard reads
+     * it from the Guest root and reloads it when the file changes, so display-mode, Pixel-perfect
+     * and navigation-bar changes reach the already running SpringBoard. "none" disables it.
+     */
+    static final String CAMERA_HOLE_FILE = "private/var/mobile/Library/Preferences/.idroid-camera-hole";
+
+    static void publishCameraHole(File root, String spec) {
+        if (root == null || !new File(root, "sbin/launchd").exists()) return;
+        File f = new File(root, CAMERA_HOLE_FILE);
+        byte[] want = ((spec == null || spec.isEmpty() ? "none" : spec) + "\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try {
+            if (f.isFile() && f.length() == want.length && Arrays.equals(readAll(f), want)) return;
+            File dir = f.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            File tmp = File.createTempFile(".idroid-hole-", ".tmp", dir);
+            try {
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(want);
+                    out.getFD().sync();
+                }
+                tmp.setReadable(true, false);
+                if (!tmp.renameTo(f)) Log.w(TAG, "camera hole: atomic replace failed");
+            } finally {
+                if (tmp.exists()) tmp.delete();
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "camera hole: " + e.getMessage());
+        }
+    }
+
     /** The libfwprep.so this build runs (the boot guard requires it to exist). */
     static File fwprepBinary(Context c) {
         return new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");

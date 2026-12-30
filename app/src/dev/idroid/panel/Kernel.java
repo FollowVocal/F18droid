@@ -271,11 +271,13 @@ final class Kernel {
         try {
             ProcessBuilder builder = new ProcessBuilder(cmd);
             // D93 SpringBoard reads this to place the Dynamic Island over the Android camera
-            // hole; D27 keeps its stock notch and gets no IDROID_CAMERA_HOLE.
+            // hole; D27 keeps its stock notch and gets no IDROID_CAMERA_HOLE. The same value
+            // is written for the running SpringBoard to reload after later layout changes.
             if (Device.current(c) == Device.IPHONE16PRO
                     && (display != null || !PhoneDisplay.panel(extra))) {
                 String hole = Device.cameraHole(c, display);
                 if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);
+                GuestFiles.publishCameraHole(new File(home, "root"), hole);
             }
             process = builder
                     .directory(home)

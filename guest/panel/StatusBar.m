@@ -6,8 +6,10 @@
 #include <dlfcn.h>
 #include <stdbool.h>
 #include "ApertureGeometry.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 // Observed in SpringBoard on 24B156. The fixed-notch provider knows the iPhones' own screens
 // and returns Nil for any other, such as 780x1688 at 2x or 1080x2400 at 3x, which leaves a bar
@@ -30,6 +32,16 @@ static double line;    // the camera hole's centre, or 0
 static double holeWidth, holeHeight;
 static double areaScale;  // pixels of a point
 
+// The running SpringBoard reloads its hole when this file's stat changes; a missing or
+// malformed file leaves the last good geometry alone. Written atomically by PanelView.
+static const char *const kHoleFile =
+    "/private/var/mobile/Library/Preferences/.idroid-camera-hole";
+static bool holeFileKnown;
+static off_t holeFileSize;
+static time_t holeFileSec;
+static long holeFileNsec;
+static void refreshHole(void);
+
 static bool ours(id provider) { return across > 0 && object_getClass(provider) == split; }
 
 static Class ourProvider(id screen) {
@@ -45,6 +57,7 @@ static bool hasIsland(void) {
 }
 
 static Class provider(id self, SEL cmd, id screen, id info) {
+  refreshHole();
   besideIsland = line > 0 && islandBar && hasIsland();
   if (besideIsland) return ourProvider(screen), islandBar;
   // An iPhone's own notch is not level with the hole.
@@ -54,18 +67,21 @@ static Class provider(id self, SEL cmd, id screen, id info) {
 
 // The items are centred 7.74 points above the bottom of the notch.
 static struct Box notch(id self, SEL cmd) {
+  refreshHole();
   struct Box r = originalNotch(self, cmd);
-  if (!ours(self)) return r;
+  if (line <= 0 || !ours(self)) return r;
   double width = kIsland * across / kWidth;
   return (struct Box){(across - width) / 2, 0, width, (line > 0 ? line : 24) + 7.74};
 }
 
 static double leading(id self, SEL cmd) {
-  return ours(self) ? kCentre * across / kWidth : originalLeading(self, cmd);
+  refreshHole();
+  return line > 0 && ours(self) ? kCentre * across / kWidth : originalLeading(self, cmd);
 }
 
 static double trailing(id self, SEL cmd) {
-  return ours(self) ? kCentre * across / kWidth : originalTrailing(self, cmd);
+  refreshHole();
+  return line > 0 && ours(self) ? kCentre * across / kWidth : originalTrailing(self, cmd);
 }
 
 static double fontSize(id self, SEL cmd) { return across > 0 ? kFont * across / kWidth : 15; }
@@ -92,9 +108,44 @@ static struct Extent island(double wide, double scale) {
                          height};
 }
 
-static double contentScale;  // of what the island shows, to its own size
+static double contentScale = 1;  // of what the island shows, to its own size
+
+static void refreshHole(void) {
+  struct stat st;
+  if (stat(kHoleFile, &st) != 0 || !S_ISREG(st.st_mode)) return;
+  if (holeFileKnown && st.st_size == holeFileSize && st.st_mtimespec.tv_sec == holeFileSec &&
+      st.st_mtimespec.tv_nsec == holeFileNsec) return;
+  FILE *f = fopen(kHoleFile, "r");
+  if (!f) return;
+  char buf[128];
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  buf[n] = '\0';
+  char *s = buf;
+  while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+  size_t len = strlen(s);
+  while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' ||
+                     s[len - 1] == '\n')) s[--len] = '\0';
+  double hole[3];
+  int state = apertureParseHoleState(s, hole);
+  if (state < 0) return;  // corrupt: keep the last good geometry
+  if (state == 0) {
+    line = holeWidth = holeHeight = 0;
+    contentScale = 1;
+  } else {
+    line = hole[0];
+    holeWidth = hole[1];
+    holeHeight = hole[2];
+  }
+  holeFileKnown = true;
+  holeFileSize = st.st_size;
+  holeFileSec = st.st_mtimespec.tv_sec;
+  holeFileNsec = st.st_mtimespec.tv_nsec;
+}
 
 static struct Extent sensors(id self, SEL cmd) {
+  refreshHole();
+  if (line <= 0) return originalSensors(self, cmd);
   // iOS 18.6.2's SBUISystemApertureLayoutMetrics does not expose the _deviceNativeScreenSizeInPoints /
   // _deviceMainScreenScale methods of the build upstream targeted; the main screen carries the
   // same native points and scale in SpringBoard.
@@ -109,6 +160,8 @@ static struct Extent sensors(id self, SEL cmd) {
 
 static struct Insets insets(id self, SEL cmd) {
   struct Insets i = originalInsets(self, cmd);
+  refreshHole();
+  if (line <= 0) return i;
   double scale = sensorScale(self);
   double top = line - sensors(self, sel_registerName("sensorRegionSize")).height / 2;
   if (scale > 0) i.top = top > 0 ? __builtin_round(top * scale) / scale : 0;
@@ -122,6 +175,8 @@ static struct Box (*originalFrame)(id, SEL, struct Box);
 
 static struct Box sensorFrame(id self, SEL cmd, struct Box bounds) {
   struct Box r = originalFrame(self, cmd, bounds);
+  refreshHole();
+  if (line <= 0) return r;
   static signed char pill = -1;
   if (pill < 0) {
     id defaults = ((id (*)(id, SEL))objc_msgSend)((id)objc_lookUpClass("NSUserDefaults"), sel_registerName("standardUserDefaults"));
@@ -138,6 +193,8 @@ static void (*originalContent)(id, SEL);
 
 static void content(id self, SEL cmd) {
   originalContent(self, cmd);
+  refreshHole();
+  if (line <= 0) return;
   id element = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("elementView"));
   BOOL card = element && ((id (*)(id, SEL))objc_msgSend)(element, sel_registerName("customTransformView")) == self;
   double by = apertureContentScale(contentScale, card);
@@ -152,7 +209,8 @@ static struct Box (*originalArea)(id, SEL);
 
 static struct Box area(id self, SEL cmd) {
   struct Box r = originalArea(self, cmd);
-  if (!besideIsland || !(r.x > 0) || r.width < r.height || r.y + r.height > 80) return r;
+  refreshHole();
+  if (line <= 0 || !besideIsland || !(r.x > 0) || r.width < r.height || r.y + r.height > 80) return r;
   struct Extent size = island(across, areaScale);
   // The items are centred 3.4 points above the middle of the area.
   return (struct Box){(across - size.width) / 2, line + 3.4 - size.height / 2, size.width, size.height};
@@ -182,12 +240,14 @@ __attribute__((constructor)) static void installStatusBar(void) {
     holeWidth = hole[1];
     holeHeight = hole[2];
   }
+  refreshHole();  // the Host may already have published the current layout
   originalNotch = replace(fixed, "notchRect", notch);
   originalLeading = replace(fixed, "leadingCenteringEdgeInset", leading);
   originalTrailing = replace(fixed, "trailingCenteringEdgeInset", trailing);
   class_addMethod(object_getClass(split), sel_registerName("baseFontSize"), (IMP)fontSize, "d16@0:8");
   originalProvider = replace(object_getClass(fixed), select, provider);
-  if (!(line > 0)) return;
+  // Install the Dynamic Island hooks even when there is no hole at boot: a later layout
+  // change may publish one, and every hook delegates to the original while line <= 0.
   Class island = objc_lookUpClass("STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland");
   if (!island) island = objc_lookUpClass("STUIStatusBarVisualProvider_DynamicSplitMedium");
   if (!island) island = objc_lookUpClass("STUIStatusBarVisualProvider_DynamicSplit");

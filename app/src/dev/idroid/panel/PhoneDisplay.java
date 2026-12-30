@@ -165,19 +165,42 @@ final class PhoneDisplay {
             return rejected("invalid", "invalid portrait pane");
         DisplayMode.Rect frame = DisplayMode.placement(mode, pixelPerfect, paneW, paneH,
                 (float) width / height, width, height);
-        float pointX = scale * (float) frame.width() / width;
-        float pointY = scale * (float) frame.height() / height;
+        return cutoutAtFrame(width, height, scale, paneW, paneH,
+                navLeft + frame.left, frame.top, navLeft + frame.right, frame.bottom,
+                left, top, right, bottom, rectangle);
+    }
+
+    /**
+     * Classifies a cutout against the rectangle the panel is actually drawn in, in display
+     * pixels (frameLeft..frameBottom include the view's offset on the display). This is the
+     * runtime path used when PanelView lays the panel out again after a mode, Pixel-perfect,
+     * navigation-bar or size change, so the hole and the status bar follow the real drawing
+     * rectangle instead of a boot-time prediction.
+     */
+    static Cutout cutoutAtFrame(int width, int height, int scale, int paneWidth, int paneHeight,
+            float frameLeft, float frameTop, float frameRight, float frameBottom,
+            float left, float top, float right, float bottom, boolean rectangle) {
+        if (width <= 0 || height <= 0 || scale <= 0 || paneWidth <= 0 || paneHeight <= 0
+                || !Float.isFinite(frameLeft) || !Float.isFinite(frameTop)
+                || !Float.isFinite(frameRight) || !Float.isFinite(frameBottom)
+                || !Float.isFinite(left) || !Float.isFinite(top) || !Float.isFinite(right)
+                || !Float.isFinite(bottom) || right <= left || bottom <= top
+                || frameRight <= frameLeft || frameBottom <= frameTop)
+            return rejected("invalid", "invalid dimensions or coordinates");
+        float frameW = frameRight - frameLeft, frameH = frameBottom - frameTop;
+        float pointX = scale * frameW / width;
+        float pointY = scale * frameH / height;
         float across = (right - left) / pointX;
-        float x = ((left + right) / 2 - navLeft - frame.left) / pointX;
-        if (across > panelWidth * 0.3f / pointX || across > 130)
-            return rejected("notch", "too wide");
-        if (Math.abs(x - width / (2f * scale)) > 2 || paneW - frame.width() > 2 * pointX
-                || paneH - frame.height() > 12 * pointY || bottom > panelHeight * 0.08f)
-            return rejected("unaligned", "hole outside the centred top region or frame too small");
+        float x = ((left + right) / 2 - frameLeft) / pointX;
         // Classify against the OEM edge first. A small top letterbox is a
         // rendering offset, never evidence that a floating circle is a window.
-        float from = (top - frame.top) / pointY;
-        float to = (bottom - frame.top) / pointY;
+        float from = (top - frameTop) / pointY;
+        float to = (bottom - frameTop) / pointY;
+        if (across > width * 0.3f / pointX || across > 130)
+            return rejected("notch", "too wide");
+        if (Math.abs(x - width / (2f * scale)) > 2 || paneWidth - frameW > 2 * pointX
+                || paneHeight - frameH > 12 * pointY || to > height * 0.08f / scale)
+            return rejected("unaligned", "hole outside the centred top region or frame too small");
         if (top > 0) return candidate("floating", (from + to) / 2, across, to - from, scale);
         // #5884/#5894: near-square paths may be square-drawn drops. Only an
         // actual deep Region rectangle can try its midpoint. If that position

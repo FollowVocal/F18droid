@@ -179,6 +179,40 @@ enum Device {
      * status bar / Dynamic Island (upstream 6e6ef80). Only D93 has a Dynamic Island identity;
      * D27 keeps its notch layout and is never given IDROID_CAMERA_HOLE.
      */
+    /** One camera cutout: display-pixel bounds and whether its Region is an actual rectangle. */
+    private static final class Hole {
+        final float left, top, right, bottom;
+        final boolean rectangle;
+
+        Hole(android.graphics.Rect r, boolean rectangle) {
+            this.left = r.left; this.top = r.top; this.right = r.right; this.bottom = r.bottom;
+            this.rectangle = rectangle;
+        }
+    }
+
+    private static Hole readHole(android.view.Display d, android.graphics.Point real) {
+        android.view.DisplayCutout cutout = d == null ? null : d.getCutout();
+        if (cutout == null) return null;
+        java.util.List<android.graphics.Rect> bounds = cutout.getBoundingRects();
+        if (bounds == null || bounds.size() != 1) return null;
+        d.getRealSize(real);
+        if (real.x <= 0 || real.y <= 0) return null;
+        android.graphics.Rect hole = bounds.get(0);
+        android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
+        boolean rectangle = false;
+        if (outline != null) {
+            // A non-null path is the authoritative outline. If it has no fillable area
+            // (e.g. only isolated anchors), reject instead of substituting the bounding box.
+            android.graphics.Region region = cutoutRegion(outline, real.x, real.y);
+            if (region == null || region.isEmpty()) return null;
+            hole = region.getBounds();
+            rectangle = region.isRect();
+        }
+        if (hole.isEmpty() || hole.left < 0 || hole.top < 0 || hole.right > real.x || hole.bottom > real.y)
+            return null;
+        return new Hole(hole, rectangle);
+    }
+
     @SuppressWarnings("deprecation")
     static String cameraHole(Context c, PhoneDisplay display) {
         if (c == null || display == null || display.profile != PhoneDisplay.D93) return null;
@@ -188,19 +222,9 @@ enum Device {
                     c.getSystemService(android.hardware.display.DisplayManager.class);
             android.view.Display d = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
             if (d == null) return null;
-            android.view.DisplayCutout cutout = d.getCutout();
-            if (cutout == null) return null;
-            java.util.List<android.graphics.Rect> bounds = cutout.getBoundingRects();
-            if (bounds == null || bounds.size() != 1) return null;
             android.graphics.Point real = new android.graphics.Point();
-            d.getRealSize(real);
-            if (real.x <= 0 || real.y <= 0) return null;
-            android.graphics.Rect hole = bounds.get(0);
-            android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
-            android.graphics.Region region = cutoutRegion(outline, real.x, real.y);
-            boolean rectangle = region != null && region.isRect();
-            if (region != null) hole = region.getBounds();
-            if (hole.isEmpty()) return null;
+            Hole h = readHole(d, real);
+            if (h == null) return null;
             boolean pixels = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
                     .getBoolean(PhoneDisplay.PIXEL_PERFECT, false);
             int[] nav = new int[3];
@@ -218,8 +242,35 @@ enum Device {
                 if (rotation != 0 && (nav[0] != 0 || nav[1] != 0 || nav[2] != 0)) return null;
             }
             return PhoneDisplay.cutout(display.width, display.height, display.scale, nav[0], nav[1],
-                    nav[2], rotation, real.x, real.y, hole.left, hole.top, hole.right, hole.bottom,
-                    rectangle, DisplaySetting.load(c), pixels).spec;
+                    nav[2], rotation, real.x, real.y, h.left, h.top, h.right, h.bottom,
+                    h.rectangle, DisplaySetting.load(c), pixels).spec;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * The cutout for the frame PanelView actually drew: frameLeft..Bottom and the pane size are
+     * display pixels; panelWidth/Height and scale are the Guest panel's own. Null when D93 has
+     * no usable cutout or the frame cannot align one.
+     */
+    @SuppressWarnings("deprecation")
+    static String cameraHoleForFrame(Context c, int panelWidth, int panelHeight, int scale,
+            int paneWidth, int paneHeight,
+            float frameLeft, float frameTop, float frameRight, float frameBottom) {
+        if (c == null || Device.current(c) != Device.IPHONE16PRO
+                || panelWidth <= 0 || panelHeight <= 0 || scale <= 0) return null;
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 29) return null;
+            android.hardware.display.DisplayManager dm =
+                    c.getSystemService(android.hardware.display.DisplayManager.class);
+            android.view.Display d = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            android.graphics.Point real = new android.graphics.Point();
+            Hole h = readHole(d, real);
+            if (h == null) return null;
+            return PhoneDisplay.cutoutAtFrame(panelWidth, panelHeight, scale, paneWidth, paneHeight,
+                    frameLeft, frameTop, frameRight, frameBottom,
+                    h.left, h.top, h.right, h.bottom, h.rectangle).spec;
         } catch (RuntimeException e) {
             return null;
         }

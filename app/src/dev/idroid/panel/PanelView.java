@@ -157,6 +157,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // The host pictures' size the rectangle was made for (0 where it is not made for them: the
     // link's frames, no link). Main thread's; the link's reads it and posts back.
     private volatile long laidOutSize;
+    // The last real layout, read on the main thread when publishing the camera-hole geometry.
+    private volatile int cutoutPaneWidth, cutoutPaneHeight, cutoutPanelWidth, cutoutPanelHeight;
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
@@ -475,9 +477,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             nativeSizeLayout = nativeSize;
         }
         pixelScale = (r - l) / (float) panelWidth;
+        cutoutPaneWidth = width;
+        cutoutPaneHeight = height;
+        cutoutPanelWidth = panelWidth;
+        cutoutPanelHeight = panelHeight;
+        if (Device.current(getContext()) == Device.IPHONE16PRO) post(this::publishCameraCutout);
         placeLayer();
         Runnable told = onLayout;
         if (told != null) post(told);
+    }
+
+    /**
+     * Makes SpringBoard's camera hole follow the rectangle this view actually drew. Called on
+     * the main thread after every layout (mode, Pixel-perfect, navigation bar, size, frame-size
+     * changes); the Guest reloads the file without a boot.
+     */
+    private void publishCameraCutout() {
+        int pw = cutoutPanelWidth, ph = cutoutPanelHeight;
+        if (pw <= 0 || ph <= 0 || cutoutPaneWidth <= 0 || cutoutPaneHeight <= 0) return;
+        Context c = getContext();
+        PhoneDisplay display = Kernel.phoneDisplay(c);
+        if (display == null) return;
+        int[] loc = new int[2];
+        getLocationOnScreen(loc);
+        RectF s = new RectF();
+        screen(s);
+        String spec = Device.cameraHoleForFrame(c, pw, ph, display.scale,
+                cutoutPaneWidth, cutoutPaneHeight,
+                loc[0] + s.left, loc[1] + s.top, loc[0] + s.right, loc[1] + s.bottom);
+        GuestFiles.publishCameraHole(new java.io.File(Kernel.home(c), "root"), spec);
     }
 
     /** Cancel contacts in the mode in which they began. */
