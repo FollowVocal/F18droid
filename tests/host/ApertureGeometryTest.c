@@ -11,7 +11,11 @@ int main(void) {
                            "20,20,20junk", "18,28.67,28.67", "28,32,38", "14,12,12", "24,-1,24"};
   for (unsigned i = 0; i < sizeof(invalid)/sizeof(*invalid); ++i) {
     assert(!apertureReadHole(invalid[i], hole));
+    assert(apertureParseHoleState(invalid[i], hole) == -1);
   }
+  assert(apertureParseHoleState("none", hole) == 0);
+  assert(apertureParseHoleState("NONE", hole) == -1);
+  assert(apertureParseHoleState("18.33,28.67,28.67", hole) == 1);
   for (int scale = 2; scale <= 3; ++scale) {
     for (int centre = 16; centre <= 36; ++centre) {
       double height = apertureHeight(47, centre, 24, scale);

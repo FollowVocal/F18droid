@@ -273,6 +273,12 @@ public final class PhoneDisplayTest {
                             "viewport and touch share centre");
                     PhoneDisplay.Cutout c = PhoneDisplay.cutout(display.width,display.height,scale,
                             0,0,nav,0,1256,2760,590,0,666,140,false,mode,pixels);
+                    PhoneDisplay.Cutout runtime = PhoneDisplay.cutoutAtFrame(display.width,
+                            display.height,scale,1256,2760-nav,frame.left,frame.top,
+                            frame.right,frame.bottom,590,0,666,140,false);
+                    check(java.util.Objects.equals(c.spec, runtime.spec),
+                            "runtime cutout matches boot layout for " + mode + " pixels=" + pixels + " nav=" + nav);
+                    check(c.spec != null || runtime.spec == null, "runtime keeps rejection fallback");
                     if (c.spec != null) {
                         double guestY = 140 - c.height / 2 * frame.height() / display.height * scale;
                         check(Math.abs(DisplayMode.normalizedY(frame, (float) guestY)
@@ -331,6 +337,10 @@ public final class PhoneDisplayTest {
         String d93_390 = PhoneDisplay.cameraHole(1170, 2568, 3, 0, 0, 1256, 2760, 590, 0, 666, 140);
         check(d93_402 != null && d93_360 != null && d93_390 != null,
                 "DEV-B D93 camera hole at 402/390/360 pt " + d93_402 + " " + d93_360 + " " + d93_390);
+        check(PhoneDisplay.cutoutAtFrame(1206,2652,3,1256,2736,0,0,0,0,590,0,666,140,false).spec == null
+                && PhoneDisplay.cutoutAtFrame(1206,2652,3,1256,2736,0,14,1256,2736,590,0,666,140,true)
+                   .kind.equals("deep window"),
+                "runtime frame validates and preserves real-Region rectangle classification");
         System.out.println("cameraHole DEV-B: " + d93_402 + " | " + d93_390 + " | " + d93_360);
     }
 }
