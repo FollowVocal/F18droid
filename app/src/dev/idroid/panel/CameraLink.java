@@ -1648,7 +1648,7 @@ final class CameraLink implements Closeable {
                                                 captureMetadata.captureTimeMillis, liveOrientation);
                                 };
                                 boolean livePair = current == client && livePhotos.captureStill(jpeg,
-                                        captureId, liveShot, liveOrientation,
+                                        captureMetadata.captureTimeMillis, captureId, liveShot, liveOrientation,
                                         liveGeneration, galleryWriter, staticFallback);
                                 if (livePair) {
                                     diag("camera-live deferred-static captureId=" + captureId

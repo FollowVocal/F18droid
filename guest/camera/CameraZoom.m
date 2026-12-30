@@ -1372,22 +1372,40 @@ static void installLiveStateHooks(void) {
 
 static void (*originalPersistStill)(id, SEL, id, id, id, uint32_t, id);
 static SEL liveCaptureResult, liveCapturePhoto, livePhotoTimestamp, livePersistenceUUID;
+static void (*originalHandleStill)(id, SEL, id, id);
+
+static int64_t liveResultTimestamp(id result) {
+  if (![result respondsToSelector:liveCapturePhoto]) return 0;
+  id photo = ((id (*)(id, SEL))objc_msgSend)(result, liveCapturePhoto);
+  if (![photo respondsToSelector:livePhotoTimestamp]) return 0;
+  return liveShotTimestamp(((CMTime (*)(id, SEL))objc_msgSend)(photo, livePhotoTimestamp));
+}
+
+static void handleStill(id self, SEL cmd, id request, id result) {
+  if (liveRequested)
+    cameraZoomLog("camera-live captured native result=%s pts=%lld",
+                  object_getClassName(result), (long long)liveResultTimestamp(result));
+  originalHandleStill(self, cmd, request, result);
+}
 
 static BOOL handOffLiveStill(id localResult) {
   if (![localResult respondsToSelector:liveCaptureResult] ||
       ![localResult respondsToSelector:livePersistenceUUID]) return NO;
   id result = ((id (*)(id, SEL))objc_msgSend)(localResult, liveCaptureResult);
-  if (!result || ![result respondsToSelector:liveCapturePhoto]) return NO;
-  id photo = ((id (*)(id, SEL))objc_msgSend)(result, liveCapturePhoto);
-  if (!photo || ![photo respondsToSelector:livePhotoTimestamp]) return NO;
-  int64_t stamp = liveShotTimestamp(((CMTime (*)(id, SEL))objc_msgSend)(photo, livePhotoTimestamp));
-  if (!stamp) return NO;
+  int64_t stamp = liveResultTimestamp(result);
+  if (!stamp) {
+    if (liveRequested)
+      cameraZoomLog("camera-live native persistence result=%s has no photo timestamp",
+                    object_getClassName(result));
+    return NO;
+  }
   NSString *directory = @IDROID_LIVE_SHOT_DIR;
   NSString *marker = [directory stringByAppendingPathComponent:
       [NSString stringWithFormat:@"pts-%lld", (long long)stamp]];
   NSString *identifier = [NSString stringWithContentsOfFile:marker encoding:NSASCIIStringEncoding error:nil];
   if (!liveShotValidID(identifier.UTF8String, identifier.length)) {
-    cameraZoomLog("camera-live native persistence has no bridge marker pts=%lld", (long long)stamp);
+    if (liveRequested)
+      cameraZoomLog("camera-live native persistence has no bridge marker pts=%lld", (long long)stamp);
     return NO;
   }
   id uuid = ((id (*)(id, SEL))objc_msgSend)(localResult, livePersistenceUUID);
@@ -1439,6 +1457,9 @@ static void installLivePersistenceHook(void) {
       !cameraMethod(localResult, liveCaptureResult, "@16@0:8") ||
       !cameraMethod(localResult, livePersistenceUUID, "@16@0:8") ||
       !cameraMethod(captureResult, liveCapturePhoto, "@16@0:8")) return;
+  Method completion = cameraMethod(controller, NSSelectorFromString(
+      @"_handleStillImagePersistenceForRequest:withResult:"), "v32@0:8@16@24");
+  if (completion) originalHandleStill = (void *)method_setImplementation(completion, (IMP)handleStill);
   originalPersistStill = (void *)method_setImplementation(method, (IMP)persistStill);
   cameraZoomLog("camera-live native persistence hook installed");
 }
