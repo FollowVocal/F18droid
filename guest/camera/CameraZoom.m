@@ -1404,10 +1404,17 @@ static BOOL handOffLiveStill(id request, id result) {
   NSString *staged = [shot stringByAppendingPathComponent:
       [NSString stringWithFormat:@".claim-%@", NSUUID.UUID.UUIDString]];
   if (![owner writeToFile:staged atomically:YES encoding:NSUTF8StringEncoding error:nil]) return NO;
-  int linked = link(staged.fileSystemRepresentation, claim.fileSystemRepresentation);
-  unlink(staged.fileSystemRepresentation);
-  if (linked != 0)
+  // Replace neither another request's ownership nor a published claim.
+  // Android may deny hard links even within the app's private directory.
+  int renamed = renameatx_np(AT_FDCWD, staged.fileSystemRepresentation,
+                             AT_FDCWD, claim.fileSystemRepresentation, RENAME_EXCL);
+  if (renamed != 0) {
+    int error = errno;
+    unlink(staged.fileSystemRepresentation);
+    if (error != EEXIST)
+      cameraZoomLog("camera-live claim publication failed pts=%lld errno=%d", (long long)stamp, error);
     return [[NSString stringWithContentsOfFile:claim encoding:NSUTF8StringEncoding error:nil] isEqualToString:owner];
+  }
   cameraZoomLog("camera-live native save delegated pts=%lld capture=%s",
                 (long long)stamp, identifier.UTF8String);
   return YES;

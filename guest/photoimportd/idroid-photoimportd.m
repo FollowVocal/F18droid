@@ -599,7 +599,17 @@ static void submitOwnedShot(NSString *shot, NSString *name, NSString *still, NSS
     if (success && journaled) {
       PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:@[identifier] options:nil].firstObject;
       BOOL live = (asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive) != 0;
-      [identifier writeToFile:finished atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      BOOL completed = [identifier writeToFile:finished atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      if (completed && asset) {
+        // Only importer staging files are disposable here. The published Photos
+        // asset and its resources belong to Photos after the successful commit.
+        for (NSString *file in @[@"clip.raw", @"clip.pcm", @"clip.meta", @"still.jpg"])
+          [fm removeItemAtPath:[shot stringByAppendingPathComponent:file] error:nil];
+        if (movie) {
+          [fm removeItemAtPath:movie error:nil];
+          [fm removeItemAtPath:still error:nil];
+        }
+      }
       appendStatus([NSString stringWithFormat:@"%@ owned commit shot=%@ asset=%@ live=%d",
                     timestamp(), shot.lastPathComponent, identifier, live]);
     } else if (movie && journaled &&
