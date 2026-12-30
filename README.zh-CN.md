@@ -1,80 +1,133 @@
-# F18droid
+<div align="center">
+  <img src="assets/f18droid-installer-logo.svg" width="96" alt="F18droid 标志">
+  <h1>F18droid</h1>
+  <p><strong>在 Android 上运行 iOS，基于 iDroid。</strong></p>
+  <p>
+    <a href="https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/release-v0.4.0-blue" alt="版本 v0.4.0"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="许可证 GPL-3.0"></a>
+  </p>
+  <p><a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a></p>
+</div>
 
-**面向 ARM64 Android 设备运行 iOS Guest 环境的实验性兼容层。**
+## 项目简介
 
-F18droid 基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid)（GPL-3.0-or-later）的非官方分支，与 Apple、Google、OPPO、MediaTek 及上游作者无隶属、赞助或背书关系。当前固定 Guest 目标为 **iPhone14,7 / iOS 18.6.2 (22G100) / Darwin 24.6.0**。本仓库不包含 Apple 专有固件、IPSW 或系统镜像；固件准备请用户按适用法律与 Apple 条款自行完成。
+F18droid 是一个基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid) 的实验性项目，目标是在 ARM64 Android 设备上运行 iOS Guest 环境。项目仍在持续开发，目前并非所有设备和功能都已兼容。
+
+当前 Guest 目标为 **iPhone 14（`iPhone14,7` / D27，默认）** 与 **iPhone 16 Pro（`iPhone17,1` / D93）**，固定使用 iOS 18.6.2（22G100）/ Darwin 24.6.0。F18droid 不包含 Apple 固件、IPSW 或系统镜像；固件由用户依据适用法律与 Apple 条款自行准备。
+
+<p align="center">
+  <img src="assets/screenshots/d93-home-0.4.0.png" width="290" alt="F18droid 0.4.0 在 D93 配置下的主屏幕与灵动岛">
+  <br>
+  <sub>F18droid 0.4.0 在 D93（iPhone 16 Pro）配置下的真实设备截图（已缩放）。</sub>
+</p>
 
 ## 当前版本
 
-- **版本：** F18droid **0.4.0**（Public Release / CURRENT STABLE BASELINE）
-- **versionName / versionCode：** `0.4.0` / `1522`
-- **Git Tag / Commit：** `v0.4.0` / `93ada4eb5a576da8913e787548cd2598c87be790`
-- **发布分支：** `release/v0.4.0`
-- **包名：** `org.f18droid.panel.preview`
-- **应用显示名：** F18droid
-- **签名：** 沿用既有 Preview 内部测试证书（`preview-test.jks`，SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`，DN 含 `NOT FOR RELEASE`）。**这不是 Google Play 正式发行签名。**
-- **APK：** `F18droid-0.4.0.apk`（29,207,244 bytes）
-- **APK SHA-256：** `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18`
+**F18droid 0.4.0** 是当前正式公开版本，基于已审核的 R118.6 显示系统基线构建，继续沿用既有 Preview 签名身份，已有 Preview 版本可以原位升级。
 
-## 0.4.0 主要更新
+| 项目 | 内容 |
+| --- | --- |
+| 版本 / versionCode | `0.4.0` / `1522` |
+| Git Tag | [`v0.4.0`](https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0) |
+| 发布提交 | `93ada4eb5a576da8913e787548cd2598c87be790` |
+| APK | `F18droid-0.4.0.apk`（29,207,244 字节） |
+| APK SHA-256 | `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18` |
 
-- 灵动岛几何优化：约束原生灵动岛高度、顶部安全间距与侧边内容缩放，状态栏时间/图标避让。
-- 真实 DisplayCutout 识别：读取真实 Region、开孔形状分类、深矩形安全判断、无效 Region 拒绝与原厂几何回退。
-- 运行期开孔刷新：Auto/Fill/Native/Pixel-perfect 切换时发布/回退开孔信息，`none` 回退原厂 SystemAperture。铺不满屏幕的模式不追求灵动岛与物理开孔对齐。
-- SpringBoard 锁屏配置保护：原子更新保留 Managed/mobile plist 的键、owner/group/mode 与 SELinux xattr。
-- 自动化测试完善：显示几何、DisplayCutout、显示模式/设置与 fwprep SpringBoard 偏好测试。
-- 原生 SystemAperture 待机与紧凑态兼容；不宣称完整 Live Activities 生命周期。
-- Preview 原位升级连续性：1521→1522 `adb install -r` 在 DEV-B 验证成功，UID `10501`、包名、签名和 Guest 数据保持。
+- [下载 APK](https://github.com/FollowVocal/F18droid/releases/download/v0.4.0/F18droid-0.4.0.apk)
+- [SHA256SUMS](https://github.com/FollowVocal/F18droid/releases/download/v0.4.0/SHA256SUMS)
+- [发布说明](https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0)
+- [安装指南](docs/INSTALL.md)
+- [完整更新日志](CHANGELOG.md)
 
-### 0.4.0 不包含
+历史 Release 与 Tag 保留在 [GitHub Releases](https://github.com/FollowVocal/F18droid/releases)。归档的 1506、1507、1521 资产另行保留，不会因 0.4.0 发布而删除或覆盖。
 
-Apple Photographic Styles、原生 Tone/Color 调色盘、完整 Live Activities 生命周期、B 站官方 IJK/XPC 修复、蜂窝网络、蓝牙新适配。Turnip/Vulkan driver 与 1521 使用相同哈希资产，但**已打包不代表已在 Adreno 840 上完成完整硬件兼容性验证（NOT VERIFIED）**。
+## 主要功能
 
-## 下载与安装
+### 显示
 
-公开下载入口：**https://github.com/FollowVocal/F18droid/releases**
+- 在 Android 上显示 iOS Guest，包括 D93（iPhone 16 Pro）显示配置。
+- 识别真实 Android `DisplayCutout` Region，对相机开孔进行分类，并在开孔数据非法时回退原厂几何。
+- 优化灵动岛几何、状态栏避让，并在显示模式切换时刷新运行期开孔信息。
+- 兼容原生 SystemAperture 的待机与紧凑态（不宣称完整 Live Activities 生命周期）。
+- 更新 SpringBoard 锁屏偏好时保护原有配置。
 
-当前版本：https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0
+### 相机与影像
 
-1. 下载 `F18droid-0.4.0.apk`、`SHA256SUMS` 及相关文档，核对 APK SHA-256。
-2. 本版本沿用 Preview 内部测试签名，不是 Google Play 正式签名；请仅从本仓库 Releases 获取安装包。
-3. 已安装 0.3.x Preview（包名 `org.f18droid.panel.preview`、签名一致）的设备可原位升级：`adb install -r F18droid-0.4.0.apk`。
-4. **不要卸载旧版、清除应用数据或重建 Guest root。** 如遇签名冲突，立即停止并反馈，不要以清数据绕过。
-5. 首次启动可能需要数十秒完成 Guest 启动；出现锁屏时可从屏幕底部上滑解锁。
-6. 回退基线 1506 与完整回退说明见发布资产 `ROLLBACK-GUIDE.md`；版本登记见 [`VERSION-BASELINE.md`](VERSION-BASELINE.md)。
+- 相机拍照与视频录制链路，以及相机启用/禁用控制。
+- D93 相机界面提供 0.5× 超广角、1×/2× 与 5× 长焦兼容入口。
+- Live Photo 拍摄与测光链路集成。
+- HEIF/HEIC 桥接、EXIF 注入，以及与 Android 媒体库的照片元数据同步。
+
+> 验证范围：上述相机与影像能力在 0.3.0 至 0.4.0 之间完成开发，并在 D93 上做过部分验证。0.4.0 实机冒烟只验证了相机启动与顶部闪光灯控件，并不代表拍照、Live Photo、HEIF/HEIC 或视频已全部回归通过。详见 [docs/CAMERA.md](docs/CAMERA.md)。
+
+### 图形
+
+- GPU Host 链路采用 Reims VGPU 与 Metal2Vulkan。
+- GPU Host 链路包含 GLES2/GLES3 兼容性适配。
+- 默认 GPU 构建集成 Mesa Turnip/Freedreno 驱动，同时保留 Android 系统 Vulkan 驱动路径。
+
+> Turnip 已打包，但 **Adreno 840 上的完整硬件兼容性尚未验证（NOT VERIFIED）**。GPU 兼容性仍取决于设备和驱动，不提供广泛兼容承诺。详见 [docs/GPU.md](docs/GPU.md)。
+
+### 系统
+
+- Wi-Fi 链路、SSID 与 IPv4 信息同 Android 宿主同步。
+- 存储空间分析、清理预览、sparse 文件与重复文件检测，以及历史日志管理。
+- SpringBoard 配置保护与 Preview 原位升级连续性。
+
+> 蜂窝网络与蓝牙适配尚未完成，不作为已支持功能宣传。
+
+## 设备兼容性
+
+| 目标 | 状态 | 说明 |
+| --- | --- | --- |
+| D93 / iPhone 16 Pro（`iPhone17,1`） | **已验证 — 仅基础显示** | D93 竖屏显示、灵动岛、状态栏避让及 1521 → 1522 原位升级已实机验证；整体功能覆盖为**部分验证**。 |
+| D27 / iPhone 14（`iPhone14,7`，默认） | **未验证** | 0.4.0 未完成 D27 独立实机验收，不能由 D93 结果推断 D27 通过。 |
+| 其他 Android 设备与 GPU | **未验证** | 0.4.0 冒烟测试使用一台 OPPO PLJ110 / Android 17 设备，不代表其他设备兼容。 |
+
+状态口径：**已验证（Verified）**、**部分验证（Partially verified）**、**实验性（Experimental）**、**未验证（Not verified）**。尚未验证的方向和功能列在 [docs/DEVICE-COMPATIBILITY.md](docs/DEVICE-COMPATIBILITY.md)，不与已确认故障混为一谈。
+
+## 安装说明
+
+1. 从 [v0.4.0 Release](https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0) 下载 `F18droid-0.4.0.apk` 与 `SHA256SUMS`，并校验 APK 的 SHA-256。
+2. 在包名（`org.f18droid.panel.preview`）和签名一致的已有 Preview 版本上原位升级。**不要卸载旧版、清除应用数据或重建 Guest root。**
+3. 首次启动可能需要数十秒完成 Guest 启动；出现锁屏后从屏幕底部上滑解锁。
+4. 若遇到签名不一致或启动失败，请停止操作并反馈，不要通过清除数据绕过。
+
+**签名说明：** 0.4.0 沿用既有 Preview 内部测试证书（`preview-test.jks`，SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`，证书 DN 含 `NOT FOR RELEASE`），**不是 Google Play 正式发行签名**。请仅从本仓库 Releases 获取 APK。
+
+升级、回退与排障说明见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 ## 已知问题
 
-完整列表见 [`KNOWN-ISSUES.md`](KNOWN-ISSUES.md)。当前包括：
+以下仅列出已确认的实际故障；未验证项单独归入 Verification Coverage。
 
-- Persistent Navigation Bar 开启后没有实际显示（D93 FAIL）。
-- D93 横屏及其他三个方向未验证（NOT VERIFIED）。
-- D27 尚未完成实机验收（BLOCKED）。
-- Live Activities 完整展开、收起、锁屏与横屏生命周期未验证。
-- Surface 尺寸变化与真实非法开孔文件回退未完成实机验证。
-- 相机仅验证启动与顶部闪光灯控件，不代表拍照、HEIF、Live Photo 或视频全部通过。
-- GPU 多平台兼容、蓝牙、蜂窝网络仍非稳定支持范围。
+- **开启 Persistent Navigation Bar 后没有实际显示。** 设置项能够持久化，但 D93 测试环境中导航栏未实际显示。
+- **B 站官方 IJK 播放器详情页黑屏。** 0.4.0 中该问题仍未解决。
 
-## 历史与并行资产
+详细说明及验证覆盖范围见 [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)。
 
-- **1522 / 0.4.0**：CURRENT STABLE BASELINE（Public Release）。
-- **1506**：HISTORICAL STABLE BASELINE / ROLLBACK。
-- **1507**：GPU EXPERIMENTAL ASSET（独立 GPU 实验资产）。
-- **1521**：HISTORICAL CANDIDATE（D93 实机验收历史资产）。
-- **R118.5.3.2**：SUSPENDED / ARCHIVED。
+## 文档导航
 
-## 开发与反馈
+| 文档 | 用途 |
+| --- | --- |
+| [安装指南](docs/INSTALL.md) | 安装、校验、升级与回退 |
+| [架构说明](docs/ARCHITECTURE.md) | 宿主、Guest、内核、GPU 与固件边界 |
+| [构建指南](docs/BUILD.md) | 本地构建依赖与命令 |
+| [设备兼容性](docs/DEVICE-COMPATIBILITY.md) | 已验证、部分验证、实验性与未验证目标 |
+| [GPU](docs/GPU.md) | 图形栈、驱动与证据边界 |
+| [相机](docs/CAMERA.md) | 影像能力与验证边界 |
+| [开发说明](docs/DEVELOPMENT.md) | 分支、测试与验证规范 |
+| [贡献指南](CONTRIBUTING.md) | 贡献流程与审查要求 |
+| [更新日志](CHANGELOG.md) | 按版本记录的历史变更 |
+| [已知问题](docs/KNOWN-ISSUES.md) | 已确认问题与验证覆盖范围 |
+| [许可证](LICENSE) | 项目许可证与第三方声明 |
+| [安全策略](SECURITY.md) | 漏洞反馈与敏感信息处理 |
+| [行为准则](CODE_OF_CONDUCT.md) | 协作规范 |
 
-- 构建说明：[BUILDING.md](BUILDING.md)、[BUILD.md](BUILD.md)
-- 更新日志：[CHANGELOG.md](CHANGELOG.md)
-- 已知问题：[KNOWN-ISSUES.md](KNOWN-ISSUES.md)
-- 贡献与分支约定：[CONTRIBUTING.md](CONTRIBUTING.md)
-- 问题反馈：https://github.com/FollowVocal/F18droid/issues （请附脱敏日志与设备/版本信息；不要上传 keystore、密码、令牌、APK、Apple 固件或未脱敏日志）
+项目历史与基线登记仍可查阅 [VERSION-BASELINE.md](VERSION-BASELINE.md)、[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与 [docs/README.md](docs/README.md)。
 
-## 许可证与商标
+## 免责声明
 
-F18droid 采用 GNU GPL v3.0 或更高版本（GPL-3.0-or-later）。`metal2vulkan` 与 `reims-vgpu` 按 GPL-2.0-or-later OR LGPL-3.0-or-later 提供；`libadrenotools` 与 `linkernsbypass` 按 BSD-2-Clause 提供。详见 [`LICENSE`](LICENSE)、[`TRADEMARKS.md`](TRADEMARKS.md)、[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 与 [`licenses/`](licenses/)。
+F18droid 是独立、非官方的实验性项目，**与 Apple、Google、OPPO、MediaTek 及上游 tiann/iDroid 作者无隶属、认可、赞助或背书关系**，也未获得 Apple 官方授权。
 
----
-
-- [English README](README.md)
+F18droid 基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid) 开发，并保留上游版权、许可证与署名声明。F18droid 不包含 Apple 专有固件、IPSW 或系统镜像，也不提供绕过授权、签名或认证的方法。项目与第三方许可条款见 [LICENSE](LICENSE)、[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)、[TRADEMARKS.md](TRADEMARKS.md) 与 [licenses/](licenses/)。
