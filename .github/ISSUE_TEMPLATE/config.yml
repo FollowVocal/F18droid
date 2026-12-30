@@ -1,13 +1,13 @@
-# New issues come only from the form beside this file (bug.yml), so the tracker stays
-# focused on reproducible F18droid problems with logs.
+# New issues come only from the bug and feature request forms so the tracker stays
+# focused on reproducible F18droid reports.
 blank_issues_enabled: false
 contact_links:
-  - name: F18droid known issues and supported scope
-    url: https://github.com/FollowVocal/F18droid/blob/main/KNOWN-ISSUES.md
-    about: "First boot, display, input, GPU and platform limits: look here first."
+  - name: F18droid known issues and verification coverage
+    url: https://github.com/FollowVocal/F18droid/blob/main/docs/KNOWN-ISSUES.md
+    about: "Confirmed issues, verification coverage, and privacy rules: look here first."
   - name: F18droid README
     url: https://github.com/FollowVocal/F18droid/blob/main/README.md
-    about: "Installation, current status, log export, GPU Checker and test participation."
+    about: "Download the current release, installation steps, compatibility, and documentation."
   - name: Upstream tiann/iDroid source
     url: https://github.com/tiann/iDroid
-    about: "Original open-source project and upstream attribution. F18droid issues go to the F18droid tracker, not upstream."
+    about: "Original open-source project and upstream attribution. Report F18droid issues in the F18droid tracker, not upstream."

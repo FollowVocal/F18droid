@@ -1,26 +1,15 @@
-# Bug Report Template (offline copy)
+# Bug Report Template (Offline Copy)
 
-When opening a GitHub issue, use `.github/ISSUE_TEMPLATE/bug_report.yml`. If you need
-to prepare a report offline, collect the following information and redact all personal
-data before posting:
+When opening a GitHub issue, use [`.github/ISSUE_TEMPLATE/bug_report.yml`](../.github/ISSUE_TEMPLATE/bug_report.yml). For an offline draft, collect the following information and redact all personal data before posting:
 
-1. F18droid version/baseline (`R116.8 / build 1196`, public source tag
-   `v0.1.0-alpha.1-r116.8`) and commit hash if known.
-2. Device model, SoC/GPU, Android version, Vulkan driver version (if known).
-3. Install/upgrade path: fresh install, in-place upgrade from a named build (for example
-   R116.5 / 1171 or R116.8 candidate 1195), or a local source build.
-4. Whether GPU rendering was enabled or CPU fallback occurred; if known, whether the
-   report relates to #1989, #2413, #2495, #2768, #2840, #3061, #3445, #3658, #3663,
-   #2772 A+B, Shader Translator 2473, the GPU initialization state machine / fallback,
-   Vulkan Adapter, PeerWatcher, kernel build configuration consistency, the FPS overlay
-   or the settings shortcut entry.
-5. Exact build commands or reproduction steps; configuration files used (paths redacted).
-6. Observed vs expected behaviour; whether observed on a real device or only statically.
-7. Redacted logs only. Remove serial numbers, account IDs, local absolute paths, private
-   logs and any Apple firmware/system binary.
+1. F18droid version and versionCode (for example `0.4.0` / `1522`), and commit hash if known.
+2. Android host model and Android version; include SoC/GPU or Vulkan driver only if known (no serial numbers).
+3. Guest model/profile: D93 (iPhone 16 Pro), D27 (iPhone 14), or other/source build.
+4. Problem description and numbered reproduction steps.
+5. Expected result and actual result.
+6. Redacted screenshots or exported `F18droid-logs-*.zip`; write `N/A` if unavailable.
+7. Whether the result was observed on a real device or only in static/host tests, plus any relevant display/camera mode or upgrade path.
 
-Before reporting, check `KNOWN-ISSUES.md` and `docs/GPU-SUPPORT-MATRIX.md`; unverified
-devices and features are not promised support.
+Before reporting, read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) and [DEVICE-COMPATIBILITY.md](DEVICE-COMPATIBILITY.md), and search existing [Issues](https://github.com/FollowVocal/F18droid/issues).
 
-**Never include:** keystores, signing passwords, tokens, API keys, personal logs, device
-serials, Apple proprietary firmware/IPSWs, or APK binaries.
+**Never include:** passwords, tokens, API keys, signing keys or keystores, device serial numbers, personal photos, local absolute paths, private/unredacted logs, Apple firmware/IPSW files, or APK binaries.

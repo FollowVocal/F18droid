@@ -1,40 +1,52 @@
-name: Feature or compatibility request
-description: Suggest a source/build compatibility improvement (no APK distribution requests)
-labels: [enhancement]
+name: Feature request
+description: Propose a focused feature or compatibility improvement
+title: "[Feature] "
+labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        This is an early-alpha source repository. Requests for unsupported devices or features are not promises of support. Do not request or attach Apple firmware, APKs or private keys.
+        Describe one focused capability or improvement. Requests for Apple firmware, signing credentials, or authorization bypasses are out of scope. Remove any sensitive data before posting.
   - type: textarea
-    id: problem
+    id: goal
     attributes:
-      label: Problem or limitation
-      description: What are you trying to do, and what blocks you?
+      label: Feature goal
+      description: What capability should F18droid add or improve?
     validations:
       required: true
   - type: textarea
-    id: proposal
+    id: use_case
     attributes:
-      label: Proposed approach
-      description: Components/files likely affected; note kernel/GPU/security/network boundary impacts.
+      label: Use case
+      description: Who needs this, and in what real scenario would it be used?
     validations:
       required: true
-  - type: dropdown
-    id: scope
+  - type: textarea
+    id: current_behavior
     attributes:
-      label: Scope
-      options:
-        - Build/documentation/source packaging
-        - Compatibility feature (normal app/compat code)
-        - GPU stack experiment
-        - Other
-  - type: checkboxes
-    id: checks
+      label: Current behavior
+      description: What happens today? Include a workaround if one exists.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_behavior
     attributes:
-      label: Checks
-      options:
-        - label: I understand unverified devices/features are not officially supported.
-          required: true
-        - label: I have not attached proprietary Apple files, APKs or secrets.
-          required: true
+      label: Expected behavior
+      description: What should happen after the change?
+    validations:
+      required: true
+  - type: textarea
+    id: upstream_implementation
+    attributes:
+      label: Upstream implementation
+      description: Is there an implementation in tiann/iDroid or another upstream project? Link the commit, PR, or issue, or write "None known".
+      placeholder: "Link / commit / PR, or None known"
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification idea
+      description: How could this be tested, and which device/profile is required? Do not include device serial numbers or private logs.
+    validations:
+      required: false
