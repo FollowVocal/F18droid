@@ -1605,6 +1605,12 @@ final class CameraLink implements Closeable {
                         });
                         return;
                     }
+                    int liveOrientation = CameraExifMetadata.orientationForCapture(
+                            exifOrientation, captureMetadata.sensorOrientation, captureMetadata.lensFacing,
+                            captureMetadata.deviceRotationDegrees, captureMetadata.pixelRotationDegrees);
+                    int liveGeneration = livePhotos.bufferGeneration();
+                    File liveShot = livePhotos.stageStill(captureId, jpeg, captureTimeMillis,
+                            exifOrientation, liveOrientation);
                     sender.post(() -> {
                         boolean delivered = false;
                         if (current == client && !closed) {
@@ -1631,27 +1637,18 @@ final class CameraLink implements Closeable {
                         if (delivered && galleryWriter != null) {
                             // Mirror the original Camera2 JPEG only after the Guest still frame
                             // was handed to the socket. The writer runs off preview/decoder threads.
-                            int liveGeneration = livePhotos.bufferGeneration();
                             galleryWriter.post(() -> {
-                                // One shutter = one Guest asset. When the Live recorder accepts
-                                // this shutter, defer the standalone HEIC and the Android static
-                                // mirror to the paired Live import/Motion Photo sync. Only if
-                                // Live cannot start (toggle OFF or preview ring too short) fall
-                                // back to exactly one static HEIC/JPEG asset.
-                                int liveOrientation = CameraExifMetadata.orientationForCapture(
-                                        exifOrientation, captureMetadata.sensorOrientation,
-                                        captureMetadata.lensFacing, captureMetadata.deviceRotationDegrees,
-                                        captureMetadata.pixelRotationDegrees);
                                 Runnable staticFallback = () -> {
+                                    LivePhotoCompat.finishAsStill(liveShot);
                                     mirrorToGallery(jpeg, ts, rotation, captureId,
                                             wireW, wireH, captureMetadata);
-                                    // Export only to the Guest that originated this shutter.
-                                    if (current == client)
+                                    // For a claimed shutter photoimportd owns both outcomes.
+                                    if (liveShot == null && current == client)
                                         exportHostHeic(frame, wireW, wireH, captureId,
                                                 captureMetadata.captureTimeMillis, liveOrientation);
                                 };
                                 boolean livePair = current == client && livePhotos.captureStill(jpeg,
-                                        captureMetadata.captureTimeMillis, captureId, liveOrientation,
+                                        captureId, liveShot, liveOrientation,
                                         liveGeneration, galleryWriter, staticFallback);
                                 if (livePair) {
                                     diag("camera-live deferred-static captureId=" + captureId

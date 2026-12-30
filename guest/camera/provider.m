@@ -6,6 +6,7 @@
 #include <CoreMedia/CMFormatDescription.h>
 #include <CoreMedia/CMSync.h>
 #include <CoreVideo/CoreVideo.h>
+#import "LiveShot.h"
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -885,6 +886,23 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
   return outputs;
 }
 
+// Publish the exact still presentation timestamp before handing it to Fig.
+static void publishLiveShotTimestamp(const char *captureId, size_t len, CMTime pts) {
+  if (!liveShotValidID(captureId, len)) return;
+  int64_t stamp = liveShotTimestamp(pts);
+  if (!stamp) return;
+  char backup[sizeof(IDROID_LIVE_SHOT_DIR) + 112];
+  snprintf(backup, sizeof(backup), IDROID_LIVE_SHOT_DIR "/%s/still.jpg", captureId);
+  if (access(backup, R_OK) != 0) return;
+  char marker[sizeof(IDROID_LIVE_SHOT_DIR) + 32];
+  snprintf(marker, sizeof(marker), IDROID_LIVE_SHOT_DIR "/pts-%lld", (long long)stamp);
+  NSString *identifier = [[[NSString alloc] initWithBytes:captureId length:len
+                                                 encoding:NSASCIIStringEncoding] autorelease];
+  if ([identifier writeToFile:[NSString stringWithUTF8String:marker]
+                   atomically:YES encoding:NSASCIIStringEncoding error:nil])
+    fprintf(stderr, "camera-live bridge pts=%lld capture=%s\n", (long long)stamp, captureId);
+}
+
 /* R117-CAMERA-10.11: minimal StillImage ACK. Wire (little-endian):
    [tag=2][int32 captureIdLen][captureId UTF-8][int64 timestampNs][int32 status]
    [int32 byteCount][int64 guestTimestampMs][int32 errorCode]. */
@@ -1062,6 +1080,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
                                 (CFTypeRef) @{@"PortType" : (NSString *)port},
                                 kCVAttachmentMode_ShouldPropagate);
+          if (still && !stillEmitted) publishLiveShotTimestamp(captureId, captureIdLen, pts);
           emit(pixel, pts);
           if (still) stillEmitted = true;
           if (output == outputs.firstObject)

@@ -16,7 +16,7 @@ codesign -fs - "$out"
 
 zoom=build/camera/idroid-camera-zoom.dylib
 xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 \
-    -dynamiclib -fno-objc-msgsend-selector-stubs -framework Foundation \
+    -dynamiclib -fno-objc-msgsend-selector-stubs -framework Foundation -framework CoreMedia \
     -install_name /usr/libexec/idroid-camera-zoom.dylib guest/camera/CameraZoom.m -o "$zoom"
 codesign -fs - "$zoom"
 

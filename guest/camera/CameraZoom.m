@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
+#import "LiveShot.h"
 #import <objc/runtime.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1369,6 +1370,79 @@ static void installLiveStateHooks(void) {
   cameraZoomLog("camera-live native state hooks installed");
 }
 
+static void (*originalPersistStill)(id, SEL, id, id, id, uint32_t, id);
+static SEL liveCaptureResult, liveCapturePhoto, livePhotoTimestamp, livePersistenceUUID;
+
+static BOOL handOffLiveStill(id localResult) {
+  if (![localResult respondsToSelector:liveCaptureResult] ||
+      ![localResult respondsToSelector:livePersistenceUUID]) return NO;
+  id result = ((id (*)(id, SEL))objc_msgSend)(localResult, liveCaptureResult);
+  if (!result || ![result respondsToSelector:liveCapturePhoto]) return NO;
+  id photo = ((id (*)(id, SEL))objc_msgSend)(result, liveCapturePhoto);
+  if (!photo || ![photo respondsToSelector:livePhotoTimestamp]) return NO;
+  int64_t stamp = liveShotTimestamp(((CMTime (*)(id, SEL))objc_msgSend)(photo, livePhotoTimestamp));
+  if (!stamp) return NO;
+  NSString *directory = @IDROID_LIVE_SHOT_DIR;
+  NSString *marker = [directory stringByAppendingPathComponent:
+      [NSString stringWithFormat:@"pts-%lld", (long long)stamp]];
+  NSString *identifier = [NSString stringWithContentsOfFile:marker encoding:NSASCIIStringEncoding error:nil];
+  if (!liveShotValidID(identifier.UTF8String, identifier.length)) {
+    cameraZoomLog("camera-live native persistence has no bridge marker pts=%lld", (long long)stamp);
+    return NO;
+  }
+  id uuid = ((id (*)(id, SEL))objc_msgSend)(localResult, livePersistenceUUID);
+  NSString *owner = [uuid isKindOfClass:[NSUUID class]] ? [uuid UUIDString] : uuid;
+  if (![owner isKindOfClass:[NSString class]] || !owner.length) return NO;
+  NSString *shot = [directory stringByAppendingPathComponent:identifier];
+  if (![[NSFileManager defaultManager] isReadableFileAtPath:[shot stringByAppendingPathComponent:@"still.jpg"]])
+    return NO;
+  NSString *claim = [shot stringByAppendingPathComponent:@"claimed"];
+  NSString *prior = [NSString stringWithContentsOfFile:claim encoding:NSUTF8StringEncoding error:nil];
+  if (prior) return [prior isEqualToString:owner];
+  NSString *staged = [shot stringByAppendingPathComponent:
+      [NSString stringWithFormat:@".claim-%@", NSUUID.UUID.UUIDString]];
+  if (![owner writeToFile:staged atomically:YES encoding:NSUTF8StringEncoding error:nil]) return NO;
+  int linked = link(staged.fileSystemRepresentation, claim.fileSystemRepresentation);
+  unlink(staged.fileSystemRepresentation);
+  if (linked != 0)
+    return [[NSString stringWithContentsOfFile:claim encoding:NSUTF8StringEncoding error:nil] isEqualToString:owner];
+  cameraZoomLog("camera-live native save delegated pts=%lld capture=%s",
+                (long long)stamp, identifier.UTF8String);
+  return YES;
+}
+
+static void persistStill(id self, SEL cmd, id local, id filtered, id request, uint32_t reason, id identifier) {
+  @autoreleasepool {
+    if (handOffLiveStill(local)) return;
+    originalPersistStill(self, cmd, local, filtered, request, reason, identifier);
+  }
+}
+
+static void installLivePersistenceHook(void) {
+  if (originalPersistStill) return;
+  Class controller = NSClassFromString(@"CAMPersistenceController");
+  Class localResult = NSClassFromString(@"CAMStillImageLocalPersistenceResult");
+  Class captureResult = NSClassFromString(@"CAMStillImageCaptureResult");
+  Class photo = NSClassFromString(@"AVCapturePhoto");
+  if (!controller || !localResult || !captureResult || !photo) return;
+  liveCaptureResult = NSSelectorFromString(@"captureResult");
+  liveCapturePhoto = NSSelectorFromString(@"capturePhoto");
+  livePhotoTimestamp = NSSelectorFromString(@"timestamp");
+  livePersistenceUUID = NSSelectorFromString(@"localPersistenceUUID");
+  Method method = cameraMethod(controller, NSSelectorFromString(
+      @"_dispatchRemotePersistenceForLocalPersistenceResult:filteredLocalResult:request:powerAssertionReason:loggingIdentifier:"),
+      "v52@0:8@16@24@32I40@44");
+  Method time = class_getInstanceMethod(photo, livePhotoTimestamp);
+  const char *types = time ? method_getTypeEncoding(time) : NULL;
+  if (!method || !time || method_getNumberOfArguments(time) != 2 ||
+      (!types || (strcmp(types, "{?=qiIq}16@0:8") && strcmp(types, "{CMTime=qiIq}16@0:8"))) ||
+      !cameraMethod(localResult, liveCaptureResult, "@16@0:8") ||
+      !cameraMethod(localResult, livePersistenceUUID, "@16@0:8") ||
+      !cameraMethod(captureResult, liveCapturePhoto, "@16@0:8")) return;
+  originalPersistStill = (void *)method_setImplementation(method, (IMP)persistStill);
+  cameraZoomLog("camera-live native persistence hook installed");
+}
+
 static BOOL nativeWidePoint, nativeTelePoint;
 static void (*originalConfigureZoomControl)(id, SEL, id, BOOL);
 static BOOL (*originalViewfinderZoomAllowed)(id, SEL);
@@ -1517,7 +1591,11 @@ __attribute__((constructor)) static void installCameraZoom(void) {
   @autoreleasepool {
     installShutterHook();
     installLiveStateHooks();
-    if (!liveStateQueue) dispatch_async(dispatch_get_main_queue(), ^{ installLiveStateHooks(); });
+    installLivePersistenceHook();
+    if (!liveStateQueue || !originalPersistStill) dispatch_async(dispatch_get_main_queue(), ^{
+      installLiveStateHooks();
+      installLivePersistenceHook();
+    });
     installHardwareZoomForwarding();
     if (!hooksInstalled) {
       cameraZoomLog("camera-zoom forwarding deferred to main queue");

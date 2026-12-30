@@ -12,7 +12,9 @@
 // appended to status.log so the host can verify the import.
 
 #import <Foundation/Foundation.h>
+#import "../camera/LiveShot.h"
 #include <unistd.h>
+#include <stdatomic.h>
 #import <Photos/Photos.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <AVFoundation/AVFoundation.h>
@@ -447,7 +449,7 @@ static NSDictionary *readTextMeta(NSString *path) {
   return out;
 }
 
-static BOOL importing = NO;
+static atomic_bool importing = false;
 
 static void importLive(NSString *rawName, NSString *jpgName) {
   NSString *rawPath = [kInbox stringByAppendingPathComponent:rawName];
@@ -554,8 +556,129 @@ static void importLive(NSString *rawName, NSString *jpgName) {
   });
 }
 
+// For new captures Camera's native persistence callback creates "claimed"
+// only after identifying the exact Fig frame and checking the staged JPEG.
+// JPEG and video never become separate Photos transactions.
+static BOOL journalAsset(NSString *path, NSString *identifier) {
+  if (!identifier.length ||
+      ![identifier writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) return NO;
+  NSFileHandle *journal = [NSFileHandle fileHandleForWritingAtPath:path];
+  if (!journal) return NO;
+  [journal synchronizeFile];
+  [journal closeFile];
+  return YES;
+}
+
+static void submitOwnedShot(NSString *shot, NSString *name, NSString *still, NSString *movie) {
+  NSString *journal = [shot stringByAppendingPathComponent:@"submitted"];
+  NSString *finished = [shot stringByAppendingPathComponent:@"finished"];
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *dateString = [NSString stringWithContentsOfFile:[shot stringByAppendingPathComponent:@"date"]
+                                                 encoding:NSASCIIStringEncoding error:nil];
+  NSDate *created = dateString.longLongValue > 0 ?
+      [NSDate dateWithTimeIntervalSince1970:dateString.longLongValue / 1000.0] : nil;
+  __block NSString *identifier = nil;
+  __block BOOL journaled = NO;
+  [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+    PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
+    identifier = request.placeholderForCreatedAsset.localIdentifier;
+    journaled = journalAsset(journal, identifier);
+    if (!journaled) return;
+    if (created) request.creationDate = created;
+    PHAssetResourceCreationOptions *photo = [PHAssetResourceCreationOptions new];
+    photo.originalFilename = [name stringByAppendingString:@".JPG"];
+    photo.uniformTypeIdentifier = @"public.jpeg";
+    [request addResourceWithType:PHAssetResourceTypePhoto fileURL:[NSURL fileURLWithPath:still] options:photo];
+    if (movie) {
+      PHAssetResourceCreationOptions *video = [PHAssetResourceCreationOptions new];
+      video.uniformTypeIdentifier = @"com.apple.quicktime-movie";
+      video.originalFilename = [name stringByAppendingString:@".MOV"];
+      [request addResourceWithType:PHAssetResourceTypePairedVideo fileURL:[NSURL fileURLWithPath:movie] options:video];
+    }
+  } completionHandler:^(BOOL success, NSError *error) {
+    if (success && journaled) {
+      PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:@[identifier] options:nil].firstObject;
+      BOOL live = (asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive) != 0;
+      [identifier writeToFile:finished atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      appendStatus([NSString stringWithFormat:@"%@ owned commit shot=%@ asset=%@ live=%d",
+                    timestamp(), shot.lastPathComponent, identifier, live]);
+    } else if (movie && journaled &&
+               [@"" writeToFile:[shot stringByAppendingPathComponent:@"static"]
+                     atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
+               [fm removeItemAtPath:journal error:nil]) {
+      // Photos explicitly rejected the entire pair. Submit only the durable
+      // recovery JPEG. A crash with an outstanding journal stays recoverable
+      // and is never treated as a proven rejection.
+      appendStatus([NSString stringWithFormat:@"%@ owned pair rejected shot=%@; using recovery JPEG",
+                    timestamp(), shot.lastPathComponent]);
+      submitOwnedShot(shot, name, [shot stringByAppendingPathComponent:@"still.jpg"], nil);
+      return;
+    } else {
+      appendStatus([NSString stringWithFormat:@"%@ owned save deferred shot=%@ recovery=still.jpg error=%@",
+                    timestamp(), shot.lastPathComponent, error.localizedDescription ?: @"journal"]);
+      [@"preserved" writeToFile:finished atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    importing = NO;
+  }];
+}
+
+static void importOwnedShot(NSString *shot, BOOL allowLive) {
+  NSString *backup = [shot stringByAppendingPathComponent:@"still.jpg"];
+  NSString *name = [@"Live_" stringByAppendingString:shot.lastPathComponent];
+  ensureAuthorized(^(BOOL allowed) {
+    if (!allowed) {
+      importing = NO;
+      return;
+    }
+    NSString *rawPath = [shot stringByAppendingPathComponent:@"clip.raw"];
+    NSData *raw = allowLive ? [NSData dataWithContentsOfFile:rawPath] : nil;
+    const uint8_t *h = raw.bytes;
+    NSString *still = nil, *movie = nil;
+    if (raw.length >= 28) {
+      uint32_t w = rd32(h + 4), ht = rd32(h + 8), fps = rd32(h + 12), count = rd32(h + 16);
+      uint32_t pre = rd32(h + 20), orientation = rd32(h + 24);
+      if (rd32(h) == 0x4556494c && w == 480 && ht == 360 && fps >= 8 && fps <= 30 &&
+          count >= 6 && count <= 120 && pre < count && orientation >= 1 && orientation <= 8 &&
+          raw.length >= 28 + (NSUInteger)count * 480 * 360 * 3 / 2) {
+        NSDictionary *meta = readTextMeta([shot stringByAppendingPathComponent:@"clip.meta"]);
+        NSString *uuid = NSUUID.UUID.UUIDString;
+        NSData *pcm = [NSData dataWithContentsOfFile:[shot stringByAppendingPathComponent:@"clip.pcm"]];
+        movie = writeLiveMovie(raw, shot, w, ht, fps, count, pre, pcm, uuid, orientation,
+                               meta[@"make"] ?: @"Apple", meta[@"model"] ?: @"iPhone",
+                               meta[@"software"] ?: @"F18droid virtual camera");
+        if (movie)
+          still = writeLiveJpeg([NSData dataWithContentsOfFile:backup], shot, uuid, orientation,
+                                meta[@"make"] ?: @"Apple", meta[@"model"] ?: @"iPhone",
+                               meta[@"software"] ?: @"F18droid virtual camera");
+      }
+    }
+    submitOwnedShot(shot, name, still ?: backup, still ? movie : nil);
+  });
+}
+
+static BOOL pollOwnedShots(void) {
+  NSString *directory = @IDROID_LIVE_SHOT_DIR;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  for (NSString *name in [fm contentsOfDirectoryAtPath:directory error:nil]) {
+    if (!liveShotValidID(name.UTF8String, name.length)) continue;
+    NSString *shot = [directory stringByAppendingPathComponent:name];
+    if ([fm fileExistsAtPath:[shot stringByAppendingPathComponent:@"finished"]] ||
+        [fm fileExistsAtPath:[shot stringByAppendingPathComponent:@"submitted"]]) continue;
+    NSString *claim = [shot stringByAppendingPathComponent:@"claimed"];
+    NSDate *claimedAt = [fm attributesOfItemAtPath:claim error:nil][NSFileModificationDate];
+    if (!claimedAt || ![fm isReadableFileAtPath:[shot stringByAppendingPathComponent:@"still.jpg"]]) continue;
+    BOOL still = [fm fileExistsAtPath:[shot stringByAppendingPathComponent:@"static"]];
+    BOOL ready = [fm fileExistsAtPath:[shot stringByAppendingPathComponent:@"clip.raw"]];
+    if (!ready && !still && -claimedAt.timeIntervalSinceNow < 8) continue;
+    importing = YES;
+    importOwnedShot(shot, ready && !still);
+    return YES;
+  }
+  return NO;
+}
+
 static void pollInbox(void) {
-  if (importing) return;
+  if (importing || pollOwnedShots()) return;
   NSFileManager *fm = [NSFileManager defaultManager];
   NSError *err = nil;
   NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:kInbox error:&err];

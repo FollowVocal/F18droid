@@ -91,8 +91,8 @@ final class LivePhotoCompat {
     final byte[] jpeg;
     final int generation;
     final Burst burst;
-    final long captureTimeMillis;
     final String suffix;
+    final File shot;
     final List<PreviewFrame> frames;
     final int preCount;
     final long shutterElapsedMs;
@@ -101,14 +101,14 @@ final class LivePhotoCompat {
     final String productType;
     final Handler fallbackHandler;
     final Runnable fallback;
-    Pending(byte[] jpeg, long captureTimeMillis, String suffix, Burst burst,
+    Pending(byte[] jpeg, String suffix, File shot, Burst burst,
             List<PreviewFrame> frames, int preCount, int exifOrientation, String model, String productType,
             Handler fallbackHandler, Runnable fallback) {
       this.jpeg = jpeg;
       this.generation = burst.generation;
       this.burst = burst;
-      this.captureTimeMillis = captureTimeMillis;
       this.suffix = suffix;
+      this.shot = shot;
       this.frames = frames;
       this.preCount = preCount;
       this.shutterElapsedMs = burst.shutterElapsedMs;
@@ -259,15 +259,50 @@ final class LivePhotoCompat {
     }, "live-photo-audio").start();
   }
 
+  // Publish the recovery JPEG before handing this frame to Guest. A missing
+  // file leaves ownership with the native Camera save path.
+  File stageStill(String captureId, byte[] jpeg, long captureTimeMillis,
+                  int originalOrientation, int orientation) {
+    if (!enabled || !liveEnabled || !cameraActive) return null;
+    File shot = new File(new File(inbox, ".shots"), captureId);
+    if (!shot.mkdirs()) return null;
+    File temporary = new File(shot, ".still.tmp");
+    try {
+      try (FileOutputStream out = new FileOutputStream(new File(shot, "date"))) {
+        out.write(Long.toString(captureTimeMillis).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+      }
+      byte[] backup = originalOrientation == orientation ? jpeg
+          : CameraGallery.withExifOrientation(context, jpeg, orientation);
+      try (FileOutputStream out = new FileOutputStream(temporary)) {
+        out.write(backup);
+        out.getFD().sync();
+      }
+      if (!temporary.renameTo(new File(shot, "still.jpg"))) throw new IOException("stage rename failed");
+      return shot;
+    } catch (IOException e) {
+      temporary.delete();
+      Log.w(TAG, "camera-live could not stage recovery JPEG", e);
+      return null;
+    }
+  }
+
+  static void finishAsStill(File shot) {
+    try {
+      if (shot != null) new File(shot, "static").createNewFile();
+    } catch (IOException e) {
+      Log.w(TAG, "camera-live static signal failed; daemon will use the recovery JPEG after timeout", e);
+    }
+  }
+
   /**
    * Called when a Camera2 JPEG still arrives; never blocks the capture path.
    * Returns true only when a Live pair will be produced for this shutter, so the caller
    * can defer the standalone HEIC fallback until it is actually needed.
    */
-  boolean captureStill(byte[] jpeg, long captureTimeMillis, String captureId,
+  boolean captureStill(byte[] jpeg, String captureId, File shot,
                        int exifOrientation, int expectedGeneration,
                        Handler fallbackHandler, Runnable fallback) {
-    if (!enabled || jpeg == null || jpeg.length == 0) return false;
+    if (!enabled || shot == null || jpeg == null || jpeg.length == 0) return false;
     if (!liveEnabled) {
       Log.i(TAG, "camera-live skip guest_toggle=off suffix=" + suffixOf(captureId));
       return false;
@@ -297,7 +332,7 @@ final class LivePhotoCompat {
         return false;
       }
       if (!burst.audioStarted) startBurstAudio(burst);
-      next = new Pending(jpeg, captureTimeMillis, suffix, burst, frames, preCount,
+      next = new Pending(jpeg, suffix, shot, burst, frames, preCount,
           exifOrientation, VirtualCameraMetadata.model(guest),
           VirtualCameraMetadata.productType(guest), fallbackHandler, fallback);
       pending = next;
@@ -459,20 +494,12 @@ final class LivePhotoCompat {
     selectHalf(job.frames, job.preCount, job.frames.size(), pre, job.shutterElapsedMs, frames);
     Thread t = new Thread(() -> {
       long start = SystemClock.elapsedRealtime();
-      if (!inbox.isDirectory() && !inbox.mkdirs() && !inbox.isDirectory()) {
-        Log.w(TAG, "camera-live mkdir failed path=" + inbox);
-        fallBack(job);
-        return;
-      }
-      String base = "Live_" + job.captureTimeMillis + "_" + job.suffix;
-      File rawTmp = new File(inbox, "." + base + ".raw.tmp");
-      File rawDst = new File(inbox, base + ".raw");
-      File jpgTmp = new File(inbox, "." + base + ".jpg.tmp");
-      File jpgDst = new File(inbox, base + ".jpg");
-      File pcmTmp = new File(inbox, "." + base + ".pcm.tmp");
-      File pcmDst = new File(inbox, base + ".pcm");
-      File metaTmp = new File(inbox, "." + base + ".meta.tmp");
-      File metaDst = new File(inbox, base + ".meta");
+      File rawTmp = new File(job.shot, ".clip.raw.tmp");
+      File rawDst = new File(job.shot, "clip.raw");
+      File pcmTmp = new File(job.shot, ".clip.pcm.tmp");
+      File pcmDst = new File(job.shot, "clip.pcm");
+      File metaTmp = new File(job.shot, ".clip.meta.tmp");
+      File metaDst = new File(job.shot, "clip.meta");
       try {
         try { job.burst.audioDone.await(2400, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
         try (FileOutputStream out = new FileOutputStream(rawTmp)) {
@@ -483,7 +510,6 @@ final class LivePhotoCompat {
           out.write(header.array());
           for (PreviewFrame f : frames) out.write(f.data);
         }
-        try (FileOutputStream out = new FileOutputStream(jpgTmp)) { out.write(job.jpeg); }
         try (FileOutputStream out = new FileOutputStream(metaTmp)) {
           String meta = "make=Apple\nmodel=" + job.model + "\nproductType=" + job.productType
               + "\nsoftware=" + VirtualCameraMetadata.software(guest)
@@ -494,7 +520,6 @@ final class LivePhotoCompat {
         if (pcm != null && pcm.length > 0) {
           try (FileOutputStream out = new FileOutputStream(pcmTmp)) { out.write(pcm); }
         }
-        if (!jpgTmp.renameTo(jpgDst)) throw new IOException("rename jpg failed");
         if (!metaTmp.renameTo(metaDst)) throw new IOException("rename meta failed");
         if (pcm != null && pcm.length > 0 && !pcmTmp.renameTo(pcmDst))
           throw new IOException("rename pcm failed");
@@ -507,7 +532,7 @@ final class LivePhotoCompat {
             + " pcm=" + (pcm == null ? 0 : pcm.length)
             + " elapsed_ms=" + (SystemClock.elapsedRealtime() - start));
       } catch (IOException e) {
-        rawTmp.delete(); jpgTmp.delete(); rawDst.delete(); jpgDst.delete();
+        rawTmp.delete();
         metaTmp.delete(); metaDst.delete(); pcmTmp.delete(); pcmDst.delete();
         Log.w(TAG, "camera-live export failed suffix=" + job.suffix + " error=" + e);
         fallBack(job);
