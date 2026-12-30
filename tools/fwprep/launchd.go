@@ -626,7 +626,7 @@ func jobCmd(args []string) error {
 	if *islandFill != "yes" && *islandFill != "no" && *islandFill != "keep" {
 		return fmt.Errorf("invalid -island-fill %q", *islandFill)
 	}
-	if err := syncSpringBoardPrefs(*root, *islandFill, false, false, writeFileAtomicMode); err != nil {
+	if err := syncSpringBoardPrefs(*root, *islandFill, false, false, writeFileAtomicPreserve); err != nil {
 		// A damaged preference is left untouched and should not block boot.
 		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}

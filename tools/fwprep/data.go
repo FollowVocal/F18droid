@@ -81,7 +81,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	if err := syncSpringBoardPrefs(root, "keep", lockscreen, !lockscreen, writeFileAtomicMode); err != nil {
+	if err := syncSpringBoardPrefs(root, "keep", lockscreen, !lockscreen, writeFileAtomicPreserve); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
@@ -602,10 +602,12 @@ func syncSpringBoardPrefs(root, fill string, enableLockscreen, seedNoLock bool,
 	doc := make(map[string]any)
 	format := plist.BinaryFormat
 	mode := os.FileMode(0o644)
+	var originalAt, originalMt time.Time
 	if !missing {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("%s: expected a regular file", path)
 		}
+		originalAt, originalMt = fileTimes(info)
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -652,6 +654,11 @@ func syncSpringBoardPrefs(root, fill string, enableLockscreen, seedNoLock bool,
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
+	}
+	// Reading the plist may have advanced its atime; put the pre-read times back so the
+	// atomic replacement can preserve them exactly (and do not alter the original on a failed write).
+	if !missing {
+		_ = os.Chtimes(path, originalAt, originalMt)
 	}
 	return write(path, data, mode)
 }
