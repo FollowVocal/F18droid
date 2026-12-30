@@ -1,64 +1,79 @@
 # F18droid
 
-**面向 ARM64 Android 设备运行 iOS 环境的实验性兼容层。**
+**面向 ARM64 Android 设备运行 iOS Guest 环境的实验性兼容层。**
 
-F18droid 是基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid)（GPL-3.0-or-later）的非官方早期 Alpha 研究分支，与 Apple、Google 或上游 iDroid 作者没有隶属、赞助或背书关系。
+F18droid 基于开源项目 [tiann/iDroid](https://github.com/tiann/iDroid)（GPL-3.0-or-later）的非官方分支，与 Apple、Google、OPPO、MediaTek 及上游作者无隶属、赞助或背书关系。当前固定 Guest 目标为 **iPhone14,7 / iOS 18.6.2 (22G100) / Darwin 24.6.0**。本仓库不包含 Apple 专有固件、IPSW 或系统镜像；固件准备请用户按适用法律与 Apple 条款自行完成。
 
-本仓库是 `v0.1.0-alpha.1` 源码候选的公开**源码**仓库；`main` 已同步至冻结的 **R116.8 / build 1196** 源码基线（公开源码标签 `v0.1.0-alpha.1-r116.8`）。本仓库仅公开源码，**不提供公开 APK 下载**，不包含 APK 产物，也不创建 GitHub Release；已保留的 `r116.5` 与 `v0.1.0-alpha.1` 标签保持不变。
+## 当前版本
 
-## 当前状态
+- **版本：** F18droid **0.4.0**（Public Release / CURRENT STABLE BASELINE）
+- **versionName / versionCode：** `0.4.0` / `1522`
+- **Git Tag / Commit：** `v0.4.0` / `93ada4eb5a576da8913e787548cd2598c87be790`
+- **发布分支：** `release/v0.4.0`
+- **包名：** `org.f18droid.panel.preview`
+- **应用显示名：** F18droid
+- **签名：** 沿用既有 Preview 内部测试证书（`preview-test.jks`，SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`，DN 含 `NOT FOR RELEASE`）。**这不是 Google Play 正式发行签名。**
+- **APK：** `F18droid-0.4.0.apk`（29,207,244 bytes）
+- **APK SHA-256：** `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18`
 
-- **阶段：** 早期封闭 Alpha / 源码预览，存在不稳定、兼容性不完整和后续变更。
-- **固定基线：** R116.8 / build 1196（冻结源码基线，公开源码标签 `v0.1.0-alpha.1-r116.8`），包含主应用、内核、GPU Host、GPU 补丁系列、libadrenotools/linkernsbypass 以及 GPU 第三方源码快照。
-- **R116.8 GPU 兼容性更新（相对 R116.5 / 1171）：** GPU 初始化状态机与失败自动回退；Vulkan Adapter（`libidroid_vulkan.so`、`--adapt`，既支持显式优先启用，也位于普通初始化失败后的回退路径中）；PeerWatcher 对 Guest 断连的即时检测与资源回收；Shader Translator `SEMANTICS_VERSION` **2473**；16 位存储能力兼容（#3061）；CommandBuffer 回调生命周期修复（#3445）；GPU PCI ID 适配（#3658）；Pipeline 永久失败缓存（#3663）；#2772 A+B 采样器与顶点步长兼容性；内核构建配置一致性验证（固定 `SWAP_PACE_EXPERIMENT=1`、`SWAP_DIAG_DETAIL=0`）；并完整保留 R116.5 的 GPU 修复（#1989、#2413、#2495、#2768、#2840、缓存语义 2470）、FPS 浮窗和桌面设置入口修复。
-- **已验证范围：** 在一台所有者测试设备系列（OPPO PMX110，Android 17）上存在 F18droid 实测证据。R116.8 候选 1193、1194、1195 由所有者确认正常；1196 通过 1195 → 1196 保留数据的覆盖安装完成测试，所有者在普通重启后未再发现明显闪屏。此前 1196 曾出现偶发闪屏反馈，**根因尚未确定，不能视为已彻底解决**。**缺少 1171 → 1196 直接实机升级记录**，该路径目前只有静态兼容性检查结论。
-- **尚未完整验证：** 全新安装、干净设备冷启动耗时、1171 → 1196 直接覆盖升级、其他 Android 版本 / GPU 型号、低版本 Vulkan 转换路径、PeerWatcher 部分真实设备专项、存在工具链差异或未解决失败的 Metal2Vulkan 主机测试，以及广泛应用兼容性尚未完整验收；PanVK 尚未正式集成；壁纸及 Extended Range 修复仍暂缓。请勿将未列出的设备或功能视为已支持。详见 [`KNOWN-ISSUES.md`](KNOWN-ISSUES.md) 与 [`docs/GPU-SUPPORT-MATRIX.md`](docs/GPU-SUPPORT-MATRIX.md)。
-- **不含 Apple 专有固件：** 本仓库不包含 Apple 专有固件、IPSW、系统镜像或 Apple 二进制；任何运行时下载均受 Apple 自身条款约束。
-- **源码准备一致性验证：** `scripts/gpu-sources.sh reims-vgpu metal2vulkan` 可从固定上游提交与公开补丁系列逐文件复现 R116.8 GPU 源码快照；`libadrenotools` 及其 `linkernsbypass` 子模块源码已完整放入 `third_party/libadrenotools/`。该检查不等同于跨工具链逐位可复现构建。
+## 0.4.0 主要更新
 
-## 仓库内容
+- 灵动岛几何优化：约束原生灵动岛高度、顶部安全间距与侧边内容缩放，状态栏时间/图标避让。
+- 真实 DisplayCutout 识别：读取真实 Region、开孔形状分类、深矩形安全判断、无效 Region 拒绝与原厂几何回退。
+- 运行期开孔刷新：Auto/Fill/Native/Pixel-perfect 切换时发布/回退开孔信息，`none` 回退原厂 SystemAperture。铺不满屏幕的模式不追求灵动岛与物理开孔对齐。
+- SpringBoard 锁屏配置保护：原子更新保留 Managed/mobile plist 的键、owner/group/mode 与 SELinux xattr。
+- 自动化测试完善：显示几何、DisplayCutout、显示模式/设置与 fwprep SpringBoard 偏好测试。
+- 原生 SystemAperture 待机与紧凑态兼容；不宣称完整 Live Activities 生命周期。
+- Preview 原位升级连续性：1521→1522 `adb install -r` 在 DEV-B 验证成功，UID `10501`、包名、签名和 Guest 数据保持。
 
-| 路径 | 内容 |
-| --- | --- |
-| `app/` | Android 应用（Java/JNI、资源、Manifest、F18droid 身份配置） |
-| `kernel/` | `ikernel` 用户态 Darwin 兼容内核及固定的 Swap 构建配置 |
-| `tools/fwprep/` | Go 固件准备与面板工具 |
-| `gpu/` | GPU Host、`gpu/patches/` 补丁系列、Vulkan Adapter、PeerWatcher、bundle 支持与 GPU 文档 |
-| `guest/` | Guest 侧组件（音频、相机、DNS、安装器、剪贴板） |
-| `third_party/metal2vulkan/` | R116.8 metal2vulkan 源码快照（`853d7dab1`，含固定 lockfile） |
-| `third_party/reims-vgpu/` | R116.8 reims-vgpu 源码快照（`06040cfa5`；上游 `abc5591f` + 预处理 + 补丁 `0001`–`0042`；`vendor/qemu` 固定在子模块提交 `cb715e98`） |
-| `third_party/libadrenotools/` | libadrenotools 快照（`8fae8ce25`）及其 `linkernsbypass` 子模块源码（`aa3975893`）与许可证文本 |
-| `scripts/` | 构建、测试、部署和开发脚本 |
-| `licenses/` | GPL/LGPL/BSD 全文、第三方声明、Rust/Go 许可清单与商标声明 |
-| `docs/` | 架构、构建、源码映射、GPU 支持矩阵、第三方权利及上游参考文档 |
-| `site/` | 为署名保留的上游 iDroid 网站源码；本仓库**不自动部署** |
+### 0.4.0 不包含
 
-实际 GPU 修改同时以两种形式保留：`third_party/` 下已应用修改的源码快照，以及 `gpu/patches/metal2vulkan/`（58 个补丁）与 `gpu/patches/reims-vgpu/`（预处理步骤与 42 个编号补丁）的补丁系列；默认 R116.8 源码准备配置见 `gpu/r116.8-series.conf`。精确提交和补丁对应关系见 [`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)。
+Apple Photographic Styles、原生 Tone/Color 调色盘、完整 Live Activities 生命周期、B 站官方 IJK/XPC 修复、蜂窝网络、蓝牙新适配。Turnip/Vulkan driver 与 1521 使用相同哈希资产，但**已打包不代表已在 Adreno 840 上完成完整硬件兼容性验证（NOT VERIFIED）**。
 
-## 构建与开发
+## 下载与安装
 
-- 构建说明：[`BUILDING.md`](BUILDING.md)
-- 架构说明：[`docs/F18DROID-ARCHITECTURE.md`](docs/F18DROID-ARCHITECTURE.md)
-- 源码/提交映射：[`SOURCE-MAPPING.md`](SOURCE-MAPPING.md)
-- 公开修改说明：[`MODIFICATIONS.md`](MODIFICATIONS.md)
-- 更新日志：[`CHANGELOG.md`](CHANGELOG.md)
-- GPU 支持矩阵：[`docs/GPU-SUPPORT-MATRIX.md`](docs/GPU-SUPPORT-MATRIX.md)
-- 已知问题与验证限制：[`KNOWN-ISSUES.md`](KNOWN-ISSUES.md)
-- 第三方权利与许可：[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)、[`docs/THIRD-PARTY-RIGHTS.md`](docs/THIRD-PARTY-RIGHTS.md)、[`licenses/`](licenses/)
-- 贡献与分支约定：[`CONTRIBUTING.md`](CONTRIBUTING.md)
-- Bug 反馈：[`.github/ISSUE_TEMPLATE/bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml)
+公开下载入口：**https://github.com/FollowVocal/F18droid/releases**
 
-后续开发使用 `dev` 或独立功能分支；实验补丁使用 `experiment/*` 分支；`main` 保持与已验收基线对应。禁止提交签名密钥、keystore、本地路径、设备标识和个人日志。
+当前版本：https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0
+
+1. 下载 `F18droid-0.4.0.apk`、`SHA256SUMS` 及相关文档，核对 APK SHA-256。
+2. 本版本沿用 Preview 内部测试签名，不是 Google Play 正式签名；请仅从本仓库 Releases 获取安装包。
+3. 已安装 0.3.x Preview（包名 `org.f18droid.panel.preview`、签名一致）的设备可原位升级：`adb install -r F18droid-0.4.0.apk`。
+4. **不要卸载旧版、清除应用数据或重建 Guest root。** 如遇签名冲突，立即停止并反馈，不要以清数据绕过。
+5. 首次启动可能需要数十秒完成 Guest 启动；出现锁屏时可从屏幕底部上滑解锁。
+6. 回退基线 1506 与完整回退说明见发布资产 `ROLLBACK-GUIDE.md`；版本登记见 [`VERSION-BASELINE.md`](VERSION-BASELINE.md)。
+
+## 已知问题
+
+完整列表见 [`KNOWN-ISSUES.md`](KNOWN-ISSUES.md)。当前包括：
+
+- Persistent Navigation Bar 开启后没有实际显示（D93 FAIL）。
+- D93 横屏及其他三个方向未验证（NOT VERIFIED）。
+- D27 尚未完成实机验收（BLOCKED）。
+- Live Activities 完整展开、收起、锁屏与横屏生命周期未验证。
+- Surface 尺寸变化与真实非法开孔文件回退未完成实机验证。
+- 相机仅验证启动与顶部闪光灯控件，不代表拍照、HEIF、Live Photo 或视频全部通过。
+- GPU 多平台兼容、蓝牙、蜂窝网络仍非稳定支持范围。
+
+## 历史与并行资产
+
+- **1522 / 0.4.0**：CURRENT STABLE BASELINE（Public Release）。
+- **1506**：HISTORICAL STABLE BASELINE / ROLLBACK。
+- **1507**：GPU EXPERIMENTAL ASSET（独立 GPU 实验资产）。
+- **1521**：HISTORICAL CANDIDATE（D93 实机验收历史资产）。
+- **R118.5.3.2**：SUSPENDED / ARCHIVED。
+
+## 开发与反馈
+
+- 构建说明：[BUILDING.md](BUILDING.md)、[BUILD.md](BUILD.md)
+- 更新日志：[CHANGELOG.md](CHANGELOG.md)
+- 已知问题：[KNOWN-ISSUES.md](KNOWN-ISSUES.md)
+- 贡献与分支约定：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 问题反馈：https://github.com/FollowVocal/F18droid/issues （请附脱敏日志与设备/版本信息；不要上传 keystore、密码、令牌、APK、Apple 固件或未脱敏日志）
 
 ## 许可证与商标
 
-F18droid 是自由软件，采用 **GNU GPL v3.0 或更高版本**（`GPL-3.0-or-later`），保留上游版权声明和许可证全文。`metal2vulkan` 与 `reims-vgpu` 按 **GPL-2.0-or-later OR LGPL-3.0-or-later**（接收方可二选一）提供；`libadrenotools` 与 `linkernsbypass` 按 **BSD-2-Clause** 提供。详见 [`LICENSE`](LICENSE)、[`TRADEMARKS.md`](TRADEMARKS.md)、[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 与 [`licenses/`](licenses/)。本仓库不对 GPL/LGPL/BSD 接收者依法享有的权利施加额外限制。
-
-F18droid 使用独立名称及 AI 生成的动漫风格应用图标与启动图。上游 iDroid 名称、Logo 与保留图形仍属上游项目标记，详见 [`TRADEMARKS.md`](TRADEMARKS.md) 与 [`docs/THIRD-PARTY-RIGHTS.md`](docs/THIRD-PARTY-RIGHTS.md)。
-
-## 不公开 APK
-
-本仓库不提供 APK 下载，也不创建包含 APK 的 Release。封闭 Alpha 测试包仅在所有者明确授权下另行分发；R116.8 / 1196 候选 APK 不会因本次源码同步而公开或上传。如未来分发 APK，仍须遵守 GPL/LGPL/BSD 对应源码与许可义务。
+F18droid 采用 GNU GPL v3.0 或更高版本（GPL-3.0-or-later）。`metal2vulkan` 与 `reims-vgpu` 按 GPL-2.0-or-later OR LGPL-3.0-or-later 提供；`libadrenotools` 与 `linkernsbypass` 按 BSD-2-Clause 提供。详见 [`LICENSE`](LICENSE)、[`TRADEMARKS.md`](TRADEMARKS.md)、[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 与 [`licenses/`](licenses/)。
 
 ---
 

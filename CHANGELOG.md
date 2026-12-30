@@ -2,6 +2,32 @@
 
 > 状态标签：**已实现** = 源码存在；**已离线验证** = 主机测试/静态检查通过；**已实机验证** = 有 DEV-A 或所有者真机记录；**尚未验证 / NOT TESTED / PENDING** = 没有完成对应验证。离线测试不构成真机兼容性通过，未列出的设备/功能不视为支持。
 
+## F18droid 0.4.0 — Public Release (`0.4.0`, 1522)
+
+**状态：PUBLIC RELEASE / CURRENT STABLE BASELINE。** 基于 R118.6 已审核生产源码，沿用既有 Preview 内部测试签名（DN 含 `NOT FOR RELEASE`，不是 Google Play 正式发行签名），包名 `org.f18droid.panel.preview`。
+
+### 主要更新
+- **灵动岛几何优化（B1）**：约束原生灵动岛高度、顶部安全间距与侧边内容缩放；状态栏避让与 D93 实测待机几何。
+- **真实 DisplayCutout 识别（B2）**：读取真实 Region、开孔形状分类、深矩形安全判断、无效 Region 拒绝与原厂几何回退。
+- **运行期开孔刷新**：Auto/Fill/Native/Pixel-perfect 切换发布/回退开孔信息，`none` 回退原厂 SystemAperture；空闲无重复刷新。
+- **SpringBoard 锁屏配置保护（C）**：原子更新保留 Managed/mobile plist 键、owner/group/mode 与 SELinux xattr。
+- **自动化测试完善（D）**：PhoneDisplay、DisplayCutoutPath、ApertureGeometry、显示模式/默认值/设置与 fwprep SpringBoard 偏好测试。
+- **原生 SystemAperture（E，限定范围）**：待机/紧凑态兼容；完整 Live Activities 展开/收起/锁屏/横屏生命周期不宣称完成。
+- **Preview 原位升级连续性**：1521→1522 `adb install -r` 在 DEV-B 验证成功，UID 10501、包名、签名与数据保持。
+
+### 版本与发布信息
+- **Git 分支 / Tag：** `release/v0.4.0` / `v0.4.0`
+- **Git Commit / Tree：** `93ada4eb5a576da8913e787548cd2598c87be790` / `3c6a1db7785f547e6764005594a158ad00da62ee`
+- **versionName / versionCode：** `0.4.0` / `1522`
+- **Package ID：** `org.f18droid.panel.preview`
+- **APK：** `F18droid-0.4.0.apk`（29,207,244 B）
+- **APK SHA-256：** `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18`
+- **Preview 证书 SHA-256：** `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`
+- **Release：** https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0
+- **历史资产：** 1506 为 HISTORICAL STABLE BASELINE / ROLLBACK；1507 为 GPU EXPERIMENTAL ASSET；1521 为 HISTORICAL CANDIDATE；R118.5.3.2 为 SUSPENDED / ARCHIVED。
+- **0.4.0 不包含：** Apple Photographic Styles、Tone/Color 调色盘、完整 Live Activities 生命周期、B 站 IJK/XPC 修复、蜂窝网络、蓝牙新适配；Turnip 仅按实际集成状态提供，不宣称 Adreno 840 完整硬件兼容性已验证。
+- **已知问题：** Persistent Navigation Bar 开启无实际显示；横屏及其他方向、Live Activities 完整生命周期、Surface 尺寸变化、非法开孔文件实机回退、D27 验收未完成/未验证；详见 `KNOWN-ISSUES.md`。
+
 ## F18droid 0.3.0 Preview — Recovery Build 1239
 
 **状态：实验性 Preview（Pre-release），不是正式稳定版。** 基于 R117.8 已验证功能基线恢复，仅调整版本元数据以支持原位升级；沿用原 Preview 内部测试证书，不更改 Package ID。

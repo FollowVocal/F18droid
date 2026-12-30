@@ -6,86 +6,63 @@ F18droid 与 Apple、Google、OPPO、MediaTek 及上游 iDroid 作者均无关�
 
 ## 当前版本
 
-- **版本：** F18droid **0.3.0 Preview**
-- **Build：** **1239**（Recovery Build，基于 R117.8 已验证功能基线）
-- **功能基线：** **R117.8**，提交 `977b54969a42580ed7a2b21c7ce728e37efac8fa`
-- **恢复构建提交：** `103b7b6fd1366b160781b501182e16637ac0b99d`（仅调整版本元数据）
-- **versionName：** `0.3.0-preview`
-- **versionCode：** `1239`
-- **Package ID：** `org.f18droid.panel.preview`
-- **应用显示：** F18droid 0.3.0 Preview
-- **Guest 目标：** `iPhone14,7`，iOS 18.6.2（22G100）
-- **发布 Tag：** `v0.3.0-preview-build1239`
-- **签名：** 沿用项目原 Preview 内部测试证书（SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`，证书 DN 含 `NOT FOR RELEASE`）
+- **Version:** F18droid **0.4.0**（Public Release / CURRENT STABLE BASELINE）
+- **versionName / versionCode:** `0.4.0` / `1522`
+- **Git Tag / Commit:** `v0.4.0` / `93ada4eb5a576da8913e787548cd2598c87be790`
+- **Release branch:** `release/v0.4.0`
+- **Package ID:** `org.f18droid.panel.preview`
+- **Guest target:** `iPhone14,7`, iOS 18.6.2（22G100）
+- **Signing:** Existing Preview internal test certificate (`preview-test.jks`; SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`; DN contains `NOT FOR RELEASE`). **This is not a Google Play production signing certificate.**
+- **APK:** `F18droid-0.4.0.apk`（29,207,244 bytes）
+- **APK SHA-256:** `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18`
 
-> 这是实验性 Preview 构建，**不是正式 Stable 版本**。1239 基于 R117.8 已验证功能源码，仅调整版本元数据以便原位升级并保留原有 Preview 签名身份；R117.9 实验功能不纳入当前版本。
+> 0.4.0 is the R118.6 display-system stable baseline, released from audited source with the existing Preview signing identity for in-place upgrades. It is a public Preview-signed stable baseline, not a Google Play production build.
 
-## 主要功能（0.3.0 功能基线）
+## 0.4.0 Highlights
 
-- iOS Guest 启动与运行。
-- 相机拍照与视频录制。
-- 麦克风音频支持。
-- Wi-Fi 适配。
-- 存储管理。
-- 日志管理与安全清理。
-- Guest 运行状态管理。
-- FPS 浮窗。
-- F18 设置。
+- **Dynamic Island geometry:** bounded native aperture height, top safe gap and side content scale; status bar avoids the island.
+- **Real DisplayCutout handling:** reads the real Android DisplayCutout Region, classifies camera windows, rejects invalid Regions and falls back to the original geometry.
+- **Runtime cutout refresh:** Auto/Fill/Native/Pixel-perfect refresh `.idroid-camera-hole`; `none` falls back to the original SystemAperture. Non-fullscreen modes do not pursue physical cutout alignment.
+- **SpringBoard preference protection:** atomic updates preserve Managed/mobile plist keys, ownership, mode and SELinux xattrs.
+- **Automated tests:** PhoneDisplay/DisplayCutout/ApertureGeometry/display mode/display defaults/display settings/fwprep SpringBoard preference tests.
+- **SystemAperture:** native standby and compact Live Activity compatibility only; full Live Activities lifecycle is not claimed.
+- **In-place upgrade:** 1521 → 1522 `adb install -r` verified on DEV-B with UID `10501`, package, signature and data preserved.
 
-以下模块**尚未完成适配，不属于稳定支持范围**：
+### Not included in 0.4.0
 
-- **GPU：** 多平台兼容仍在研究，不同设备的渲染兼容性存在差异，不作为稳定支持宣传。
-- **蓝牙：** 尚未完成全面适配。
-- **蜂窝网络：** 适配尚未完成。
-- 不同 Android SoC 之间可能存在兼容差异；实际支持范围以 [KNOWN-ISSUES.md](KNOWN-ISSUES.md) 为准。
+Apple Photographic Styles, Tone/Color palettes, full Live Activities lifecycle, Bilibili IJK/XPC fixes, cellular network or Bluetooth adaptation. Turnip/Vulkan driver is packaged with the same driver/LICENSES hashes as 1521; being packaged does **not** mean full Adreno 840 hardware compatibility is verified.
 
-## 下载
+## Downloads
 
-公开下载入口（GitHub Releases）：
+GitHub Releases: **https://github.com/FollowVocal/F18droid/releases**
 
-**https://github.com/FollowVocal/F18droid/releases**
+Current release **F18droid 0.4.0**:
 
-当前 0.3.0 Preview Recovery Build 1239：
+- Release page: https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0
+- APK: `F18droid-0.4.0.apk` (29,207,244 bytes)
+- APK SHA-256: `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18`
+- Checksums and docs: `SHA256SUMS`, `CHANGELOG-R118.6.md`, `RELEASE-NOTES.md`, `KNOWN-ISSUES.md`, `INSTALL-GUIDE.md`
 
-- Release 页面：https://github.com/FollowVocal/F18droid/releases/tag/v0.3.0-preview-build1239
-- APK：`F18droid-0.3.0-preview-recovery-1239.apk`
-- 文件大小：`25,573,452` B
-- SHA-256：`fe1c8f9c0884dc58f39fd9541b897742d6245fec17eaed248b39c404a6c578a8`
-- 校验文件：`SHA256SUMS.txt`（随 Release 一同提供）
+Historical baseline 1506 remains the rollback asset; 1507 remains an experimental GPU asset; 1521 remains the historical R118.6 device-acceptance candidate. See `VERSION-BASELINE.md`.
 
-历史版本 `v0.3.0-preview`（1237，原始 R117.8 基线构建）继续保留在：
+### Install and upgrade
 
-- https://github.com/FollowVocal/F18droid/releases/tag/v0.3.0-preview
+1. Download the APK and `SHA256SUMS` from the Release page and verify the SHA-256.
+2. This build uses the existing Preview internal test certificate, **not a Google Play production signature**; only install APKs from this repository's Releases.
+3. Existing `org.f18droid.panel.preview` 0.3.x Preview installs can upgrade in place with `adb install -r F18droid-0.4.0.apk` when the versionCode increases and the signing certificate is unchanged.
+4. **Do not uninstall the old version, clear app data or rebuild the Guest root.** If a signature mismatch occurs, stop and report it instead of clearing data.
+5. Firmware/Apple system images are not included in this repository; prepare the Guest environment according to project documentation.
 
-### 安装与升级
+## Known Issues
 
-1. 从上述 Release 下载 APK 与 `SHA256SUMS.txt`，核对 SHA-256 与文件大小。
-2. 本构建使用项目既有 Preview 内部测试证书，**不是正式 Stable 签名**；请仅从本仓库 Releases 获取安装包。
-3. 已安装 1237 或旧版 Preview 的设备，在包名 `org.f18droid.panel.preview` 与签名一致且 `versionCode` 递增的前提下，可原位覆盖安装（`adb install -r <apk>` 或系统安装器），保留现有应用数据与 Guest 数据。
-4. 升级前建议记录当前版本并做好备份；**不要卸载旧版、清除应用数据或清除 Guest 数据**。如出现签名冲突或安装失败，请停止操作并保留现场反馈，不要以清数据作为修复手段。
-5. 首次使用仍需按项目要求准备 Guest 环境；固件与 Apple 系统镜像不在仓库中提供。
+See [KNOWN-ISSUES.md](KNOWN-ISSUES.md). Current highlights:
 
-## DEV-B 恢复验证范围
-
-以下为 0.3.0 Preview Build 1239 在 DEV-B（OPPO PLJ110 / Android 17）上的实际最小验证结果，不代表全量回归：
-
-- 完成 1238 → 1239 原位升级；Package ID、Preview 证书、dataDir 与 `firstInstallTime` 保持连续。
-- Guest 正常启动并进入 Home Screen；激活状态为 `Activated`。
-- `TCC.db`、`persona.cache`、`Photos.sqlite` 哈希保留；原用户媒体保留。
-- 原有壁纸在锁屏与 Home Screen 正常显示；Wi-Fi 在状态栏与 Guest `wifid` 日志中快速观察正常。
-- R117.9 新增的四条 Wallpaper cache 补丁已恢复为原始指令（4/4 ORIGINAL）；CoreBrightness Registry 恢复为基线版本 `9`；launchd 恢复为基线裁剪版本 `p1-2-v17`。
-- 相机 UI 可以正常启动；恢复版未重新执行完整拍照与录像专项验证，不将未验证等同于失败。
-- R117.9 的 Files Document Tracking 新增代码已从恢复版移除；本轮未重新执行完整 Files 功能回归验收。
-
-## 已知问题
-
-完整列表见 [KNOWN-ISSUES.md](KNOWN-ISSUES.md)。当前包括：
-
-- GPU 多平台兼容仍在研究。
-- 蓝牙尚未完成全面适配。
-- 蜂窝网络适配尚未完成。
-- 不同 Android SoC 可能存在兼容差异。
-- Preview 不代表正式 Stable。
+- Persistent Navigation Bar has no actual visible effect when enabled (FAIL in D93).
+- Landscape and the other three orientations were not verified (NOT VERIFIED).
+- D27 device acceptance was not completed (BLOCKED).
+- Full Live Activities expand/collapse/lock-screen/landscape lifecycle was not verified.
+- Surface size changes and real invalid-cutout-file fallback were not verified on device.
+- Camera verification covers launch and the top flash control only; it does not claim full photo/HEIF/Live Photo/video validation.
 
 ## 日志导出与问题反馈
 
