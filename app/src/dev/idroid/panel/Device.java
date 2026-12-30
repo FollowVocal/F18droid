@@ -181,7 +181,7 @@ enum Device {
      */
     @SuppressWarnings("deprecation")
     static String cameraHole(Context c, PhoneDisplay display) {
-        if (c == null || display == null) return null;
+        if (c == null || display == null || display.profile != PhoneDisplay.D93) return null;
         try {
             if (android.os.Build.VERSION.SDK_INT < 29) return null;
             android.hardware.display.DisplayManager dm =
@@ -198,29 +198,37 @@ enum Device {
             android.graphics.Rect hole = bounds.get(0);
             android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
             // Region ignores isolated move-to anchors in OEM cutout paths.
+            boolean rectangle = false;
             if (outline != null) {
                 android.graphics.Region region = new android.graphics.Region();
-                if (region.setPath(outline, new android.graphics.Region(0, 0, real.x, real.y)))
+                if (region.setPath(outline, new android.graphics.Region(0, 0, real.x, real.y))) {
                     hole = region.getBounds();
+                    rectangle = region.isRect();
+                }
             }
             if (hole.isEmpty()) return null;
-            int width = display.width, height = display.height;
-            if (width < Math.min(real.x, real.y)
-                    && c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
-                            .getBoolean(PhoneDisplay.PIXEL_PERFECT, false)) return null;
-            int navigation = navigationRoom(c);
-            return PhoneDisplay.cameraHole(width, height, display.scale, navigation, d.getRotation(),
-                    real.x, real.y, hole.left, hole.top, hole.right, hole.bottom);
+            boolean pixels = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(PhoneDisplay.PIXEL_PERFECT, false);
+            int[] nav = new int[3];
+            int rotation = d.getRotation();
+            if (android.os.Build.VERSION.SDK_INT >= 30
+                    && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) {
+                int[] raw = navigationBarInsets(c);
+                int[] live = raw == null ? null : java.util.Arrays.copyOfRange(raw, 0, 3);
+                int[] stable = raw == null ? null : java.util.Arrays.copyOfRange(raw, 3, 6);
+                int[] gestures = raw == null ? null : java.util.Arrays.copyOfRange(raw, 6, 9);
+                nav = NavigationInsets.resolve(true, live, stable, cachedNavigationInsets(),
+                        gestures, real.x, real.y);
+                // MainActivity is portrait-locked. A rotating system bar snapshot does not
+                // describe its portrait pane, so leave the Guest's native geometry in place.
+                if (rotation != 0 && (nav[0] != 0 || nav[1] != 0 || nav[2] != 0)) return null;
+            }
+            return PhoneDisplay.cutout(display.width, display.height, display.scale, nav[0], nav[1],
+                    nav[2], rotation, real.x, real.y, hole.left, hole.top, hole.right, hole.bottom,
+                    rectangle, DisplaySetting.load(c), pixels).spec;
         } catch (RuntimeException e) {
             return null;
         }
-    }
-
-    /** Persistent Android navigation bar room at the bottom, from the last real window insets. */
-    private static int navigationRoom(Context c) {
-        if (android.os.Build.VERSION.SDK_INT < 30) return 0;
-        if (!c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) return 0;
-        return Math.max(0, cachedNavigationInsets()[2]);
     }
 
     /** What is downloaded, in all. */

@@ -123,39 +123,80 @@ final class PhoneDisplay {
      */
     static String cameraHole(int width, int height, int scale, int navigation, int turns,
             int panelWidth, int panelHeight, float left, float top, float right, float bottom) {
-        if (turns < 0 || turns > 3 || navigation < 0 || !Float.isFinite(left)
-                || !Float.isFinite(top) || !Float.isFinite(right) || !Float.isFinite(bottom)
-                || left < 0 || top < 0 || right > panelWidth || bottom > panelHeight
-                || right <= left || bottom <= top) return null;
-        if (turns > 0) {
-            return cameraHole(width, height, scale, navigation, turns - 1, panelHeight, panelWidth,
-                    panelHeight - bottom, left, panelHeight - top, right);
+        return cutout(width, height, scale, 0, 0, navigation, turns, panelWidth, panelHeight,
+                left, top, right, bottom, false, DisplayMode.Mode.FIT, false).spec;
+    }
+
+    static final class Cutout {
+        final String kind, reason, spec;
+        final float centre, width, height, clearance;
+
+        Cutout(String kind, String reason, float centre, float width, float height) {
+            this.kind = kind;
+            this.reason = reason;
+            this.centre = centre;
+            this.width = width;
+            this.height = height;
+            this.clearance = centre - Math.max(28f, height + 4f) / 2;
+            spec = reason == null ? String.format(java.util.Locale.ROOT, "%.2f,%.2f,%.2f",
+                    centre, width, height) : null;
         }
-        if (width <= 0 || height <= 0 || scale <= 0 || panelWidth <= 0 || panelHeight <= panelWidth) return null;
-        int area = panelHeight - navigation;
-        if (area <= 0) return null;
-        float ratio = Math.min((float) panelWidth / width, (float) area / height);
-        float point = scale * ratio;
-        float frameW = width * ratio, frameH = height * ratio;
-        if (frameH > area + 0.01f || panelWidth - frameW > 2 * point) return null;
-        // F18 panels are taller than the matching iPhone aspect; allow the centred black seam
-        // seen on D93 at its native 402 pt (29 px total, 4.7 pt each side) and 360 pt, while
-        // still refusing a picture that stops well short of the panel.
-        if (area - frameH > 12 * point) return null;
-        float offX = Math.max(0, (panelWidth - frameW) / 2), offY = Math.max(0, (area - frameH) / 2);
-        left -= offX; right -= offX; top -= offY; bottom -= offY;
-        float across = right - left;
-        if (top <= 0) top = bottom - across;
-        if (across <= 0 || across > panelWidth * 0.3f || bottom <= top
-                || bottom > panelHeight * 0.08f
-                || Math.abs((left + right) / 2 - panelWidth / 2f) > 2 * point) return null;
-        float centre = (top + bottom) / 2 / point;
-        float heightPt = (bottom - top) / point;
-        if (top <= 0 || centre < 12 || centre > 36 || across / point > 130
-                || heightPt > 36.67f || Math.max(28f, heightPt + 4f) > 2f * (centre - 2f))
-            return null;
-        return String.format(java.util.Locale.ROOT, "%.2f,%.2f,%.2f",
-                centre, across / point, heightPt);
+    }
+
+    private static Cutout rejected(String kind, String reason) {
+        return new Cutout(kind, reason, 0, 0, 0);
+    }
+
+    static Cutout cutout(int width, int height, int scale, int navLeft, int navRight,
+            int navBottom, int turns, int panelWidth, int panelHeight, float left, float top,
+            float right, float bottom, boolean rectangle, DisplayMode.Mode mode, boolean pixelPerfect) {
+        if (turns < 0 || turns > 3 || width <= 0 || height <= 0 || scale <= 0
+                || !Float.isFinite(left) || !Float.isFinite(top) || !Float.isFinite(right)
+                || !Float.isFinite(bottom) || left < 0 || top < 0 || right > panelWidth
+                || bottom > panelHeight || right <= left || bottom <= top)
+            return rejected("invalid", "invalid dimensions or coordinates");
+        if (turns > 0)
+            return cutout(width, height, scale, navLeft, navRight, navBottom, turns - 1,
+                    panelHeight, panelWidth, panelHeight - bottom, left, panelHeight - top, right,
+                    rectangle, mode, pixelPerfect);
+        int paneW = panelWidth - navLeft - navRight, paneH = panelHeight - navBottom;
+        if (navLeft < 0 || navRight < 0 || navBottom < 0 || paneW <= 0 || paneH <= 0
+                || panelHeight <= panelWidth)
+            return rejected("invalid", "invalid portrait pane");
+        DisplayMode.Rect frame = DisplayMode.placement(mode, pixelPerfect, paneW, paneH,
+                (float) width / height, width, height);
+        float pointX = scale * (float) frame.width() / width;
+        float pointY = scale * (float) frame.height() / height;
+        float across = (right - left) / pointX;
+        float x = ((left + right) / 2 - navLeft - frame.left) / pointX;
+        if (across > panelWidth * 0.3f / pointX || across > 130)
+            return rejected("notch", "too wide");
+        if (Math.abs(x - width / (2f * scale)) > 2 || paneW - frame.width() > 2 * pointX
+                || paneH - frame.height() > 12 * pointY || bottom > panelHeight * 0.08f)
+            return rejected("unaligned", "hole outside the centred top region or frame too small");
+        // Classify against the OEM edge first. A small top letterbox is a
+        // rendering offset, never evidence that a floating circle is a window.
+        float from = (top - frame.top) / pointY;
+        float to = (bottom - frame.top) / pointY;
+        if (top > 0) return candidate("floating", (from + to) / 2, across, to - from);
+        // #5884/#5894: near-square paths may be square-drawn drops. Only an
+        // actual deep Region rectangle can try its midpoint. If that position
+        // cannot fit the padded island, try the round end before using stock.
+        if (rectangle && bottom - top > 1.75f * (right - left)) {
+            Cutout window = candidate("deep window", (from + to) / 2, across, across);
+            if (window.spec != null) return window;
+            Cutout end = candidate("round-end fallback", to - across / 2, across, across);
+            return end.spec == null ? window : end;
+        }
+        return candidate(rectangle ? "square-drawn drop" : "round end", to - across / 2, across, across);
+    }
+
+    private static Cutout candidate(String kind, float centre, float width, float height) {
+        String reason = null;
+        if (centre < 12 || centre > 36 || height <= 0 || height > 36.67f
+                || centre - Math.max(28f, height + 4f) / 2 < 2f)
+            reason = "padded island outside safe top region";
+        return new Cutout(kind, reason, centre, width, height);
     }
 
     String spec() { return mode() + "@" + scale; }

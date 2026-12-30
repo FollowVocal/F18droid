@@ -466,21 +466,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         boolean nativeSize = pixelPerfect && panelWidth > 0 && panelHeight > 0
                 && panelWidth <= width && panelHeight <= height;
-        DisplayMode.Rect placed;
-        if (nativeSize) {
-            // Upstream #1896 pixel-perfect: one guest pixel per Android pixel, centered, with
-            // black bars around it. This is distinct from DisplayMode.NATIVE, which also
-            // respects the user-selected Auto/Fit/Fill preference when pixel-perfect is off.
-            int left = Math.round((width - panelWidth) / 2f);
-            int top = Math.round((height - panelHeight) / 2f);
-            placed = new DisplayMode.Rect(left, top, left + panelWidth, top + panelHeight);
-        } else {
-            placed = DisplayMode.layout(displayMode, width, height, aspect,
-                    panelWidth, panelHeight);
-            if (DisplayMode.hairlineSnap(displayMode, width, height, aspect, panelWidth, panelHeight)) {
-                placed = new DisplayMode.Rect(0, 0, width, height);
-            }
-        }
+        DisplayMode.Rect placed = DisplayMode.placement(displayMode, pixelPerfect, width, height,
+                aspect, panelWidth, panelHeight);
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         int l = placed.left, t = placed.top, r = placed.right, b = placed.bottom;
         synchronized (lock) {

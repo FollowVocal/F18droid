@@ -90,6 +90,20 @@ final class DisplayMode {
         return new Rect(l, t, r, b);
     }
 
+    /** The exact integer frame shared by rendering, touch and cutout positioning. */
+    static Rect placement(Mode mode, boolean pixelPerfect, int width, int height,
+                          float aspect, int guestWidth, int guestHeight) {
+        if (pixelPerfect && guestWidth > 0 && guestHeight > 0
+                && guestWidth <= width && guestHeight <= height) {
+            int left = Math.round((width - guestWidth) / 2f);
+            int top = Math.round((height - guestHeight) / 2f);
+            return new Rect(left, top, left + guestWidth, top + guestHeight);
+        }
+        if (hairlineSnap(mode, width, height, aspect, guestWidth, guestHeight))
+            return new Rect(0, 0, width, height);
+        return layout(mode, width, height, aspect, guestWidth, guestHeight);
+    }
+
     /**
      * Upstream #1860 hairline compensation: a guest height rounded to an even point can leave
      * a one-pixel edge inside a screen whose physical aspect otherwise matches. In AUTO/FIT
