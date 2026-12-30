@@ -1,4 +1,7 @@
-# Building F18droid from Source (R116.8 / build 1196)
+# Building F18droid from Source (R116.8 / build 1196 Detailed Reference)
+
+> Current build entry point: [docs/BUILD.md](docs/BUILD.md). This file remains the detailed
+> reference for pinned GPU sources, patch series, and the R116.8 build configuration.
 
 This document describes the public source layout for the frozen **R116.8 / build 1196**
 baseline (public source tag `v0.1.0-alpha.1-r116.8`). It is a source-build guide only;

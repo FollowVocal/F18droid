@@ -1,4 +1,7 @@
-# F18droid Architecture Overview
+# F18droid Architecture Overview (R116.8 Historical Snapshot)
+
+> This is the earlier R116.8 baseline architecture overview, retained for history.
+> See [ARCHITECTURE.md](ARCHITECTURE.md) for the current 0.4.0 entry point.
 
 F18droid builds on the upstream `tiann/iDroid` architecture: an Android application runs
 an iOS-compatible user-space system by providing a Darwin/Mach/BSD/IOKit compatibility
@@ -6,7 +9,7 @@ kernel (`ikernel`), guest-side services and an optional GPU acceleration path. F
 keeps the existing architecture while tracking the R116.8 / build 1196 source baseline
 (public source tag `v0.1.0-alpha.1-r116.8`) and adding an independent app identity, GPU source/patch
 pinning and public source packaging. The upstream detailed
-architecture document is retained at [`docs/architecture.md`](architecture.md).
+architecture document is retained at [`docs/upstream/architecture-iDroid.md`](upstream/architecture-iDroid.md).
 
 ## High-level components
 

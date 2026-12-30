@@ -1,86 +1,73 @@
-# F18droid
+<div align="center">
+  <img src="assets/f18droid-installer-logo.svg" width="96" alt="F18droid logo">
+  <h1>F18droid</h1>
+  <p><strong>Run iOS on Android, powered by iDroid.</strong></p>
+  <p>
+    <a href="https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/release-v0.4.0-blue" alt="Release v0.4.0"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License GPL-3.0"></a>
+    · <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
+  </p>
+</div>
 
-F18droid 是基于开源 [iDroid](https://github.com/tiann/iDroid) 项目的 **Android 宿主环境实验性适配项目**，目标是在 Android 设备上运行 iOS Guest 环境。项目基于上游 `tiann/iDroid`（GPL-3.0-or-later）继续开发，面向 ARM64 Android 设备，当前固定 Guest 目标为 **iPhone14,7 / iOS 18.6.2 (22G100) / Darwin 24.6.0**。
+## Overview
 
-F18droid 与 Apple、Google、OPPO、MediaTek 及上游 iDroid 作者均无关联，未获得其认可或赞助。仓库提供源码、构建脚本、文档与 Preview 构建发布信息；**不包含 Apple 专有固件、IPSW 或系统镜像**。固件准备由用户按适用法律与 Apple 条款自行完成；项目不提供固件、系统镜像或绕过授权、签名、认证的方法。
+F18droid is an experimental project based on [tiann/iDroid](https://github.com/tiann/iDroid) that aims to run an iOS Guest environment on ARM64 Android devices. It is under active development, and not every device or feature is compatible yet.
 
-## 当前版本
+Guest targets: **iPhone 14 (`iPhone14,7` / D27, default)** and **iPhone 16 Pro (`iPhone17,1` / D93)**, using iOS 18.6.2 (22G100) / Darwin 24.6.0. No Apple firmware, IPSW, or system images are included; prepare firmware separately under your own legal and Apple terms.
 
-- **Version:** F18droid **0.4.0**（Public Release / CURRENT STABLE BASELINE）
-- **versionName / versionCode:** `0.4.0` / `1522`
-- **Git Tag / Commit:** `v0.4.0` / `93ada4eb5a576da8913e787548cd2598c87be790`
-- **Release branch:** `release/v0.4.0`
-- **Package ID:** `org.f18droid.panel.preview`
-- **Guest target:** `iPhone14,7`, iOS 18.6.2（22G100）
-- **Signing:** Existing Preview internal test certificate (`preview-test.jks`; SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`; DN contains `NOT FOR RELEASE`). **This is not a Google Play production signing certificate.**
-- **APK:** `F18droid-0.4.0.apk`（29,207,244 bytes）
-- **APK SHA-256:** `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18`
+<p align="center">
+  <img src="assets/screenshots/d93-home-0.4.0.png" width="250" alt="F18droid 0.4.0 D93 Home screen with Dynamic Island">
+  <br><sub>F18droid 0.4.0 on the D93 (iPhone 16 Pro) profile — real device screenshot, resized.</sub>
+</p>
 
-> 0.4.0 is the R118.6 display-system stable baseline, released from audited source with the existing Preview signing identity for in-place upgrades. It is a public Preview-signed stable baseline, not a Google Play production build.
+## Current Release
 
-## 0.4.0 Highlights
+**F18droid 0.4.0** is the current public release, built from the audited R118.6 display baseline with the existing Preview signing identity for in-place upgrades.
 
-- **Dynamic Island geometry:** bounded native aperture height, top safe gap and side content scale; status bar avoids the island.
-- **Real DisplayCutout handling:** reads the real Android DisplayCutout Region, classifies camera windows, rejects invalid Regions and falls back to the original geometry.
-- **Runtime cutout refresh:** Auto/Fill/Native/Pixel-perfect refresh `.idroid-camera-hole`; `none` falls back to the original SystemAperture. Non-fullscreen modes do not pursue physical cutout alignment.
-- **SpringBoard preference protection:** atomic updates preserve Managed/mobile plist keys, ownership, mode and SELinux xattrs.
-- **Automated tests:** PhoneDisplay/DisplayCutout/ApertureGeometry/display mode/display defaults/display settings/fwprep SpringBoard preference tests.
-- **SystemAperture:** native standby and compact Live Activity compatibility only; full Live Activities lifecycle is not claimed.
-- **In-place upgrade:** 1521 → 1522 `adb install -r` verified on DEV-B with UID `10501`, package, signature and data preserved.
+| Version / versionCode | Git tag | Release commit | APK | APK SHA-256 |
+| --- | --- | --- | --- | --- |
+| `0.4.0` / `1522` | [`v0.4.0`](https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0) | `93ada4eb5a576da8913e787548cd2598c87be790` | `F18droid-0.4.0.apk` (29,207,244 bytes) | `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18` |
 
-### Not included in 0.4.0
+[Download APK](https://github.com/FollowVocal/F18droid/releases/download/v0.4.0/F18droid-0.4.0.apk) · [SHA256SUMS](https://github.com/FollowVocal/F18droid/releases/download/v0.4.0/SHA256SUMS) · [Release notes](https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0) · [Installation guide](docs/INSTALL.md) · [Changelog](CHANGELOG.md)
 
-Apple Photographic Styles, Tone/Color palettes, full Live Activities lifecycle, Bilibili IJK/XPC fixes, cellular network or Bluetooth adaptation. Turnip/Vulkan driver is packaged with the same driver/LICENSES hashes as 1521; being packaged does **not** mean full Adreno 840 hardware compatibility is verified.
+Older Releases and tags remain on [GitHub Releases](https://github.com/FollowVocal/F18droid/releases). Archived 1506, 1507, and 1521 assets are preserved separately and are not deleted or replaced by 0.4.0.
 
-## Downloads
+## Key Features
 
-GitHub Releases: **https://github.com/FollowVocal/F18droid/releases**
+- **Display:** iOS Guest display and D93 (iPhone 16 Pro) profile; real Android `DisplayCutout` detection with camera-window classification and invalid-data fallback; Dynamic Island geometry, status-bar avoidance, and runtime cutout refresh; native SystemAperture standby/compact states (full Live Activities lifecycle not claimed); SpringBoard lock-screen preference protection.
+- **Camera and Imaging:** camera capture and video recording, camera enable/disable; D93 0.5× ultra-wide, 1×/2×, and 5× telephoto compatibility shortcut; Live Photo capture and metering; HEIF/HEIC bridge, EXIF injection, and Android media-store metadata sync. *Partially validated on D93; the 0.4.0 smoke test covered launch and the top flash control only — see [docs/CAMERA.md](docs/CAMERA.md).*
+- **Graphics:** Reims VGPU and Metal2Vulkan; GLES2/GLES3 compatibility; Mesa Turnip/Freedreno integration in the default GPU build alongside the Android system Vulkan driver. **Turnip is packaged, but full hardware compatibility on Adreno 840 is NOT VERIFIED** — see [docs/GPU.md](docs/GPU.md).
+- **System:** Wi-Fi link/SSID/IPv4 sync with the Android host; storage analysis, cleanup preview, sparse/duplicate-file detection, and historical log management; SpringBoard configuration protection and Preview in-place upgrade continuity. Cellular and Bluetooth adaptation are not complete and are not claimed as supported.
 
-Current release **F18droid 0.4.0**:
+## Device Compatibility
 
-- Release page: https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0
-- APK: `F18droid-0.4.0.apk` (29,207,244 bytes)
-- APK SHA-256: `191cef45a8ba6281123a3bd5497cf54329f0e77d04d7cbb9df1453b3f8a17c18`
-- Checksums and docs: `SHA256SUMS`, `CHANGELOG-R118.6.md`, `RELEASE-NOTES.md`, `KNOWN-ISSUES.md`, `INSTALL-GUIDE.md`
+| Target | Status | Notes |
+| --- | --- | --- |
+| D93 / iPhone 16 Pro (`iPhone17,1`) | **Verified — baseline display only**; overall **Partially verified** | Portrait display, Dynamic Island, status-bar avoidance, and 1521 → 1522 in-place upgrade verified on real D93. |
+| D27 / iPhone 14 (`iPhone14,7`, default) | **Not verified** | Independent 0.4.0 D27 acceptance was not completed; D93 results are not generalised to D27. |
+| Other Android devices and GPUs | **Not verified** | The 0.4.0 smoke test used one OPPO PLJ110 / Android 17 device; this is not a compatibility list. |
 
-Historical baseline 1506 remains the rollback asset; 1507 remains an experimental GPU asset; 1521 remains the historical R118.6 device-acceptance candidate. See `VERSION-BASELINE.md`.
+Unverified features and orientations are tracked in [docs/DEVICE-COMPATIBILITY.md](docs/DEVICE-COMPATIBILITY.md), not treated as confirmed bugs.
 
-### Install and upgrade
+## Installation
 
-1. Download the APK and `SHA256SUMS` from the Release page and verify the SHA-256.
-2. This build uses the existing Preview internal test certificate, **not a Google Play production signature**; only install APKs from this repository's Releases.
-3. Existing `org.f18droid.panel.preview` 0.3.x Preview installs can upgrade in place with `adb install -r F18droid-0.4.0.apk` when the versionCode increases and the signing certificate is unchanged.
-4. **Do not uninstall the old version, clear app data or rebuild the Guest root.** If a signature mismatch occurs, stop and report it instead of clearing data.
-5. Firmware/Apple system images are not included in this repository; prepare the Guest environment according to project documentation.
+1. Download `F18droid-0.4.0.apk` and `SHA256SUMS` from the [v0.4.0 Release](https://github.com/FollowVocal/F18droid/releases/tag/v0.4.0), then verify the APK's SHA-256.
+2. Install over an existing Preview build (`org.f18droid.panel.preview`, same certificate). **Do not uninstall the old version, clear app data, or rebuild the Guest root.**
+3. First launch may take tens of seconds; swipe up from the lock screen to unlock. Stop and report signature or boot failures instead of clearing data.
+
+**Signing:** 0.4.0 uses the existing Preview internal test certificate (`preview-test.jks`; SHA-256 `f1fea0f5c805ebe27a3e6c9d4a3cf649a0707fd15e1b05cd2142ee2389fe5b8f`; DN contains `NOT FOR RELEASE`) — **not a Google Play production signing certificate**. See [docs/INSTALL.md](docs/INSTALL.md) for upgrade, rollback, and troubleshooting.
 
 ## Known Issues
 
-See [KNOWN-ISSUES.md](KNOWN-ISSUES.md). Current highlights:
+Only confirmed failures are listed here; unverified items are under Verification Coverage in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md).
 
-- Persistent Navigation Bar has no actual visible effect when enabled (FAIL in D93).
-- Landscape and the other three orientations were not verified (NOT VERIFIED).
-- D27 device acceptance was not completed (BLOCKED).
-- Full Live Activities expand/collapse/lock-screen/landscape lifecycle was not verified.
-- Surface size changes and real invalid-cutout-file fallback were not verified on device.
-- Camera verification covers launch and the top flash control only; it does not claim full photo/HEIF/Live Photo/video validation.
+- **Persistent Navigation Bar** has no visible effect when enabled (setting persists, bar is not shown; D93 FAIL).
+- **Bilibili official IJK player** detail page shows a black screen; unresolved in 0.4.0.
 
-## 日志导出与问题反馈
+## Documentation
 
-1. 复现问题后、**再次启动 F18droid 之前**导出日志（每次 Guest 启动会覆盖部分日志）。
-2. 打开 F18droid → **Settings → Input & Logs → Export input-related logs**，或 **Settings → Advanced → Share logs**；选择系统分享目标保存 ZIP。
-3. 当前归档为 `F18droid-logs-YYYYMMDD-HHMMSS.zip`，内部目录为 `F18droid-logs/`；旧版 `idroid-logs-*.zip` 仍可由仓库脚本读取。
-4. 通过 [Bug report 模板](.github/ISSUE_TEMPLATE/bug.yml) 提交到 https://github.com/FollowVocal/F18droid/issues 。请附上日志 ZIP，并说明设备型号、Android 版本、F18droid 版本/versionCode、是否覆盖安装、复现步骤与预期结果。
-5. 提交前请检查并移除个人敏感信息；**不要**在 Issue 或日志中上传 APK、Apple 固件/系统镜像、keystore、密码、令牌、设备序列号或含敏感信息的原始日志。
+[Installation](docs/INSTALL.md) · [Architecture](docs/ARCHITECTURE.md) · [Build](docs/BUILD.md) · [Device Compatibility](docs/DEVICE-COMPATIBILITY.md) · [GPU](docs/GPU.md) · [Camera](docs/CAMERA.md) · [Development](docs/DEVELOPMENT.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Known Issues](docs/KNOWN-ISSUES.md) · [License](LICENSE) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Docs Index](docs/README.md) · [Version Baseline](VERSION-BASELINE.md) · [Third-Party Notices](THIRD-PARTY-NOTICES.md) · [Trademarks](TRADEMARKS.md)
 
-## 构建、文档与许可
+## Disclaimer
 
-- 构建说明：[BUILDING.md](BUILDING.md)、[BUILD.md](BUILD.md)
-- 变更记录：[CHANGELOG.md](CHANGELOG.md)
-- 已知问题：[KNOWN-ISSUES.md](KNOWN-ISSUES.md)
-- 支持范围：[SUPPORT.md](SUPPORT.md)
-- 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
-- 许可证：GPL-3.0-or-later，见 [LICENSE](LICENSE)
-- 上游署名与第三方组件：[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)、[MODIFICATIONS.md](MODIFICATIONS.md)
-- 上游源码：https://github.com/tiann/iDroid
-
-本项目保留上游版权声明、许可证与 Fork 关联；F18droid 名称、图标与启动图仅为项目标识，不主张上游 iDroid 的名称、标志或图片权利。
+F18droid is an independent, unofficial experimental project — **not affiliated with, endorsed by, or sponsored by Apple, Google, OPPO, MediaTek, or the upstream tiann/iDroid authors**, and it claims no Apple authorization. It is based on open-source [tiann/iDroid](https://github.com/tiann/iDroid) and retains upstream copyright, license, and attribution notices. No Apple proprietary firmware, IPSW, or system images are included; do not use it to bypass authorization, signing, or authentication. See [LICENSE](LICENSE), [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), [TRADEMARKS.md](TRADEMARKS.md), and [licenses/](licenses/).

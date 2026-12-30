@@ -1,100 +1,99 @@
 name: Bug report
-description: Report a source/build/alpha runtime issue (no private logs or signing keys)
-labels: [bug]
+description: Report a reproducible F18droid problem (never include secrets, APKs, firmware, or private logs)
+title: "[Bug] "
+labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Before reporting:** read `KNOWN-ISSUES.md` and `docs/GPU-SUPPORT-MATRIX.md`. Public Preview APKs are available only from this repository's GitHub Releases; do not attach APKs, firmware, signing keys or private logs. Do not include keystores, passwords, tokens, device serial numbers, local absolute paths or private logs.
+        **Before reporting:** read the [Known Issues](https://github.com/FollowVocal/F18droid/blob/main/docs/KNOWN-ISSUES.md) and search existing issues, including closed ones.
+
+        **Privacy reminder:** do not upload passwords, tokens, signing keys, keystores, device serial numbers, personal photos, Apple firmware/IPSW files, APKs, local absolute paths, or unredacted system logs. Redact screenshots and logs before attaching them. Use only APKs from the official GitHub Releases.
   - type: checkboxes
     id: checks
     attributes:
       label: Checks
       options:
-        - label: I read KNOWN-ISSUES.md and searched existing issues.
+        - label: I read the Known Issues and searched existing issues.
           required: true
-        - label: I am not attaching an APK, firmware, private log or signing credential.
+        - label: I removed passwords, serial numbers, private photos, local paths, and other sensitive data from this report.
+          required: true
+        - label: I am not uploading APKs, Apple firmware, system images, keystores, or unredacted private logs.
           required: true
   - type: input
     id: version
     attributes:
-      label: F18droid version / baseline
-      placeholder: "0.3.0-preview (1239)"
+      label: F18droid version and versionCode
+      description: Version shown in the app, for example 0.4.0 (1522).
+      placeholder: "0.4.0 (1522)"
     validations:
       required: true
   - type: input
-    id: device
+    id: android_host_model
     attributes:
-      label: Device, SoC/GPU, Android version (and Vulkan driver if known)
-      placeholder: "e.g. OPPO PMX110, Android 17, GPU/driver ..."
+      label: Android host model
+      description: Device model and SoC/GPU if known. Do not include a serial number.
+      placeholder: "e.g. OPPO PLJ110"
+    validations:
+      required: true
+  - type: input
+    id: android_version
+    attributes:
+      label: Android version
+      description: Android version and OEM skin if known.
+      placeholder: "e.g. Android 17 / ColorOS"
     validations:
       required: true
   - type: dropdown
-    id: install_path
+    id: guest_model
     attributes:
-      label: Install / upgrade path
+      label: Guest model / profile
       options:
-        - Fresh install on a clean device
-        - In-place upgrade from R116.5 / 1171
-        - In-place upgrade from R116.8 candidate 1193 / 1194 / 1195
-        - In-place upgrade from an earlier version (specify below)
-        - Built from public source (not a distributed APK)
+        - D93 / iPhone 16 Pro (iPhone17,1)
+        - D27 / iPhone 14 (iPhone14,7)
+        - Other or unsure
+        - Built from source / custom profile
     validations:
       required: true
-  - type: dropdown
-    id: area
+  - type: textarea
+    id: description
     attributes:
-      label: Area
-      options:
-        - Build / dependency / source completeness
-        - Kernel / initialization
-        - GPU host / metal2vulkan / reims-vgpu
-        - Guest component (camera/audio/DNS/installer/clipboard)
-        - App UI / FPS overlay / settings shortcut
-        - Documentation / license notice
-        - Other
+      label: Problem description
+      description: One-sentence summary of what went wrong.
     validations:
       required: true
-  - type: checkboxes
-    id: gpu_focus
-    attributes:
-      label: Relevant R116.8 GPU change (if known)
-      options:
-        - label: "#1989 Surface Block release"
-        - label: "#2413 Threadgroup Pointer PHI"
-        - label: "#2495 Command Waiter"
-        - label: "#2768 Metallib Wrapper"
-        - label: "#2840 Viewport Transform Selector"
-        - label: "#3061 16-bit storage capability"
-        - label: "#3445 CommandBuffer handler lifetime"
-        - label: "#3658 GPU PCI ID adaptation"
-        - label: "#3663 Pipeline permanent-failure cache"
-        - label: "#2772 A+B sampler / vertex stride"
-        - label: "Shader Translator 2473 / first launch after upgrade"
-        - label: "GPU initialization state machine / fallback / Vulkan Adapter / PeerWatcher"
-        - label: "Kernel build configuration consistency"
-        - label: "Occasional display flicker (root cause unconfirmed)"
-        - label: Not sure / not GPU related
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce / build command
-      description: Include commands, branch/tag and configuration files (redact local paths/secrets).
+      label: Steps to reproduce
+      description: Numbered steps from launching F18droid to the failure.
+      placeholder: "1. ...\n2. ...\n3. ..."
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected vs actual behaviour
+      label: Expected result
     validations:
       required: true
   - type: textarea
-    id: logs
+    id: actual
     attributes:
-      label: Redacted logs or static evidence (optional)
-      description: Remove personal paths, serial numbers, account IDs and sensitive data. Do not attach Apple firmware or proprietary binaries.
+      label: Actual result
+    validations:
+      required: true
   - type: textarea
-    id: verified
+    id: evidence
     attributes:
-      label: Verification scope
-      description: State whether this was observed on a real device or is a static/source check. Unverified device/feature claims must be labeled as such.
+      label: Screenshots or logs
+      description: Attach redacted screenshots or exported F18droid-logs-*.zip. Write "N/A" if unavailable. Never attach serial numbers, private photos, passwords, tokens, or unredacted logs.
+      placeholder: "Redacted screenshot or log summary; N/A if unavailable"
+    validations:
+      required: false
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Upgrade path, display mode, camera mode, or other relevant configuration.
+    validations:
+      required: false

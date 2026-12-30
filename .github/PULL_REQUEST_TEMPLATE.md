@@ -1,26 +1,37 @@
-## Summary
+## Purpose
 
-<!-- What does this change and why? -->
+<!-- Why is this change needed? Link the problem or issue. -->
 
-## Affected area
+## Scope of changes
 
-- [ ] App / UI / resources
-- [ ] Kernel / initialization / swap / network / security boundary (requires owner review)
-- [ ] GPU host / patches / third_party snapshots
-- [ ] Guest component
-- [ ] Build scripts / dependencies / license notices
-- [ ] Documentation only
+<!-- List files/areas changed and what is explicitly out of scope. -->
 
-## Verification
+## Related issue
 
-- [ ] Host tests run (list below)
-- [ ] Static/source check only (no device claim)
-- [ ] Device test performed (device/Android/GPU details below; redact serials)
+<!-- Fixes #... / Relates to #... / None -->
 
-## Safety / licensing checklist
+## Test results
 
-- [ ] No keystore, password, token, local path, serial, private log or Apple firmware added
-- [ ] `app/standalone.properties` still contains placeholders only
-- [ ] No APK or automatic publish/release workflow added
-- [ ] Upstream copyright/license/trademark notices preserved
-- [ ] GPU patch/source mapping stays in sync (`SOURCE-MAPPING.md`)
+- Commands or checks run:
+- Results:
+- Device verification: <!-- Pass/fail/partial/not verified; include model and Android version without serial numbers. -->
+- Documentation-only changes: <!-- yes/no -->
+
+## Impact
+
+- **Guest:** <!-- No / Yes — describe affected Guest services or data -->
+- **CameraLink:** <!-- No / Yes — describe affected capture, zoom, Live Photo, or metadata paths -->
+- **GPU:** <!-- No / Yes — describe affected GPU host, drivers, or shaders -->
+- **Requires device verification:** <!-- No / Yes — which device/profile and scenario -->
+
+## Rollback
+
+<!-- How can this change be reverted independently? Note any data or compatibility risk. -->
+
+## Checklist
+
+- [ ] Change is focused on one topic and can be independently reverted.
+- [ ] No keystores, passwords, tokens, local paths, device serial numbers, private logs, APKs, or Apple firmware are included.
+- [ ] Tests are reported accurately; unverified device behavior is labeled as such.
+- [ ] Upstream copyright, license, and notice files remain intact.
+- [ ] Documentation and relative links are updated if paths or behavior changed.

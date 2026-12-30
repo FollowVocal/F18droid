@@ -1,0 +1,50 @@
+name: repository-check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docs-and-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check documentation links
+        run: python3 scripts/check-docs.py
+
+      - name: Check repository hygiene
+        run: python3 scripts/check-repo-hygiene.py
+
+      - name: Check build configuration and script syntax
+        run: |
+          test -f app/standalone.properties
+          grep -q '^PROJECT_NAME=F18droid' app/standalone.properties
+          test -f scripts/build-apk.sh
+          test -f tools/fwprep/go.mod
+          sh -n scripts/build.sh
+          sh -n scripts/build-apk.sh
+          sh -n scripts/build-fwprep.sh
+          python3 -m py_compile scripts/check-docs.py scripts/check-repo-hygiene.py
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Run Go tests
+        working-directory: tools/fwprep
+        run: go test ./...
+
+      - name: Run host Python tests
+        run: python3 -m unittest tests/host/test_device_profile.py tests/host/test_install_ipa_profiles.py

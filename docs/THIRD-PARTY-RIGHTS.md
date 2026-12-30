@@ -1,5 +1,9 @@
 # Third-Party Rights Review — F18droid v0.1.0 Alpha 1 Public Source
 
+> Historical file-level review for the R116.8 public-source snapshot. For F18droid 0.4.0
+> packaging, the default GPU build includes Mesa Turnip (MIT); build-time Turnip notices
+> are generated into the APK. See [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).
+
 This document records the file-level review for the public source release, reusing the
 R115-FINAL and R116.5 public-source audits and applying the owner's clarifications for
 R116.8. It distinguishes **copyright
@@ -105,7 +109,7 @@ cleared for public distribution.
   activation/authentication/cloud domains remain prohibited and no security/trust
   semantics are changed.
 - `app/res/raw/service_registry_r95.json`: service registry data referencing system
-  daemons; and docs/tests with related notes (`docs/architecture.md`, `CONTRIBUTING.md`).
+  daemons; and docs/tests with related notes (`docs/upstream/architecture-iDroid.md`, `CONTRIBUTING.md`).
 
 No standalone `hacktivation`/`activation` patch file or secret credential was found.
 
@@ -171,10 +175,11 @@ No standalone `hacktivation`/`activation` patch file or secret credential was fo
   accompany the unmodified crates fetched by `cargo fetch`. No vendored Rust crate
   source is claimed; only lockfiles and the project's own Rust workspace sources are
   included.
-- **Mesa / Turnip / PanVK**: optional `mesa` pin and patches under `gpu/patches/mesa/`
-  exist for experiments; not vendored in `third_party/`, not included in the R116.8 APK,
-  and PanVK is not officially integrated. If distributed later, include their source and
-  MIT license texts.
+- **Mesa / Turnip / PanVK**: for 0.4.0, Mesa Turnip (MIT) is included in the default GPU
+  build and its notices are generated at build time. Mesa source is not vendored in
+  `third_party/`; an optional `mesa` pin and patches live under `gpu/patches/mesa/`.
+  PanVK is not officially integrated. This replaces the R116.8 note that no Turnip library
+  was packaged.
 - **Apple/Google/upstream trademarks**: no affiliation/endorsement; `LICENSE`,
   `TRADEMARKS.md` and `licenses/TRADEMARKS.md` retained. No Apple firmware, IPSW or
   system image is included.

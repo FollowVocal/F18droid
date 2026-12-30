@@ -1,4 +1,7 @@
-# GPU Support Matrix — R116.8 / build 1196
+# GPU Support Matrix — R116.8 / build 1196 (Historical Snapshot)
+
+> This matrix records the earlier R116.8 evidence scope. For the 0.4.0 entry point and
+> current Turnip packaging boundary, see [GPU.md](GPU.md).
 
 This document states what is **actually verified** for the public R116.8 source baseline
 and what is only upstream evidence, optional future work, or unverified. It is not a

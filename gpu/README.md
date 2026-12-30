@@ -1,5 +1,9 @@
 # Hardware rendering
 
+> Engineering notes retained from R116.8 and upstream development. Some test environments
+> mentioned below are not F18droid 0.4.0 validation results. For current 0.4.0 scope,
+> Turnip packaging, and GPU evidence limits, start with [docs/GPU.md](../docs/GPU.md).
+
 The app uses CPU rendering on Android 10. The GPU host needs Android 11 or later.
 On Android 11 the display link assigns each live buffer an ID until the reader removes it.
 On Android 12 and later it uses the platform buffer IDs.
@@ -287,7 +291,7 @@ one per line, which replaces the host's `-v` for that boot.
   ended the host once). The app's host: `adb shell run-as dev.idroid.panel sh -c 'kill
   -USR1 $(pidof libgpuhost.so)'`, into `files/gpu-host.log`.
 - `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
-  ([docs/development.md](../docs/development.md)); the app's, as the app's user, into
+  ([docs/upstream/development-iDroid.md](../docs/upstream/development-iDroid.md)); the app's, as the app's user, into
   `files/ikernel.log`.
 - `HOST_ENV='REIMS_VGPU_LOG=warn,reims_vgpu::trip=debug'`: the library's own times for
   each stage of a command buffer (it costs frame rate).

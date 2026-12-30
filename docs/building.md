@@ -1,4 +1,7 @@
-# Building & Staging
+# Building & Staging (Upstream Reference)
+
+> Upstream iDroid staging/build reference retained for history. For F18droid 0.4.0, start
+> with [BUILD.md](BUILD.md).
 
 How to build iDroid from source, package the Android APK, deploy from a computer with
 `scripts/demo.sh`, and organize host-side firmware files under `work/`.

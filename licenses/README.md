@@ -14,6 +14,7 @@ repository.
 | `reims-vgpu/` | License texts for reims-vgpu (including GPL/LGPL texts) |
 | `libadrenotools/` | BSD-2-Clause license text for libadrenotools |
 | `linkernsbypass/` | BSD-2-Clause license text for linkernsbypass (bundled submodule of libadrenotools) |
+| Mesa / Turnip | MIT-licensed; not vendored here. The default 0.4.0 GPU build compiles Turnip and embeds generated Mesa/Turnip notices into the APK; build recipe in `scripts/build-gpu.sh` |
 
 Upstream component license files are also kept inside `third_party/metal2vulkan/`,
 `third_party/reims-vgpu/`, `third_party/libadrenotools/` and

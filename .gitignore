@@ -1,13 +1,60 @@
-/work/
+# Build outputs and caches
 /build/
-__pycache__/
-.DS_Store
+/work/
+/out/
+/target/
+app/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.o
+*.so.tmp
 
-# Local signing material and private evidence (never commit)
+# Local signing material and secrets (never commit)
 *.jks
 *.keystore
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
 pass.txt
+password*.txt
+*secret*.txt
 keystore.properties
+signing.properties
 local.properties
 app/standalone.local.properties
+app/preview.local.properties
+.env
+.env.*
+
+# Private logs, device evidence, firmware, and archives
 /local-evidence/
+/evidence-*/
+F18droid-logs-*/
+idroid-logs-*/
+*.log
+*.log.gz
+*.ips
+*.ipsw
+*.dmg
+*.img
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
+*.swp
+
+# Python, Node, and Rust local artifacts
+__pycache__/
+*.pyc
+*.pyo
+node_modules/
+/target/
+/tools/fwprep/tools/fwprep
