@@ -118,7 +118,10 @@ public final class MainActivity extends Activity {
         homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
         fpsOverlayEnabled = Ui.showIosFps(this);
         setContentView(panelContainer(panel, fpsOverlayEnabled));
-        zoomBar = new CameraZoomBar(this);
+        // The D27 and D93 native platters drive the logical Camera2 preview.
+        // Retain the compatibility control for other Guest profiles.
+        if (device != Device.IOS18 && device != Device.IPHONE16PRO)
+            zoomBar = new CameraZoomBar(this);
         if (hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
