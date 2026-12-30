@@ -5,7 +5,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdbool.h>
-#include <math.h>
+#include "ApertureGeometry.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,8 +19,7 @@
 // in points, the centre from the top. The bar is level with the hole then, also on a phone given
 // a Dynamic Island, and the island grows out of the hole as an iPhone's does out of its sensors.
 struct Box { double x, y, width, height; };
-static const double kWidth = 402, kIsland = 95, kCentre = 74.5, kFont = 16, kHeight = 36.67;
-static const double kGap = 2, kContent = 28;  // around the hole; for the island's icons
+static const double kWidth = 402, kIsland = 95, kCentre = 74.5, kFont = 16;
 static Class (*originalProvider)(id, SEL, id, id);
 static struct Box (*originalNotch)(id, SEL);
 static double (*originalLeading)(id, SEL), (*originalTrailing)(id, SEL);
@@ -86,13 +85,8 @@ static double sensorScale(id self) {
 }
 
 static struct Extent island(double wide, double scale) {
-  double width = kIsland * wide / kWidth, height = kHeight * wide / kWidth;
-  if (height < kContent) height = kContent;
-  if (height < holeHeight + 2 * kGap) height = holeHeight + 2 * kGap;
-  if (width < holeWidth + 4 * kGap) width = holeWidth + 4 * kGap;
-  // Cap the visible island itself, even after backing-pixel rounding.
-  double cap = fmin(kHeight, 2 * (line - kGap));
-  height = fmin(round(height * scale / 2), floor(cap * scale / 2)) * 2 / scale;
+  double width = fmax(kIsland * wide / kWidth, holeWidth + 4 * kGap);
+  double height = apertureHeight(kHeight * wide / kWidth, line, holeHeight, scale);
   // An even number of pixels has a middle on the pixels of a screen that has one too.
   return (struct Extent){__builtin_round(width * scale / 2) * 2 / scale,
                          height};
@@ -146,7 +140,7 @@ static void content(id self, SEL cmd) {
   originalContent(self, cmd);
   id element = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("elementView"));
   BOOL card = element && ((id (*)(id, SEL))objc_msgSend)(element, sel_registerName("customTransformView")) == self;
-  double by = card || !(contentScale > 0 && contentScale <= 1) ? 1 : contentScale;
+  double by = apertureContentScale(contentScale, card);
   struct Transform t = {{by, 0, 0, 0, 0, by, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
   id layer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
   ((void (*)(id, SEL, struct Transform))objc_msgSend)(layer, sel_registerName("setSublayerTransform:"), t);
@@ -182,18 +176,8 @@ __attribute__((constructor)) static void installStatusBar(void) {
       !returns(fixed, "leadingCenteringEdgeInset", "d16@0:8") ||
       !returns(fixed, "trailingCenteringEdgeInset", "d16@0:8") ||
       !returns(object_getClass(split), "baseFontSize", "d16@0:8")) return;
-  const char *camera = getenv("IDROID_CAMERA_HOLE");
-  double hole[3] = {0};
-  bool valid = camera != NULL;
-  for (int i = 0; valid && i < 3; ++i) {
-    char *end = NULL;
-    hole[i] = strtod(camera, &end);
-    valid = end != camera && isfinite(hole[i]) && *end == (i < 2 ? ',' : '\0');
-    if (valid && i < 2) camera = end + 1;
-  }
-  double padded = fmax(kContent, hole[2] + 2 * kGap);
-  if (valid && hole[0] >= 12 && hole[0] <= 36 && hole[1] > 0 && hole[1] <= 130 &&
-      hole[2] > 0 && hole[2] <= kHeight && padded <= 2 * (hole[0] - kGap) + 0.02) {
+  double hole[3];
+  if (apertureReadHole(getenv("IDROID_CAMERA_HOLE"), hole)) {
     line = hole[0];
     holeWidth = hole[1];
     holeHeight = hole[2];

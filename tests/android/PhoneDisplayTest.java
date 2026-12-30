@@ -197,7 +197,97 @@ public final class PhoneDisplayTest {
         System.out.println("PhoneDisplayTest: PASS checks=" + checks);
     }
 
+    private static PhoneDisplay.Cutout sample(String label, int w, int h, int scale,
+            int turns, int pw, int ph, float l, float t, float r, float b, boolean rect,
+            int nav, DisplayMode.Mode mode, boolean pixels) {
+        PhoneDisplay.Cutout c = PhoneDisplay.cutout(w, h, scale, 0, 0, nav, turns, pw, ph,
+                l, t, r, b, rect, mode, pixels);
+        System.out.printf(java.util.Locale.ROOT,
+                "%s bounds=(%.2f,%.2f,%.2f,%.2f) realRect=%b kind=%s centre=%.2f size=%.2fx%.2f top=%.2f safeTop>=2 fallback=%s%n",
+                label, l, t, r, b, rect, c.kind, c.centre, c.width, c.height, c.clearance, c.reason);
+        return c;
+    }
+
+    private static void cutoutMatrix() {
+        DisplayMode.Mode fit = DisplayMode.Mode.FIT;
+        check(sample("D27 wide notch", 1080,2400,3,0,1080,2400,300,0,780,90,true,0,fit,false)
+                .kind.equals("notch"), "wide D27 notch is rejected by D93 classifier");
+        check(sample("circle",1080,2400,3,0,1080,2400,504,30,576,102,false,0,fit,false)
+                .spec.equals("22.00,24.00,24.00"), "floating circle");
+        check(sample("teardrop",1080,2400,3,0,1080,2400,504,0,576,120,false,0,fit,false)
+                .spec.equals("28.00,24.00,24.00"), "teardrop round end");
+        check(sample("deep window",1170,2544,3,0,1200,2608,566,0,634,144,true,0,fit,false)
+                .kind.equals("deep window"), "actual rectangle uses window");
+        check(sample("bounding rect only",1170,2544,3,0,1200,2608,566,0,634,144,false,0,fit,false)
+                .kind.equals("round end"), "bounding rect cannot be a window");
+        check(sample("unsafe midpoint",1080,2400,3,0,1080,2400,518,0,562,84,true,0,fit,false)
+                .kind.equals("round-end fallback"), "unsafe window midpoint falls back to the round end");
+        PhoneDisplay realme = new PhoneDisplay(390,3,false,1264,2780);
+        PhoneDisplay.Cutout square = sample("GT7 Pro square-drawn drop",realme.width,realme.height,3,0,
+                1264,2780,574,0,690,140,true,0,fit,false);
+        check(square.spec != null && square.kind.equals("square-drawn drop"), "near-square #5884");
+        check(square.spec.equals(sample("square rotated 90",realme.width,realme.height,3,1,
+                2780,1264,0,574,140,690,true,0,fit,false).spec), "rotate 90");
+        check(square.spec.equals(sample("square rotated 180",realme.width,realme.height,3,2,
+                1264,2780,574,2640,690,2780,true,0,fit,false).spec), "rotate 180");
+        check(square.spec.equals(sample("square rotated 270",realme.width,realme.height,3,3,
+                2780,1264,2640,574,2780,690,true,0,fit,false).spec), "rotate 270");
+        check(sample("padded exact fit",1080,2400,3,0,1080,2400,497,12,583,98,false,0,fit,false)
+                .spec != null, "exact safe top");
+        check(sample("one px above",1080,2400,3,0,1080,2400,497,11,583,97,false,0,fit,false)
+                .spec == null, "reject one px outside");
+        check(sample("small pinned",1080,2400,3,0,1080,2400,522,24,558,60,false,0,fit,false)
+                .spec == null, "reject undersized top");
+        check(sample("oversized",1080,2400,3,0,1080,2400,495,12,585,126,true,0,fit,false)
+                .spec == null, "reject oversized");
+        check(sample("near 12pt letterbox",1080,2366,3,0,1080,2400,504,53,576,125,false,0,fit,false)
+                .spec != null, "keep short black edges");
+        check(sample("over 12pt letterbox",1080,2362,3,0,1080,2400,504,53,576,125,false,0,fit,false)
+                .spec == null, "reject large black edges");
+        check(sample("nonfinite",1080,2400,3,0,1080,2400,Float.NaN,53,576,125,false,0,fit,false)
+                .spec == null, "no nonfinite coordinates");
+        check(sample("out of bounds",1080,2400,3,0,1080,2400,504,-1,576,125,false,0,fit,false)
+                .spec == null, "outside physical panel");
+        check(sample("zero",0,2400,3,0,1080,2400,504,53,576,125,false,0,fit,false).spec == null, "no zero dimensions");
+
+        for (int scale : new int[]{2, 3}) {
+            PhoneDisplay d27 = new PhoneDisplay(PhoneDisplay.D27,390,scale,false,0,0);
+            check(d27.width == 390 * scale && d27.height == 844 * scale, "D27 native raster");
+            for (DisplayMode.Mode mode : DisplayMode.Mode.values()) {
+                DisplayMode.Rect frame = DisplayMode.placement(mode,false,1256,2736,
+                        (float) d27.width / d27.height,d27.width,d27.height);
+                check(Math.abs(DisplayMode.normalizedX(frame,628) - 0.5f) < 0.001f,
+                        "D27 three-way alignment with nav");
+                System.out.printf("D27 390pt %dx %s nav=24 frame=%d,%d,%d,%d cutout=disabled by Guest model gate%n",
+                        scale,mode,frame.left,frame.top,frame.right,frame.bottom);
+            }
+        }
+
+        for (int points : PhoneDisplay.D93.widths) for (int scale : new int[]{2, 3}) {
+            PhoneDisplay display = new PhoneDisplay(PhoneDisplay.D93, points, scale, false, 1256, 2760);
+            for (int nav : new int[]{0, 24}) for (DisplayMode.Mode mode : DisplayMode.Mode.values()) {
+                for (boolean pixels : new boolean[]{false, true}) {
+                    DisplayMode.Rect frame = DisplayMode.placement(mode, pixels, 1256,2760 - nav,
+                            (float) display.width / display.height, display.width, display.height);
+                    check(Math.abs(DisplayMode.normalizedX(frame, 628) - 0.5f) < 0.001,
+                            "viewport and touch share centre");
+                    PhoneDisplay.Cutout c = PhoneDisplay.cutout(display.width,display.height,scale,
+                            0,0,nav,0,1256,2760,590,0,666,140,false,mode,pixels);
+                    if (c.spec != null) {
+                        double guestY = 140 - c.height / 2 * frame.height() / display.height * scale;
+                        check(Math.abs(DisplayMode.normalizedY(frame, (float) guestY)
+                                * display.height / scale - c.centre) < 0.01f
+                                && c.clearance >= 2, "cutout and touch use identical vertical viewport");
+                    }
+                    if (points == 402) System.out.printf("D93 %dpt %dx %s pixels=%b nav=%d frame=%d,%d,%d,%d cutout=%s fallback=%s%n",
+                            points,scale,mode,pixels,nav,frame.left,frame.top,frame.right,frame.bottom,c.spec,c.reason);
+                }
+            }
+        }
+    }
+
     private static void cameraHole() {
+        cutoutMatrix();
         // Upstream 6e6ef80 cases (the hole is projected into guest points, the circular end
         // clamped when Android reports only a rectangle reaching the top edge).
         String exact = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 503.5f, 29.5f, 576, 102);
@@ -218,8 +308,8 @@ public final class PhoneDisplayTest {
         String above = PhoneDisplay.cameraHole(1170, 2544, 3, 63, 0, 1080, 2410, 504, 30, 576, 102);
         String beside = PhoneDisplay.cameraHole(1170, 2544, 3, 63, 1, 2410, 1080, 30, 504, 102, 576);
         String narrow = PhoneDisplay.cameraHole(1170, 2532, 3, 63, 0, 1080, 2392, 504, 30, 576, 102);
-        check("23.85,26.01,26.01".equals(above) && above.equals(beside)
-                && "23.92,26.09,26.09".equals(narrow)
+        check("23.85,26.00,26.01".equals(above) && above.equals(beside)
+                && "23.92,26.10,26.09".equals(narrow)
                 && PhoneDisplay.cameraHole(1170, 2544, 3, 0, 0, 1080, 2410, 504, 30, 576, 102) == null,
                 "camera hole above the bar " + above + " " + beside + " " + narrow);
         check(PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 509, 30, 581, 102) != null

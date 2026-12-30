@@ -178,22 +178,23 @@ final class PhoneDisplay {
         // rendering offset, never evidence that a floating circle is a window.
         float from = (top - frame.top) / pointY;
         float to = (bottom - frame.top) / pointY;
-        if (top > 0) return candidate("floating", (from + to) / 2, across, to - from);
+        if (top > 0) return candidate("floating", (from + to) / 2, across, to - from, scale);
         // #5884/#5894: near-square paths may be square-drawn drops. Only an
         // actual deep Region rectangle can try its midpoint. If that position
         // cannot fit the padded island, try the round end before using stock.
         if (rectangle && bottom - top > 1.75f * (right - left)) {
-            Cutout window = candidate("deep window", (from + to) / 2, across, across);
+            Cutout window = candidate("deep window", (from + to) / 2, across, across, scale);
             if (window.spec != null) return window;
-            Cutout end = candidate("round-end fallback", to - across / 2, across, across);
+            Cutout end = candidate("round-end fallback", to - across / 2, across, across, scale);
             return end.spec == null ? window : end;
         }
-        return candidate(rectangle ? "square-drawn drop" : "round end", to - across / 2, across, across);
+        return candidate(rectangle ? "square-drawn drop" : "round end", to - across / 2, across, across, scale);
     }
 
-    private static Cutout candidate(String kind, float centre, float width, float height) {
+    private static Cutout candidate(String kind, float centre, float width, float height, int scale) {
         String reason = null;
-        if (centre < 12 || centre > 36 || height <= 0 || height > 36.67f
+        double drawable = Math.floor(Math.min(36.67, 2 * (centre - 2)) * scale / 2) * 2 / scale;
+        if (centre < 12 || centre > 36 || height <= 0 || height > drawable
                 || centre - Math.max(28f, height + 4f) / 2 < 2f)
             reason = "padded island outside safe top region";
         return new Cutout(kind, reason, centre, width, height);

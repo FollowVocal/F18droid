@@ -197,15 +197,9 @@ enum Device {
             if (real.x <= 0 || real.y <= 0) return null;
             android.graphics.Rect hole = bounds.get(0);
             android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
-            // Region ignores isolated move-to anchors in OEM cutout paths.
-            boolean rectangle = false;
-            if (outline != null) {
-                android.graphics.Region region = new android.graphics.Region();
-                if (region.setPath(outline, new android.graphics.Region(0, 0, real.x, real.y))) {
-                    hole = region.getBounds();
-                    rectangle = region.isRect();
-                }
-            }
+            android.graphics.Region region = cutoutRegion(outline, real.x, real.y);
+            boolean rectangle = region != null && region.isRect();
+            if (region != null) hole = region.getBounds();
             if (hole.isEmpty()) return null;
             boolean pixels = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
                     .getBoolean(PhoneDisplay.PIXEL_PERFECT, false);
@@ -229,6 +223,13 @@ enum Device {
         } catch (RuntimeException e) {
             return null;
         }
+    }
+
+    /** Raster bounds exclude isolated move-to anchors in OEM cutout paths. */
+    static android.graphics.Region cutoutRegion(android.graphics.Path outline, int width, int height) {
+        if (outline == null || width <= 0 || height <= 0) return null;
+        android.graphics.Region region = new android.graphics.Region();
+        return region.setPath(outline, new android.graphics.Region(0, 0, width, height)) ? region : null;
     }
 
     /** What is downloaded, in all. */

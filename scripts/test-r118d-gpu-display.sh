@@ -8,6 +8,9 @@ OUT=$(mktemp -d "${TMPDIR:-/tmp}/r118d-gpu-display.XXXXXX")
 trap 'rm -rf "$OUT"' EXIT
 
 CXX_HOST="${CXX_HOST:-c++}"
+"${CC_HOST:-cc}" -std=c11 -Wall -Wextra -Werror tests/host/ApertureGeometryTest.c -lm \
+  -o "$OUT/aperture-test"
+"$OUT/aperture-test"
 
 "$CXX_HOST" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
   tests/host/d93gpuprofiletest.cpp kernel/device_profile.cpp -o "$OUT/d93gpuprofiletest"
