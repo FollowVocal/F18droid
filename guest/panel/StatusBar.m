@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdbool.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -86,13 +87,15 @@ static double sensorScale(id self) {
 
 static struct Extent island(double wide, double scale) {
   double width = kIsland * wide / kWidth, height = kHeight * wide / kWidth;
-  if (height > 2 * (line - kGap)) height = 2 * (line - kGap);
   if (height < kContent) height = kContent;
   if (height < holeHeight + 2 * kGap) height = holeHeight + 2 * kGap;
   if (width < holeWidth + 4 * kGap) width = holeWidth + 4 * kGap;
+  // Cap the visible island itself, even after backing-pixel rounding.
+  double cap = fmin(kHeight, 2 * (line - kGap));
+  height = fmin(round(height * scale / 2), floor(cap * scale / 2)) * 2 / scale;
   // An even number of pixels has a middle on the pixels of a screen that has one too.
   return (struct Extent){__builtin_round(width * scale / 2) * 2 / scale,
-                         __builtin_round(height * scale / 2) * 2 / scale};
+                         height};
 }
 
 static double contentScale;  // of what the island shows, to its own size
@@ -106,7 +109,7 @@ static struct Extent sensors(id self, SEL cmd) {
   double scale = sensorScale(self), wide = points.width < points.height ? points.width : points.height;
   if (!(scale > 0 && wide > 0)) return originalSensors(self, cmd);
   struct Extent size = island(wide, scale);
-  contentScale = size.height / kHeight;
+  contentScale = fmin(1, size.height / kHeight);
   return size;
 }
 
@@ -143,7 +146,7 @@ static void content(id self, SEL cmd) {
   originalContent(self, cmd);
   id element = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("elementView"));
   BOOL card = element && ((id (*)(id, SEL))objc_msgSend)(element, sel_registerName("customTransformView")) == self;
-  double by = card || contentScale <= 0 ? 1 : contentScale;
+  double by = card || !(contentScale > 0 && contentScale <= 1) ? 1 : contentScale;
   struct Transform t = {{by, 0, 0, 0, 0, by, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
   id layer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
   ((void (*)(id, SEL, struct Transform))objc_msgSend)(layer, sel_registerName("setSublayerTransform:"), t);
@@ -181,12 +184,16 @@ __attribute__((constructor)) static void installStatusBar(void) {
       !returns(object_getClass(split), "baseFontSize", "d16@0:8")) return;
   const char *camera = getenv("IDROID_CAMERA_HOLE");
   double hole[3] = {0};
-  for (int i = 0; camera && i < 3; ++i) {
+  bool valid = camera != NULL;
+  for (int i = 0; valid && i < 3; ++i) {
     char *end = NULL;
     hole[i] = strtod(camera, &end);
-    camera = *end == ',' ? end + 1 : NULL;
+    valid = end != camera && isfinite(hole[i]) && *end == (i < 2 ? ',' : '\0');
+    if (valid && i < 2) camera = end + 1;
   }
-  if (hole[0] >= 12 && hole[0] <= 36 && hole[1] > 0 && hole[1] <= 130 && hole[2] > 0 && hole[2] <= 48) {
+  double padded = fmax(kContent, hole[2] + 2 * kGap);
+  if (valid && hole[0] >= 12 && hole[0] <= 36 && hole[1] > 0 && hole[1] <= 130 &&
+      hole[2] > 0 && hole[2] <= kHeight && padded <= 2 * (hole[0] - kGap) + 0.02) {
     line = hole[0];
     holeWidth = hole[1];
     holeHeight = hole[2];

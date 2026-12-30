@@ -190,15 +190,20 @@ enum Device {
             if (d == null) return null;
             android.view.DisplayCutout cutout = d.getCutout();
             if (cutout == null) return null;
-            android.graphics.RectF hole = new android.graphics.RectF();
-            android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
-            if (outline != null) outline.computeBounds(hole, true);
-            if (hole.isEmpty() && cutout.getBoundingRects() != null && cutout.getBoundingRects().size() == 1) {
-                hole.set(cutout.getBoundingRects().get(0));
-            }
-            if (hole.isEmpty()) return null;
+            java.util.List<android.graphics.Rect> bounds = cutout.getBoundingRects();
+            if (bounds == null || bounds.size() != 1) return null;
             android.graphics.Point real = new android.graphics.Point();
             d.getRealSize(real);
+            if (real.x <= 0 || real.y <= 0) return null;
+            android.graphics.Rect hole = bounds.get(0);
+            android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
+            // Region ignores isolated move-to anchors in OEM cutout paths.
+            if (outline != null) {
+                android.graphics.Region region = new android.graphics.Region();
+                if (region.setPath(outline, new android.graphics.Region(0, 0, real.x, real.y)))
+                    hole = region.getBounds();
+            }
+            if (hole.isEmpty()) return null;
             int width = display.width, height = display.height;
             if (width < Math.min(real.x, real.y)
                     && c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)

@@ -123,6 +123,10 @@ final class PhoneDisplay {
      */
     static String cameraHole(int width, int height, int scale, int navigation, int turns,
             int panelWidth, int panelHeight, float left, float top, float right, float bottom) {
+        if (turns < 0 || turns > 3 || navigation < 0 || !Float.isFinite(left)
+                || !Float.isFinite(top) || !Float.isFinite(right) || !Float.isFinite(bottom)
+                || left < 0 || top < 0 || right > panelWidth || bottom > panelHeight
+                || right <= left || bottom <= top) return null;
         if (turns > 0) {
             return cameraHole(width, height, scale, navigation, turns - 1, panelHeight, panelWidth,
                     panelHeight - bottom, left, panelHeight - top, right);
@@ -141,12 +145,17 @@ final class PhoneDisplay {
         float offX = Math.max(0, (panelWidth - frameW) / 2), offY = Math.max(0, (area - frameH) / 2);
         left -= offX; right -= offX; top -= offY; bottom -= offY;
         float across = right - left;
-        if (top <= 0) top = Math.max(0, bottom - across);
+        if (top <= 0) top = bottom - across;
         if (across <= 0 || across > panelWidth * 0.3f || bottom <= top
                 || bottom > panelHeight * 0.08f
                 || Math.abs((left + right) / 2 - panelWidth / 2f) > 2 * point) return null;
+        float centre = (top + bottom) / 2 / point;
+        float heightPt = (bottom - top) / point;
+        if (top <= 0 || centre < 12 || centre > 36 || across / point > 130
+                || heightPt > 36.67f || Math.max(28f, heightPt + 4f) > 2f * (centre - 2f))
+            return null;
         return String.format(java.util.Locale.ROOT, "%.2f,%.2f,%.2f",
-                (top + bottom) / 2 / point, across / point, (bottom - top) / point);
+                centre, across / point, heightPt);
     }
 
     String spec() { return mode() + "@" + scale; }
