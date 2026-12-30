@@ -618,9 +618,17 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	islandFill := fl.String("island-fill", "keep", "yes, no, or keep the SpringBoard idle fill")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if *islandFill != "yes" && *islandFill != "no" && *islandFill != "keep" {
+		return fmt.Errorf("invalid -island-fill %q", *islandFill)
+	}
+	if err := syncSpringBoardPrefs(*root, *islandFill, false, false, writeFileAtomicMode); err != nil {
+		// A damaged preference is left untouched and should not block boot.
+		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig

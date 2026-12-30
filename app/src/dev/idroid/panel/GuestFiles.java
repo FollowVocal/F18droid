@@ -43,7 +43,6 @@ final class GuestFiles {
         copy(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
-        islandFill(c, root);
         timeZone(root);
     }
 
@@ -220,33 +219,6 @@ final class GuestFiles {
     }
 
     /**
-     * Dynamic Island on the island iPhone: SpringBoard only paints the idle pill when
-     * SBAlwaysRenderSystemApertureFillOnGPU is true (upstream 6e6ef80 fwprep -island-fill).
-     * The Android panel's camera hole is not a physical black cutout in the framebuffer, so
-     * without this the island is invisible when no Live Activity is showing. D27 is untouched.
-     */
-    private static void islandFill(Context c, File root) {
-        if (Device.current(c) != Device.IPHONE16PRO) return;
-        File f = new File(root, "private/var/Managed Preferences/mobile/com.apple.springboard.plist");
-        String key = "SBAlwaysRenderSystemApertureFillOnGPU";
-        try {
-            if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new IOException("no " + f.getParent());
-            String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                    + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                    + "<plist version=\"1.0\">\n<dict>\n\t<key>SBDontLockEver</key>\n\t<true/>\n"
-                    + "\t<key>" + key + "</key>\n\t<true/>\n</dict>\n</plist>\n";
-            File fresh = new File(f.getPath() + ".new");
-            try (OutputStream out = new FileOutputStream(fresh)) {
-                out.write(plist.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            }
-            fresh.setReadable(true, false);
-            if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
-        } catch (IOException e) {
-            Log.w(TAG, "cannot set the Dynamic Island fill preference", e);
-        }
-    }
-
-    /**
      * fwprep owns the job cache, which a firmware install replaces: `fwprep job` decides what
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
@@ -262,7 +234,9 @@ final class GuestFiles {
             }
             File log = new File(root.getParentFile(), "fwprep-job.log");
             String logPath = displayPath(c, log);
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            String fill = Device.current(c) == Device.IPHONE16PRO ? "yes" : "keep";
+            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath(),
+                    "-island-fill", fill)
                     .redirectErrorStream(true)
                     .redirectOutput(log)
                     .start();

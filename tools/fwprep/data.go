@@ -81,9 +81,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	if lockscreen {
-		os.Remove(filepath.Join(managed, "com.apple.springboard.plist"))
-	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
+	if err := syncSpringBoardPrefs(root, "keep", lockscreen, !lockscreen, writeFileAtomicMode); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
@@ -582,4 +580,78 @@ func seedXartGigalocker(root string) error {
 		}
 	}
 	return nil
+}
+
+const springBoardPrefsPath = "private/var/Managed Preferences/mobile/com.apple.springboard.plist"
+const islandFillKey = "SBAlwaysRenderSystemApertureFillOnGPU"
+
+// preserve all preferences other than the fields explicitly controlled by the caller.
+// A firmware preparation may seed the historical lock policy on a fresh root;
+// boot-time fill changes never alter the lock policy.
+func syncSpringBoardPrefs(root, fill string, enableLockscreen, seedNoLock bool,
+	write func(string, []byte, os.FileMode) error) error {
+	if fill == "keep" && !enableLockscreen && !seedNoLock {
+		return nil
+	}
+	path := filepath.Join(root, springBoardPrefsPath)
+	info, err := os.Lstat(path)
+	missing := os.IsNotExist(err)
+	if err != nil && !missing {
+		return err
+	}
+	doc := make(map[string]any)
+	format := plist.BinaryFormat
+	mode := os.FileMode(0o644)
+	if !missing {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s: expected a regular file", path)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var value any
+		format, err = plist.Unmarshal(raw, &value)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		var ok bool
+		doc, ok = value.(map[string]any)
+		if !ok || (format != plist.XMLFormat && format != plist.BinaryFormat) {
+			return fmt.Errorf("%s: expected an XML or binary plist dictionary", path)
+		}
+		mode = info.Mode().Perm()
+	}
+	changed := false
+	if missing && seedNoLock {
+		doc["SBDontLockEver"] = true
+		changed = true
+	}
+	if _, exists := doc["SBDontLockEver"]; enableLockscreen && exists {
+		delete(doc, "SBDontLockEver")
+		changed = true
+	}
+	switch fill {
+	case "yes":
+		if current, ok := doc[islandFillKey].(bool); !ok || !current {
+			doc[islandFillKey] = true
+			changed = true
+		}
+	case "no":
+		if _, exists := doc[islandFillKey]; exists {
+			delete(doc, islandFillKey)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	data, err := plist.Marshal(doc, format)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return write(path, data, mode)
 }
