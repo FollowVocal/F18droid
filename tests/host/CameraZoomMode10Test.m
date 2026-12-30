@@ -105,6 +105,7 @@ static void fakeOrigCancelRamp(id self, SEL cmd) {
 @end
 
 static int fakePeerFd = -1;
+static float fakeHandshakeMin = 0.6f;
 static float fakeHandshakeMax = 20.0f;
 static int fakeConnectCount = 0;
 
@@ -124,8 +125,9 @@ static int fakeOpenZoomDevice(void) {
   setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
   int rcvbuf = 4096;
   setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-  ssize_t wn = write(sv[1], &fakeHandshakeMax, sizeof(fakeHandshakeMax));
-  assert(wn == (ssize_t)sizeof(fakeHandshakeMax));
+  const float bounds[] = {fakeHandshakeMin, fakeHandshakeMax};
+  ssize_t wn = write(sv[1], bounds, sizeof(bounds));
+  assert(wn == (ssize_t)sizeof(bounds));
   if (fakePeerFd >= 0) close(fakePeerFd);
   fakePeerFd = sv[1];
   fakeConnectCount++;
@@ -168,6 +170,10 @@ static int drainPeerPackets(int fd, float *lastOut) {
 
 int main(void) {
   @autoreleasepool {
+    assert([logicalPhotoFactors(YES, YES, 25) isEqual:(@[@0.5, @1, @2, @5, @25])]);
+    assert([logicalPhotoFactors(YES, NO, 10) isEqual:(@[@0.5, @1, @2, @10])]);
+    assert([logicalPhotoFactors(NO, YES, 5) isEqual:(@[@1, @2, @5])]);
+
     NSDictionary *wide = @{@"uniqueName": @"Back Camera", @"iDroidStream": @5};
     NSDictionary *dual = @{@"uniqueName": @"Back Dual Wide Camera"};
     NSDictionary *ultra = @{@"uniqueName": @"Back Ultra Wide Camera"};
@@ -188,25 +194,41 @@ int main(void) {
 
     // Hardware zoom splitting and residual digital crop.
     double hw = 0.0, digital = 0.0;
-    splitZoomFactor(3.0, 20.0, &hw, &digital);
+    splitZoomFactor(3.0, 1.0, 20.0, &hw, &digital);
     assertNear(hw, 3.0);
     assertNear(digital, 1.0);
 
-    splitZoomFactor(3.0, 2.0, &hw, &digital);
+    splitZoomFactor(3.0, 1.0, 2.0, &hw, &digital);
     assertNear(hw, 2.0);
     assertNear(digital, 1.5);
 
-    splitZoomFactor(3.0, 1.0, &hw, &digital);
+    splitZoomFactor(3.0, 1.0, 1.0, &hw, &digital);
     assertNear(hw, 1.0);
     assertNear(digital, 3.0);
 
-    splitZoomFactor(1.0, 20.0, &hw, &digital);
+    splitZoomFactor(1.0, 1.0, 20.0, &hw, &digital);
     assertNear(hw, 1.0);
     assertNear(digital, 1.0);
 
-    splitZoomFactor(NAN, 20.0, &hw, &digital);
+    splitZoomFactor(NAN, 1.0, 20.0, &hw, &digital);
     assertNear(hw, 1.0);
     assertNear(digital, 1.0);
+
+    splitZoomFactor(0.5, 0.6, 20.0, &hw, &digital);
+    assertNear(hw, 0.6);
+    assertNear(digital, 1.0);
+    splitZoomFactor(5.0, 0.6, 20.0, &hw, &digital);
+    assertNear(hw, 5.0);
+    assertNear(digital, 1.0);
+    splitZoomFactor(25.0, 0.6, 20.0, &hw, &digital);
+    assertNear(hw, 20.0);
+    assertNear(digital, 1.25);
+
+    assertNear(nativePhotoZoomLimit(10.0, 20.0), 25.0);
+    assertNear(nativePhotoZoomLimit(4.0, 5.0), 20.0);
+    assertNear(nativePhotoZoomLimit(10.0, 4.0), 10.0);
+    assertNear(nativePhotoZoomLimit(10.0, NAN), 10.0);
+    assertNear(nativePhotoZoomLimit(1.0, 20.0), 1.0);
 
     // Exponential ramp duration and interpolation.
     assertNear(rampDurationForRate(1.0, 4.0, 2.0), 1.0);

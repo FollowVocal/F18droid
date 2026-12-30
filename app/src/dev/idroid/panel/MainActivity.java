@@ -37,6 +37,18 @@ public final class MainActivity extends Activity {
     private volatile float sentVolume = -1;   // what the phone last told the guest
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private CameraZoomBar zoomBar;
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        int a = ev.getActionMasked();
+        if (a != android.view.MotionEvent.ACTION_MOVE)
+            android.util.Log.i("TouchDbg", "MainActivity.dispatchTouchEvent act=" + a + " x=" + ev.getX() + " y=" + ev.getY());
+        boolean r = super.dispatchTouchEvent(ev);
+        if (a != android.view.MotionEvent.ACTION_MOVE)
+            android.util.Log.i("TouchDbg", "MainActivity.dispatchTouchEvent ret=" + r);
+        return r;
+    }
     private FpsOverlay fpsOverlay;
     private View.OnLayoutChangeListener fpsOverlayLayout;
     private boolean fpsOverlayEnabled;
@@ -54,13 +66,20 @@ public final class MainActivity extends Activity {
         applyImmersiveMode();
     };
 
+    static void openSelectedDevice(android.content.Context c, boolean download) {
+        c.startActivity(new android.content.Intent(c, MainActivity.class)
+                .putExtra(SetupActivity.OPEN_FIRMWARE, download)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         Ui.applyTheme(this);
         Ui.applyIcon(this);
         super.onCreate(savedInstanceState);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
-            startActivity(new android.content.Intent(this, SetupActivity.class));
+            startActivity(new android.content.Intent(this, SetupActivity.class)
+                    .putExtra(SetupActivity.OPEN_FIRMWARE, getIntent().getBooleanExtra(SetupActivity.OPEN_FIRMWARE, false)));
             finish();
             return;
         }
@@ -99,6 +118,10 @@ public final class MainActivity extends Activity {
         homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
         fpsOverlayEnabled = Ui.showIosFps(this);
         setContentView(panelContainer(panel, fpsOverlayEnabled));
+        // The D27 and D93 native platters drive the logical Camera2 preview.
+        // Retain the compatibility control for other Guest profiles.
+        if (device != Device.IOS18 && device != Device.IPHONE16PRO)
+            zoomBar = new CameraZoomBar(this);
         if (hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -262,6 +285,21 @@ public final class MainActivity extends Activity {
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKey(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP, e.getAction() == KeyEvent.ACTION_DOWN);
                 return true;
+            // R118.3-KEY: opt-in mapping of this phone's independent function key (reported by
+            // uinput_nav as KEY_CAMERA/KEY_SEARCH; vendor may use ASSIST/F1) to an iPhone action.
+            // Off by default, so Android keeps the key's own behaviour.
+            case KeyEvent.KEYCODE_CAMERA:
+            case KeyEvent.KEYCODE_SEARCH:
+            case KeyEvent.KEYCODE_ASSIST:
+            case KeyEvent.KEYCODE_VOICE_ASSIST:
+            case KeyEvent.KEYCODE_F1:
+                android.util.Log.i("iDroidKey", "function key code=" + e.getKeyCode()
+                        + " action=" + e.getAction() + " enabled=" + sideKeyEnabled());
+                if (sideKeyEnabled() && panel != null && hasWindowFocus() && panel.showsIos()) {
+                    if (e.getRepeatCount() == 0 && e.getAction() == KeyEvent.ACTION_DOWN) sideKey();
+                    return true;
+                }
+                return super.dispatchKeyEvent(e);
             // A headset's or keyboard's media keys: the consumer page's, as an iPhone's accessories send them.
             case KeyEvent.KEYCODE_HEADSETHOOK:
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: usage = PanelLink.USAGE_PLAY_PAUSE; break;
@@ -272,8 +310,12 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
             default: return super.dispatchKeyEvent(e);
         }
-        if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
-            link.key(usage, e.getAction() == KeyEvent.ACTION_DOWN);
+        if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP)) {
+            boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+            if (down) heldUsage = usage;
+            else if (heldUsage == usage) heldUsage = 0;
+            link.key(usage, down);
+        }
         return true;
     }
 
@@ -562,15 +604,18 @@ public final class MainActivity extends Activity {
 
     private void openCameraLink() {
         if (camera != null) return;
-        try { camera = new CameraLink(this); }
+        try { camera = new CameraLink(this, panel); }
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
+
+    CameraLink cameraLink() { return camera; }
 
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
+        if (zoomBar != null) zoomBar.setActive(resumed && !small);
         if (fpsOverlay != null) fpsOverlay.setForeground(resumed && !small, small);
         bluetooth.focus(resumed && hasWindowFocus() && !small);
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
@@ -613,6 +658,7 @@ public final class MainActivity extends Activity {
             syncFpsOverlay();
         }
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
+        if (zoomBar != null) zoomBar.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
@@ -629,10 +675,12 @@ public final class MainActivity extends Activity {
         if (mic != null) mic.focus(false);
         if (panel != null) panel.cancelTouches();
         returnKey.cancel();
+        releaseKeys();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
         if (quickActions != null) quickActions.setActive(false);
+        if (zoomBar != null) zoomBar.setActive(false);
         if (fpsOverlay != null) fpsOverlay.setForeground(false, false);
         super.onPause();
     }
@@ -643,6 +691,47 @@ public final class MainActivity extends Activity {
     // be the emergency slider) and the side button pressed; as either comes up, the side button
     // and volume up are let go, and nothing more is sent until both are up.
     private boolean volUpHeld, volDownHeld, chord, iosVolUp, iosVolDown;
+    private int heldUsage;
+    private static final String SIDE_KEY = "side_key_action";
+
+    private boolean sideKeyEnabled() {
+        return getSharedPreferences("panel", MODE_PRIVATE).getBoolean(SIDE_KEY, false);
+    }
+
+    /** R118.3-KEY: the function key sends the iPhone Side+Volume Up screenshot chord. */
+    private static final long SIDE_KEY_CHORD_HOLD_MS = 150;
+    private boolean sideKeyChordHeld;
+
+    private void sideKey() {
+        if (sideKeyChordHeld) return;
+        sideKeyChordHeld = true;
+        android.util.Log.i("iDroidKey", "function key -> iPhone screenshot chord");
+        link.key(PanelLink.USAGE_POWER, true);
+        link.key(PanelLink.USAGE_VOLUME_UP, true);
+        volumeHandler.postDelayed(() -> {
+            if (!sideKeyChordHeld) return;
+            sideKeyChordHeld = false;
+            link.key(PanelLink.USAGE_POWER, false);
+            link.key(PanelLink.USAGE_VOLUME_UP, false);
+        }, SIDE_KEY_CHORD_HOLD_MS);
+    }
+
+    /** Lets go of every HID key this activity may still hold when focus or the foreground ends. */
+    private void releaseKeys() {
+        if (sideKeyChordHeld) {
+            sideKeyChordHeld = false;
+            link.key(PanelLink.USAGE_POWER, false);
+            link.key(PanelLink.USAGE_VOLUME_UP, false);
+        }
+        if (iosVolDown) link.key(PanelLink.USAGE_VOLUME_DOWN, false);
+        if (iosVolDown || iosVolUp || chord) {
+            link.key(PanelLink.USAGE_POWER, false);
+            if (iosVolUp) link.key(PanelLink.USAGE_VOLUME_UP, false);
+        }
+        if (heldUsage != 0) link.key(heldUsage, false);
+        volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;
+        heldUsage = 0;
+    }
 
     private void volumeKey(boolean up, boolean down) {
         if (up) volUpHeld = down; else volDownHeld = down;
@@ -684,6 +773,7 @@ public final class MainActivity extends Activity {
         } else {
             if (panel != null) panel.cancelTouches();
             returnKey.cancel();
+            releaseKeys();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
         bluetooth.focus(resumed && hasFocus && !isInPictureInPictureMode());
@@ -700,6 +790,13 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        // R118-D2-FIX-08.16 experimental TEST_PATTERN: a marker file beside this device's guest
+        // root makes this start draw the GPU host's test pattern instead of booting a guest.
+        if (new java.io.File(Kernel.home(app), "test-pattern").isFile()) {
+            startTestPattern(app);
+            return;
+        }
+        final Device requested = Device.current(app);
         final PanelLink startLink = link;
         // Seed the phone's ringer position before starting the boot thread so
         // PanelLink's connect handshake never sends its default (ring=true) ahead
@@ -707,43 +804,49 @@ public final class MainActivity extends Activity {
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         final AudioLink startSound = new AudioLink();
         sound = startSound;
-        new Thread(() -> {  // (it looks for a running system over the network first)
+        new Thread(() -> {
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            Kernel.State state = Kernel.boot(app);
-            BootStats current = Kernel.stats;
-            panel.observe(startLink, current, previous != current);
-            int port = Kernel.panelPort;
-            if (state != Kernel.State.FAILED && port > 0) {
-                startLink.start(port);
-                startSound.start(port + 1);
-            }
-            if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
-            if (state == Kernel.State.FAILED) {
-                String failure = Kernel.lastFailure();
-                String detail = failure != null && !failure.isEmpty()
-                        ? failure + "\n" + app.getString(R.string.status_retry_hint)
-                        : app.getString(R.string.status_failed_detail);
-                if (detail.length() > 300) detail = detail.substring(0, 299) + "…";
-                panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(), detail);
-            }
-            else if (first) {
-                panel.clearFailure();  // a first boot on its way is not the failure the last one left
-                panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
-            }
-            else if (Kernel.started())
-                panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
-            if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
-            else BackgroundService.stop();
-            if (state == Kernel.State.RUNNING) {
-                // R117.7: boot has prepared (or removed) the MicLink FIFOs; start capture only
-                // if the panel is already foreground and focused.
-                runOnUiThread(() -> {
+            Kernel.State state = Kernel.boot(app, requested);
+            if (requested != Device.current(app) || isFinishing() || isDestroyed()) return;
+            int boot = Kernel.generation();
+            int expectedPort = Kernel.panelPort;
+            int port = state == Kernel.State.RUNNING ? Kernel.awaitPanelPort(boot) : 0;
+            boolean panelUnavailable = state == Kernel.State.RUNNING && expectedPort > 0 && port == 0;
+            runOnUiThread(() -> {
+                if (sound != startSound || boot != Kernel.generation() || requested != Device.current(app) || isFinishing() || isDestroyed()) return;
+                BootStats current = Kernel.stats;
+                panel.observe(startLink, current, previous != current);
+                if (port > 0) {
+                    startLink.start(port);
+                    startSound.start(port + 1);
+                }
+                if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
+                if (state == Kernel.State.FAILED || panelUnavailable) {
+                    String failure = panelUnavailable ? "Panel listener did not bind: " + expectedPort
+                            : Kernel.lastFailure();
+                    String detail = failure != null && !failure.isEmpty()
+                            ? failure + "\n" + app.getString(R.string.status_retry_hint)
+                            : app.getString(R.string.status_failed_detail);
+                    if (detail.length() > 300) detail = detail.substring(0, 299) + "…";
+                    panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(), detail);
+                }
+                else if (first) {
+                    panel.clearFailure();  // a first boot on its way is not the failure the last one left
+                    panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+                }
+                else if (Kernel.started())
+                    panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
+                if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
+                else BackgroundService.stop();
+                if (state == Kernel.State.RUNNING) {
+                    // R117.7: boot has prepared (or removed) the MicLink FIFOs; start capture only
+                    // if the panel is already foreground and focused.
                     if (mic != null && resumed && hasWindowFocus() && !isInPictureInPictureMode())
                         mic.focus(true);
-                });
-                if (Kernel.started()) watchBoot(app);
-            }
+                    if (Kernel.started()) watchBoot(app);
+                }
+            });
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this, startSound::outputLatencyMs);
@@ -755,6 +858,33 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
+    }
+
+    /**
+     * R118-D2-FIX-08.16 experimental TEST_PATTERN: runs the real GPU host with --test-pattern
+     * (real DisplayOut, real relay, this panel's real surface and layer) and shows its frames,
+     * with no guest: no ikernel, no backboardd, no SILManager, no Exclave. Selected only by the
+     * marker file `test-pattern` beside the guest root; frames are source_type=TEST_PATTERN and
+     * never a real desktop. The host's log is files/<device>/gpu-host.log.
+     */
+    private void startTestPattern(final android.content.Context app) {
+        final java.io.File home = Kernel.home(app);
+        new Thread(() -> {
+            Kernel.killAll(home);
+            boolean up = false;
+            try {
+                up = !Gpu.startTestPattern(app, home, Kernel.phoneDisplay(app)).isEmpty();
+            } catch (RuntimeException e) {
+                android.util.Log.w("iDroid", "TEST_PATTERN: the GPU host failed", e);
+            }
+            final boolean ok = up;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                panel.clearFailure();
+                panel.testPattern(true);
+                if (!ok) panel.setStatus("TEST_PATTERN: no GPU host", "see files/gpu-host.log");
+            });
+        }, "test-pattern").start();
     }
 
     /**
@@ -876,6 +1006,7 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        sound = null;
         // Release any finger still on the panel while the link is alive, then stop it.
         panel.cancelTouches();
         link.stop();

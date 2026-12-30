@@ -1325,7 +1325,7 @@ static bool has_decoder_abi() {
     if (!t.mac && !(avc::requested & avc::kAvc)) continue;
     if (t.mac) continue;  // R117.6 only enables the iOS AVC decoder on 22G100.
     unsigned codecs = avc::requested;
-    if (!t.mac && strcmp(g_exe_path, avc::kService) != 0) continue;
+    if (!t.mac && !avc::is_service(g_exe_path)) continue;
     for (uintptr_t pc : {t.registration, t.resolve, t.factory, t.hevc_factory, t.create_session}) {
       if (!pc) continue;
       if (pc == t.factory && !(avc::requested & avc::kAvc)) continue;

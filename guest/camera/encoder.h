@@ -8,3 +8,7 @@
 // screen sent to an AirPlay receiver (guest/airplay). `identifier` is the encoder's ID for a
 // client that asks for one by name, or nil.
 void registerVideoEncoder(OSType codec, NSString *identifier);
+
+// Same backend, but exposes the VideoToolbox property interface for every codec so generic
+// clients (AVAssetWriter, VideoToolbox, ImageIO) can configure an H.264/HEVC session.
+void registerGenericVideoEncoder(OSType codec, NSString *identifier);

@@ -10,7 +10,6 @@ import android.util.Log;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.Socket;
 
 /**
  * iOS on this device: ikernel (the native library libikernel.so of this package, an
@@ -20,14 +19,16 @@ import java.net.Socket;
  */
 final class Kernel {
     private static final String TAG = "iDroid";
-    private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
+    private static final long GUEST_EXIT_MS = 5000;
+    static final FirmwareSwitchGate firmwareSwitchGate = new FirmwareSwitchGate();
     /**
      * The port of the running system's panel link; the speaker's is the one after it.
      * PanelLink.PORT, unless another program had that pair when the system was booted (#114).
      */
-    static volatile int panelPort = PanelLink.PORT;
+    static volatile int panelPort;
+    private static volatile File panelBootLog;
     static volatile BootStats stats;
-    private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static volatile Process process;  // the first ikernel process (launchd), if this app process started it
     private static volatile HostRuntimeHash.ProcessIdentity managedExperimental;
     private static volatile File managedExperimentalRecord;
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
@@ -44,6 +45,18 @@ final class Kernel {
         return Device.current(c).home(c);
     }
 
+    /**
+     * The phone display a boot hands ikernel and the GPU host (R118-D2-FIX-08.16: the TEST_PATTERN
+     * path takes the same width, height and density a boot would, with no ikernel.args overrides).
+     */
+    static PhoneDisplay phoneDisplay(Context c) {
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+        int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+        return Device.phoneDisplay(c,
+                prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(c)), quality)
+                .effective(new java.util.ArrayList<String>());
+    }
+
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
     static boolean hasFirmware(Context c) {
         return new File(home(c), "root/sbin/launchd").exists();
@@ -55,13 +68,17 @@ final class Kernel {
     static String lastFailure() { return lastFailure; }
 
     /**
-     * Boots iOS unless it is running already (from this or an earlier app process). The
+     * Boots iOS unless an owned launchd process is still running. The
      * version refresh and its structural check go through BootGuard (the single launch-control
      * flow): a missing/failing/timed-out/interrupted fwprep or an inconsistent registry/identity
      * never reaches the ikernel launcher, and State.FAILED carries the reason for MainActivity.
      */
     static synchronized State boot(Context c) {
-        if (!hasFirmware(c)) return State.NO_FIRMWARE;
+        return boot(c, Device.current(c));
+    }
+
+    static synchronized State boot(Context c, Device requested) {
+        if (requested != Device.current(c) || !hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) {
             attachVideoSupport(c, home(c));
             return State.RUNNING;
@@ -69,7 +86,8 @@ final class Kernel {
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         CellularLink.start(c, home(c));
-        panelPort = savedPort(c);  // of a system an earlier app process booted
+        panelPort = 0;
+        panelBootLog = null;
         final File home = home(c);
         // R117.1.4F limited validation: a TEST_KEY_BUILD with a signed deployment
         // manifest uses the isolated experimental-test-root and never touches the
@@ -91,12 +109,16 @@ final class Kernel {
         plan.verifyLog = GuestFiles.verifyLog(home);
         plan.registryLogLabel = GuestFiles.displayPath(c, plan.registryLog);
         plan.verifyLogLabel = GuestFiles.displayPath(c, plan.verifyLog);
-        plan.alreadyRunning = Kernel::panelAnswers;
+        // IDPW identifies a panel protocol, not this APK or this Guest.
+        plan.alreadyRunning = () -> false;
+        synchronized (bootLock) { ++generation; }
+        killAll(home);
+        if (!awaitOldGuestExit(process)) {
+            lastFailure = "previous guest has not exited";
+            return State.FAILED;
+        }
+        process = null;
         plan.beforePrepare = () -> {
-            synchronized (bootLock) {
-                killAll(home);  // what is left of a boot that no longer serves the panel
-                ++generation;  // a watcher of the last boot's end belongs to that one, not this
-            }
             BootStats b = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
             stats = b;
             bootRef[0] = b;
@@ -150,6 +172,9 @@ final class Kernel {
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
+        if (port != 0 && (!canBind(port) || !canBind(port + 1))) {
+            throw new IOException("panel port pair is unavailable: " + port);
+        }
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
@@ -178,7 +203,8 @@ final class Kernel {
         int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
         // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率（含宿主机物理比例与导航栏扣除）。
         try {
-            display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
+            display = Device.phoneDisplay(c,
+                    prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(c)), quality).effective(extra);
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid phone display option", e);
         }
@@ -230,7 +256,9 @@ final class Kernel {
         // Android hardware decoder. Only tell the kernel when the host socket is live, so
         // a missing decoder never replaces the guest's built-in factory.
         closeVideo();
-        if (Device.current(c) == Device.IOS18)
+        // Both iOS profiles play back through the Android hardware decoder. Each
+        // profile's dyld cache has its own videocodecd symbol addresses (avc.h).
+        if (Device.current(c).ios())
             video = VideoDecoderLink.forBoot(home, new java.util.ArrayList<>(
                     java.util.Collections.singletonList("--avc-decoder")), false);
         boolean avcDecoder = video != null;
@@ -241,7 +269,17 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder builder = new ProcessBuilder(cmd);
+            // D93 SpringBoard reads this to place the Dynamic Island over the Android camera
+            // hole; D27 keeps its stock notch and gets no IDROID_CAMERA_HOLE. The same value
+            // is written for the running SpringBoard to reload after later layout changes.
+            if (Device.current(c) == Device.IPHONE16PRO
+                    && (display != null || !PhoneDisplay.panel(extra))) {
+                String hole = Device.cameraHole(c, display);
+                if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);
+                GuestFiles.publishCameraHole(new File(home, "root"), hole);
+            }
+            process = builder
                     .directory(home)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
@@ -253,6 +291,7 @@ final class Kernel {
                 boot.serviceGpu = gpu.contains("--gpu-only");
             }
             ExitReport.watch(c, process);
+            panelBootLog = new File(home, "ikernel.log");
             panelPort = port;
             savePort(c, port);
             CameraVideoGallery.start(c, home);
@@ -266,7 +305,7 @@ final class Kernel {
 
     /** Reattaches decoder bridge and media watcher to a Guest boot started by an earlier process. */
     private static void attachVideoSupport(Context c, File home) {
-        if (Device.current(c) != Device.IOS18) return;
+        if (!Device.current(c).ios()) return;
         if (video == null) video = VideoDecoderLink.reattach(home, false);
         CameraVideoGallery.start(c, home);
     }
@@ -343,8 +382,8 @@ final class Kernel {
      * Production root is never modified. Fails closed on any admission error.
      */
     private static State bootExperimentalTest(Context c, File home) {
-        if (panelAnswers()) {
-            lastFailure = "production panel still answers; refusing experimental test boot";
+        if (!oldGuestExited(process)) {
+            lastFailure = "previous guest is still present; refusing experimental test boot";
             Log.e(TAG, lastFailure);
             return State.FAILED;
         }
@@ -501,7 +540,8 @@ final class Kernel {
                 Context.MODE_PRIVATE);
         int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
         try {
-            display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality)
+            display = Device.phoneDisplay(c,
+                    prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(c)), quality)
                     .effective(new java.util.ArrayList<String>());
         } catch (IllegalArgumentException e) {
             recordExperimentalLaunchFailure(home, "display_options:" + e.getMessage());
@@ -560,6 +600,7 @@ final class Kernel {
             }
             process = p;
             ExitReport.watch(c, p);
+            panelBootLog = outLog;
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted experimental: " + exp + " sha256=" + id.sha256
@@ -625,8 +666,7 @@ final class Kernel {
     }
 
     /**
-     * Whether the system now running is the one this app process started: boot did not find
-     * one already (another app process's, which outlives this one's watching).
+     * Whether this app process has a launchd handle to watch.
      */
     static boolean started() {
         return process != null;
@@ -646,8 +686,7 @@ final class Kernel {
 
     /**
      * Whether the system this app process started has ended: its first process, the one that
-     * runs launchd. False while it runs, and when this process did not start it (a system
-     * booted earlier, by another app process, still runs: boot found its panel).
+     * runs launchd. False while it runs or if there is no owned launchd handle.
      */
     static boolean ended() {
         Process p = process;  // one read: a device switch clears the field meanwhile
@@ -719,19 +758,76 @@ final class Kernel {
      * the switch ran) waits and then starts the new device, never the old one again, and
      * never takes the old one's last moments for the new one running.
      */
-    static synchronized void switchTo(Context c, Device d) {
-        if (process == null) panelPort = savedPort(c);
-        BackgroundService.stop();
-        ExitReport.finish();
-        killAll(home(c));
-        stats = null;
-        process = null;
-        // The processes are ending, not ended: until the old system's panel link is gone a
-        // boot would take it for a running system of the new device and start nothing.
-        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
-            android.os.SystemClock.sleep(50);
-        Device.select(c, d);
+    static synchronized boolean switchTo(Context c, Device d) {
+        try {
+            return switchTo(c, d, null);
+        } catch (IllegalStateException e) {
+            Log.w(TAG, "device switch failed", e);
+            return false;
+        }
+    }
+
+    /**
+     * Blocking device switch, for worker threads only. SettingsActivity runs this through
+     * DeviceSwitchCoordinator; deleteSystem and restartPhone already run off the UI thread.
+     * The panel probe performs a blocking Socket.connect/read, which Android rejects with
+     * NetworkOnMainThreadException on the main thread, so that misuse fails fast here.
+     *
+     * After the stop begins, finish the transaction only if the old process and its
+     * same-UID children are gone. A hung or foreign panel cannot prevent the stop.
+     */
+    static synchronized boolean switchTo(Context c, Device d, java.util.function.BooleanSupplier cancelled) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+            throw new IllegalStateException("Kernel.switchTo must run off the main thread");
+        if (c == null) throw new IllegalArgumentException("missing context for device switch");
+        Device target = Device.forModel(d == null ? null : d.model);
+        if (target == null) throw new IllegalArgumentException("unknown device: " + d);
+        if (DownloadService.running() || !firmwareSwitchGate.beginSwitch()) return false;
+        try {
+            return switchLocked(c, target, cancelled);
+        } finally {
+            firmwareSwitchGate.endSwitch();
+        }
+    }
+
+    private static boolean switchLocked(Context c, Device target, java.util.function.BooleanSupplier cancelled) {
+        Process old = process;
+        Device previous = Device.current(c);
+        DeviceSwitchFlow.Backend backend = new DeviceSwitchFlow.Backend() {
+            @Override public PanelProbeResult probe(int p, java.util.function.BooleanSupplier cancel) {
+                // Only probe a listener announced by a launch that is still alive.
+                if (old == null || !old.isAlive() || p <= 0 || !panelBound(panelBootLog, p)) return null;
+                return PanelProbe.probe(p, PanelProbe.POWER, cancel);
+            }
+            @Override public void stopOldGuest() {
+                synchronized (bootLock) { ++generation; }
+                BackgroundService.stop();
+                WifiLink.stop();
+                ExitReport.finish();
+                killAll(home(c));
+                if (old != null && old.isAlive()) old.destroyForcibly();
+            }
+            @Override public boolean oldGuestExited() { return Kernel.oldGuestExited(old); }
+            @Override public long uptimeMillis() { return android.os.SystemClock.uptimeMillis(); }
+            @Override public void sleep(long millis) { android.os.SystemClock.sleep(millis); }
+            @Override public void select(Device t) {
+                process = null;
+                stats = null;
+                panelPort = 0;
+                panelBootLog = null;
+                Device.select(c, t);
+                if (previous != t) {
+                    FirmwareDownload.status = new FirmwareDownload.Status();
+                    FirmwareInstall.status = new FirmwareInstall.Status();
+                }
+            }
+            @Override public boolean currentIs(Device t) { return Device.current(c) == t; }
+        };
+        boolean switched = DeviceSwitchFlow.run(panelPort, target, cancelled, GUEST_EXIT_MS, backend);
+        if (!switched && (cancelled == null || !cancelled.getAsBoolean())) {
+            Log.w(TAG, "device switch not committed: old guest exit not confirmed");
+        }
+        return switched;
     }
 
     /** Where a deleted system goes until it is all deleted (deleteSystem, finishDeleting). */
@@ -747,7 +843,7 @@ final class Kernel {
      * firmware; finishDeleting then frees the storage. Returns whether all of it moved.
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
-        if (d == Device.current(c)) switchTo(c, d);
+        if (d == Device.current(c) && !switchTo(c, d)) return false;
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
         boolean moved = true;
@@ -771,7 +867,7 @@ final class Kernel {
     /** Restart the running iPhone, for the same device, even if its activity goes away while the guest stops. */
     static synchronized void restartPhone(Context c) {
         if (!hasFirmware(c)) return;
-        switchTo(c, Device.current(c));
+        if (!switchTo(c, Device.current(c))) return;
         boot(c);
     }
 
@@ -822,10 +918,13 @@ final class Kernel {
                 ++generation;  // this boot's end is no failure
                 Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
             }
-            shutdown();
-            EndListener l = onEnd;
-            if (l != null) l.onEnd(restart);
-            else if (restart) boot(c);
+            synchronized (Kernel.class) {
+                if (generation != boot + 1 || process != p) return;
+                shutdown();
+                EndListener l = onEnd;
+                if (l != null) l.onEnd(restart);
+                else if (restart) boot(c);
+            }
         }, "ikernel-end");
         t.setDaemon(true);
         t.start();
@@ -839,27 +938,35 @@ final class Kernel {
         killAll(managedExperimentalRecord != null ? managedExperimentalRecord.getParentFile() : null);
         stats = null;
         process = null;
+        panelPort = 0;
+        panelBootLog = null;
     }
 
-    /**
-     * Does a system serve the panel link? A connection alone does not say so: another
-     * program may listen on the port (a Frida server's default is 27042, #114), and taken
-     * for a running system it left the screen black with nothing booted. A panel sends its
-     * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client).
-     */
-    private static boolean panelAnswers() {
+    /** Wait for the bind announcement from this launch's own output, before opening TCP links. */
+    static int awaitPanelPort(int boot) {
+        File log = panelBootLog;
         int port = panelPort;
-        if (port <= 0) return false;
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", port), 300);
-            s.setSoTimeout(1000);
-            byte[] magic = new byte[4];
-            new java.io.DataInputStream(s.getInputStream()).readFully(magic);
-            return java.nio.ByteBuffer.wrap(magic).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt()
-                    == PanelLink.POWER;
-        } catch (IOException e) {
-            return false;
+        Process child = process;
+        long deadline = android.os.SystemClock.uptimeMillis() + 8000;
+        while (port > 0 && boot == generation && child != null && child.isAlive()) {
+            if (panelBound(log, port)) return boot == generation && child.isAlive() ? port : 0;
+            if (android.os.SystemClock.uptimeMillis() >= deadline) break;
+            android.os.SystemClock.sleep(50);
         }
+        return 0;
+    }
+
+    private static boolean panelBound(File log, int port) {
+        if (log == null) return false;
+        String expected = "ikernel: panel link on 127.0.0.1:" + port;
+        try (java.io.BufferedReader in = java.nio.file.Files.newBufferedReader(log.toPath(),
+                java.nio.charset.StandardCharsets.ISO_8859_1)) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (line.equals(expected) || line.equals("ikernel: panel link on 0.0.0.0:" + port)) return true;
+            }
+        } catch (IOException ignored) { }
+        return false;
     }
 
     /**
@@ -890,7 +997,7 @@ final class Kernel {
      * speaker's) can be bound, else the first such pair after them. The system killAll just
      * ended may hold its sockets a moment longer, so the usual pair is given a second.
      */
-    private static int freePorts() {
+    private static int freePorts() throws IOException {
         long deadline = android.os.SystemClock.uptimeMillis() + 1000;
         while (!canBind(PanelLink.PORT) || !canBind(PanelLink.PORT + 1)) {
             if (android.os.SystemClock.uptimeMillis() < deadline) {
@@ -903,7 +1010,7 @@ final class Kernel {
                     return port;
                 }
             }
-            break;  // none: as before, and ikernel.log says that it cannot listen
+            throw new IOException("no free panel/audio port pair");
         }
         return PanelLink.PORT;
     }
@@ -923,16 +1030,6 @@ final class Kernel {
         return new File(home(c), "panel.port");
     }
 
-    private static int savedPort(Context c) {
-        java.util.List<String> saved = lines(portFile(c));
-        try {
-            int port = saved.isEmpty() ? PanelLink.PORT : Integer.parseInt(saved.get(0));
-            return port >= 0 && port < 65535 ? port : PanelLink.PORT;
-        } catch (NumberFormatException e) {
-            return PanelLink.PORT;
-        }
-    }
-
     private static void savePort(Context c, int port) {
         File f = portFile(c);
         if (port == PanelLink.PORT) {
@@ -946,6 +1043,64 @@ final class Kernel {
         }
     }
 
+    private static boolean awaitOldGuestExit(Process old) {
+        long deadline = android.os.SystemClock.uptimeMillis() + GUEST_EXIT_MS;
+        do {
+            if (oldGuestExited(old)) return true;
+            android.os.SystemClock.sleep(DeviceSwitchFlow.POLL_MS);
+        } while (android.os.SystemClock.uptimeMillis() < deadline);
+        return false;
+    }
+
+    private static boolean oldGuestExited(Process old) {
+        if (old != null && old.isAlive()) return false;
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return false;
+        int uid = android.os.Process.myUid();
+        String self = Integer.toString(android.os.Process.myPid());
+        for (File entry : entries) {
+            String name = entry.getName();
+            if (name.equals(self) || name.isEmpty() || name.charAt(0) < '0' || name.charAt(0) > '9') continue;
+            try {
+                if (Os.stat(entry.getPath()).st_uid != uid) continue;
+            } catch (ErrnoException e) {
+                if (e.errno == android.system.OsConstants.ENOENT
+                        || e.errno == android.system.OsConstants.ESRCH
+                        || e.errno == android.system.OsConstants.EACCES
+                        || e.errno == android.system.OsConstants.EPERM) continue;
+                return false;
+            }
+            try {
+                String exe = processExe(entry);
+                if (exe.endsWith("/libikernel.so") || exe.endsWith("/libikernel_exp22g100.so")) return false;
+                for (String program : Gpu.PROGRAMS) {
+                    if (exe.endsWith("/" + program)) return false;
+                }
+            } catch (ErrnoException e) {
+                // A zombie has already closed its descriptors; an unreadable live process
+                // of this UID is ambiguous and cannot authorize a device switch.
+                try {
+                    String stat = new String(java.nio.file.Files.readAllBytes(new File(entry, "stat").toPath()),
+                            java.nio.charset.StandardCharsets.US_ASCII);
+                    int state = stat.lastIndexOf(')') + 2;
+                    if (state < 2 || state >= stat.length()
+                            || (stat.charAt(state) != 'Z' && stat.charAt(state) != 'X')) return false;
+                } catch (java.nio.file.NoSuchFileException gone) {
+                    // The process exited during the scan.
+                } catch (IOException unreadable) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static String processExe(File entry) throws ErrnoException {
+        String exe = Os.readlink(new File(entry, "exe").getPath());
+        String deleted = " (deleted)";
+        return exe.endsWith(deleted) ? exe.substring(0, exe.length() - deleted.length()) : exe;
+    }
+
     /**
      * Every guest process is an ikernel process of this app (others are not visible in
      * /proc); the GPU's host and its helpers go with them.
@@ -956,7 +1111,7 @@ final class Kernel {
      * this one did (seconds of stalls on a driver whose creates are slow). A host that has not
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
-    private static void killAll(File home) {
+    static void killAll(File home) {
         closeVideo();
         CameraVideoGallery.stop();
         killManagedExperimental(home);
@@ -987,7 +1142,7 @@ final class Kernel {
             }
             ++mine;
             try {
-                String exe = Os.readlink("/proc/" + pid + "/exe");
+                String exe = processExe(e);
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
                 } else if (exe.endsWith("/libikernel_exp22g100.so")) {
@@ -1070,7 +1225,7 @@ final class Kernel {
                     if (pid == my) continue;
                     try {
                         if (Os.stat(e.getPath()).st_uid != uid) continue;
-                        String exe = Os.readlink("/proc/" + pid + "/exe");
+                        String exe = processExe(e);
                         String canonical;
                         try {
                             canonical = new File(exe).getCanonicalPath();

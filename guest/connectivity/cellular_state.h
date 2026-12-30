@@ -16,6 +16,8 @@ typedef struct cellular_state {
     char internet[16];
     char sim_selection[24];
     char sim_slots[16];
+    char updated_ms[24];
+    char sequence[24];
 } cellular_state_t;
 
 void cellular_state_init(cellular_state_t *out);

@@ -25,10 +25,8 @@ import (
 func prepareData(root, ikernel string, lockscreen bool) error {
 	v := filepath.Join(root, "private/var")
 	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
-	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
-		return err
-	}
-	if err := touch(filepath.Join(root, "private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl")); err != nil {
+	// Seed it from this root's own per-profile identity, never from another profile's UUID.
+	if err := seedXartGigalocker(root); err != nil {
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
@@ -83,9 +81,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	if lockscreen {
-		os.Remove(filepath.Join(managed, "com.apple.springboard.plist"))
-	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
+	if err := syncSpringBoardPrefs(root, "keep", lockscreen, !lockscreen, writeFileAtomicPreserve); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
@@ -551,4 +547,118 @@ func dataCmd(args []string) error {
 	}
 	clearSetAside(*root)
 	return nil
+}
+
+// seedXartGigalocker makes the xART gigalocker named after the persisted identity UUID
+// of the profile installed under root. It never injects another profile's platform UUID.
+func seedXartGigalocker(root string) error {
+	xarts := filepath.Join(root, "private/xarts")
+	if err := os.MkdirAll(xarts, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "private/var/db/idroid"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "device-identity") || strings.HasSuffix(e.Name(), ".lock") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(root, "private/var/db/idroid", e.Name()))
+		if err != nil {
+			return err
+		}
+		id, err := parseDeviceIdentity(raw)
+		if err != nil || id.UUID == "" {
+			continue
+		}
+		if err := touch(filepath.Join(xarts, id.UUID+".gl")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const springBoardPrefsPath = "private/var/Managed Preferences/mobile/com.apple.springboard.plist"
+const islandFillKey = "SBAlwaysRenderSystemApertureFillOnGPU"
+
+// preserve all preferences other than the fields explicitly controlled by the caller.
+// A firmware preparation may seed the historical lock policy on a fresh root;
+// boot-time fill changes never alter the lock policy.
+func syncSpringBoardPrefs(root, fill string, enableLockscreen, seedNoLock bool,
+	write func(string, []byte, os.FileMode) error) error {
+	if fill == "keep" && !enableLockscreen && !seedNoLock {
+		return nil
+	}
+	path := filepath.Join(root, springBoardPrefsPath)
+	info, err := os.Lstat(path)
+	missing := os.IsNotExist(err)
+	if err != nil && !missing {
+		return err
+	}
+	doc := make(map[string]any)
+	format := plist.BinaryFormat
+	mode := os.FileMode(0o644)
+	var originalAt, originalMt time.Time
+	if !missing {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s: expected a regular file", path)
+		}
+		originalAt, originalMt = fileTimes(info)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var value any
+		format, err = plist.Unmarshal(raw, &value)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		var ok bool
+		doc, ok = value.(map[string]any)
+		if !ok || (format != plist.XMLFormat && format != plist.BinaryFormat) {
+			return fmt.Errorf("%s: expected an XML or binary plist dictionary", path)
+		}
+		mode = info.Mode().Perm()
+	}
+	changed := false
+	if missing && seedNoLock {
+		doc["SBDontLockEver"] = true
+		changed = true
+	}
+	if _, exists := doc["SBDontLockEver"]; enableLockscreen && exists {
+		delete(doc, "SBDontLockEver")
+		changed = true
+	}
+	switch fill {
+	case "yes":
+		if current, ok := doc[islandFillKey].(bool); !ok || !current {
+			doc[islandFillKey] = true
+			changed = true
+		}
+	case "no":
+		if _, exists := doc[islandFillKey]; exists {
+			delete(doc, islandFillKey)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	data, err := plist.Marshal(doc, format)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	// Reading the plist may have advanced its atime; put the pre-read times back so the
+	// atomic replacement can preserve them exactly (and do not alter the original on a failed write).
+	if !missing {
+		_ = os.Chtimes(path, originalAt, originalMt)
+	}
+	return write(path, data, mode)
 }

@@ -78,10 +78,55 @@ final class GpuInitPolicy {
         return packaged && (maliKbase || mode == DriverMode.PANVK);
     }
 
+    /**
+     * R118.2: whether the bundled Turnip driver is a valid candidate for this device.
+     * Turnip is Mesa's Adreno driver; on MediaTek/Mali/Immortalis and other non-KGSL GPUs it
+     * must never be forced (the system driver stays in charge).
+     */
+    static boolean turnipCompatible(boolean packaged, boolean adreno) {
+        return packaged && adreno;
+    }
+
+    /** R118.2: PanVK is only a candidate when bundled and the device has a Mali kbase node. */
+    static boolean panvkCompatible(boolean packaged, boolean maliKbase) {
+        return packaged && maliKbase;
+    }
+
+    /**
+     * R118.2: a saved preference that is no longer supported (e.g. prefs carried over from an
+     * Adreno device to a Mali device, or a package without the bundled library) falls back to
+     * Automatic instead of forcing an incompatible driver.
+     */
+    static DriverMode effectiveDriverMode(DriverMode saved, boolean turnipSupported, boolean panvkSupported) {
+        if (saved == null) return DriverMode.AUTO;
+        if (saved == DriverMode.TURNIP && !turnipSupported) return DriverMode.AUTO;
+        if (saved == DriverMode.PANVK && !panvkSupported) return DriverMode.AUTO;
+        return saved;
+    }
+
+    /**
+     * R118.2: the candidate list before user preference ordering. User preference never creates
+     * a candidate that is absent or incompatible with the device GPU.
+     */
+    static List<Driver> availableDrivers(boolean shim, boolean turnipPackaged, boolean panvkPackaged,
+                                         boolean adreno, boolean maliKbase, DriverMode pref) {
+        List<Driver> available = new ArrayList<>();
+        available.add(Driver.SYSTEM);
+        if (!shim) return available;
+        if (turnipCompatible(turnipPackaged, adreno)) available.add(Driver.TURNIP);
+        if (includePanvk(panvkPackaged && maliKbase, maliKbase, pref)) available.add(Driver.PANVK);
+        return available;
+    }
+
     static List<Driver> orderDrivers(List<Driver> available, DriverMode pref, boolean preferTurnip,
                                      List<String> saved, String currentStamp) {
         List<Driver> order = new ArrayList<>(available);
-        if (pref == DriverMode.SYSTEM) return order;
+        if (pref == DriverMode.SYSTEM) {
+            // Explicit system-only: never silently load a bundled Mesa driver instead.
+            List<Driver> system = new ArrayList<>();
+            if (order.contains(Driver.SYSTEM)) system.add(Driver.SYSTEM);
+            return system;
+        }
         Driver chosen = pref == DriverMode.TURNIP ? Driver.TURNIP
                 : pref == DriverMode.PANVK ? Driver.PANVK : null;
         if (chosen != null && order.remove(chosen)) {

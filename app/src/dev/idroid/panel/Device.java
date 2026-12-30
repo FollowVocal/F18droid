@@ -8,11 +8,12 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * The single supported target of this iOS 18 research branch: iPhone 14 (iPhone14,7),
- * profile iPhone14,7-ios18, iOS 18.6.2 (22G100), Darwin 24.6.0. The iOS 27 profile was
- * removed in R61; only this verified target is listed and selected.
+ * Supported iOS 18.6.2 (22G100) targets: iPhone 14 (iPhone14,7 / D27, the default) and
+ * iPhone 16 Pro (iPhone17,1 / D93). Both use Darwin 24.6.0 but keep separate firmware,
+ * identity and cache namespaces.
  */
 enum Device {
     IOS18("iPhone14,7-ios18", "iPhone 14", "iPhone", "iOS", "18.6.2", "22G100", "ios18",
@@ -23,7 +24,16 @@ enum Device {
             // The tree's packed size (50882), then the two stored images: cryptex, system.
             new long[] {50882L, 1677721600L, 6979321856L},
             new long[] {12_000_000_000L, 4_500_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
-            50_000_000_000L, 1170f / 2532f, 1170, "24.6.0");
+            50_000_000_000L, 1170f / 2532f, 1170, "24.6.0"),
+    IPHONE16PRO("iPhone17,1-ios18", "iPhone 16 Pro", "iPhone", "iOS", "18.6.2", "22G100", "ios18-iphone16pro",
+            "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-21361/F0033AA8-4016-4030-BA3A-5C6E3E1FE7D4/"
+                    + "iPhone17,1_18.6.2_22G100_Restore.ipsw",
+            9850511772L,
+            new String[] {"Firmware/all_flash/DeviceTree.d93ap.im4p", "043-19349-102.dmg.aea", "043-19259-102.dmg.aea", "043-18719-102.dmg.aea"},
+            // The D93 tree's packed size (64653), then cryptex, system, ExclaveOS (Ap,ExclaveOS AEA in BuildManifest).
+            new long[] {64653L, 1677721600L, 7180648448L, 239075328L},
+            new long[] {14_000_000_000L, 4_500_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
+            55_000_000_000L, 1206f / 2622f, 1206, "24.6.0");
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
     final String model, name, kind, system, version, build, darwin;
@@ -105,6 +115,16 @@ enum Device {
         };
     }
 
+    /** The selected hardware profile's display limits (D27 upstream / D93 402pt native). */
+    PhoneDisplay.Profile displayProfile() {
+        return this == IPHONE16PRO ? PhoneDisplay.D93 : PhoneDisplay.D27;
+    }
+
+    /** Default logical width in points for the selected profile. */
+    static int displayDefaultPoints(Context c) {
+        return current(c).displayProfile().defaultPoints;
+    }
+
     static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
         int w = 0, h = 0;
         try {
@@ -150,8 +170,117 @@ enum Device {
         }
         int[] sides = PhoneDisplay.usablePanel(w, h, navLeft, navRight, navBottom, keepNav);
         android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
-        return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
-                sides[0], sides[1]);
+        return new PhoneDisplay(current(c).displayProfile(), points, quality,
+                power != null && power.isPowerSaveMode(), sides[0], sides[1]);
+    }
+
+    /**
+     * The Android camera cutout of the current panel as the Guest sees it, for SpringBoard's
+     * status bar / Dynamic Island (upstream 6e6ef80). Only D93 has a Dynamic Island identity;
+     * D27 keeps its notch layout and is never given IDROID_CAMERA_HOLE.
+     */
+    /** One camera cutout: display-pixel bounds and whether its Region is an actual rectangle. */
+    private static final class Hole {
+        final float left, top, right, bottom;
+        final boolean rectangle;
+
+        Hole(android.graphics.Rect r, boolean rectangle) {
+            this.left = r.left; this.top = r.top; this.right = r.right; this.bottom = r.bottom;
+            this.rectangle = rectangle;
+        }
+    }
+
+    private static Hole readHole(android.view.Display d, android.graphics.Point real) {
+        android.view.DisplayCutout cutout = d == null ? null : d.getCutout();
+        if (cutout == null) return null;
+        java.util.List<android.graphics.Rect> bounds = cutout.getBoundingRects();
+        if (bounds == null || bounds.size() != 1) return null;
+        d.getRealSize(real);
+        if (real.x <= 0 || real.y <= 0) return null;
+        android.graphics.Rect hole = bounds.get(0);
+        android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
+        boolean rectangle = false;
+        if (outline != null) {
+            // A non-null path is the authoritative outline. If it has no fillable area
+            // (e.g. only isolated anchors), reject instead of substituting the bounding box.
+            android.graphics.Region region = cutoutRegion(outline, real.x, real.y);
+            if (region == null || region.isEmpty()) return null;
+            hole = region.getBounds();
+            rectangle = region.isRect();
+        }
+        if (hole.isEmpty() || hole.left < 0 || hole.top < 0 || hole.right > real.x || hole.bottom > real.y)
+            return null;
+        return new Hole(hole, rectangle);
+    }
+
+    @SuppressWarnings("deprecation")
+    static String cameraHole(Context c, PhoneDisplay display) {
+        if (c == null || display == null || display.profile != PhoneDisplay.D93) return null;
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 29) return null;
+            android.hardware.display.DisplayManager dm =
+                    c.getSystemService(android.hardware.display.DisplayManager.class);
+            android.view.Display d = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            if (d == null) return null;
+            android.graphics.Point real = new android.graphics.Point();
+            Hole h = readHole(d, real);
+            if (h == null) return null;
+            boolean pixels = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(PhoneDisplay.PIXEL_PERFECT, false);
+            int[] nav = new int[3];
+            int rotation = d.getRotation();
+            if (android.os.Build.VERSION.SDK_INT >= 30
+                    && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) {
+                int[] raw = navigationBarInsets(c);
+                int[] live = raw == null ? null : java.util.Arrays.copyOfRange(raw, 0, 3);
+                int[] stable = raw == null ? null : java.util.Arrays.copyOfRange(raw, 3, 6);
+                int[] gestures = raw == null ? null : java.util.Arrays.copyOfRange(raw, 6, 9);
+                nav = NavigationInsets.resolve(true, live, stable, cachedNavigationInsets(),
+                        gestures, real.x, real.y);
+                // MainActivity is portrait-locked. A rotating system bar snapshot does not
+                // describe its portrait pane, so leave the Guest's native geometry in place.
+                if (rotation != 0 && (nav[0] != 0 || nav[1] != 0 || nav[2] != 0)) return null;
+            }
+            return PhoneDisplay.cutout(display.width, display.height, display.scale, nav[0], nav[1],
+                    nav[2], rotation, real.x, real.y, h.left, h.top, h.right, h.bottom,
+                    h.rectangle, DisplaySetting.load(c), pixels).spec;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * The cutout for the frame PanelView actually drew: frameLeft..Bottom and the pane size are
+     * display pixels; panelWidth/Height and scale are the Guest panel's own. Null when D93 has
+     * no usable cutout or the frame cannot align one.
+     */
+    @SuppressWarnings("deprecation")
+    static String cameraHoleForFrame(Context c, int panelWidth, int panelHeight, int scale,
+            int paneWidth, int paneHeight,
+            float frameLeft, float frameTop, float frameRight, float frameBottom) {
+        if (c == null || Device.current(c) != Device.IPHONE16PRO
+                || panelWidth <= 0 || panelHeight <= 0 || scale <= 0) return null;
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 29) return null;
+            android.hardware.display.DisplayManager dm =
+                    c.getSystemService(android.hardware.display.DisplayManager.class);
+            android.view.Display d = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            android.graphics.Point real = new android.graphics.Point();
+            Hole h = readHole(d, real);
+            if (h == null) return null;
+            return PhoneDisplay.cutoutAtFrame(panelWidth, panelHeight, scale, paneWidth, paneHeight,
+                    frameLeft, frameTop, frameRight, frameBottom,
+                    h.left, h.top, h.right, h.bottom, h.rectangle).spec;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Raster bounds exclude isolated move-to anchors in OEM cutout paths. */
+    static android.graphics.Region cutoutRegion(android.graphics.Path outline, int width, int height) {
+        if (outline == null || width <= 0 || height <= 0) return null;
+        android.graphics.Region region = new android.graphics.Region();
+        return region.setPath(outline, new android.graphics.Region(0, 0, width, height)) ? region : null;
     }
 
     /** What is downloaded, in all. */
@@ -177,9 +306,27 @@ enum Device {
         return d;
     }
 
-    /** The single supported target. */
+    /** The product type (iPhone14,7 / iPhone17,1) from the profile name. */
+    String productType() {
+        int dash = model.indexOf('-');
+        return dash < 0 ? model : model.substring(0, dash);
+    }
+
+    /** The name the device picker shows: model name followed by its product type. */
+    String displayName() {
+        return name + " (" + productType() + ")";
+    }
+
+    /** The supported targets; the original iPhone 14 remains first and the default. */
     static Device[] listed() {
-        return new Device[] {IOS18};
+        return new Device[] {IOS18, IPHONE16PRO};
+    }
+
+    /** Resolves a saved profile model name; null when it is not a supported target. */
+    static Device forModel(String model) {
+        if (model == null) return null;
+        for (Device d : listed()) if (d.model.equals(model)) return d;
+        return null;
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware; makes no directory). */
@@ -193,22 +340,65 @@ enum Device {
     }
 
     private static volatile Device current;
+    /** Counts Device.select calls so host/device switch-safety tests prove failures never commit. */
+    static final AtomicInteger SELECT_CALLS = new AtomicInteger();
 
-    /** The device the app is now: always the single supported iOS 18 target. */
+    /**
+     * The device the app is now. No saved selection (or no Context, as in host EXIF tests)
+     * keeps the historical iPhone 14 default. A saved selection that is not a listed target
+     * is rejected explicitly instead of silently falling back to iPhone 14.
+     */
     static Device current(Context c) {
         Device d = current;
         if (d != null) return d;
-        current = IOS18;
-        return IOS18;
+        if (c == null) return IOS18;
+        File f = new File(c.getFilesDir(), "device");
+        if (!f.exists()) {
+            current = IOS18;
+            return IOS18;
+        }
+        final String saved;
+        try {
+            saved = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+        } catch (IOException e) {
+            throw new IllegalStateException("cannot read device selection", e);
+        }
+        Device picked = forModel(saved);
+        if (picked == null) throw new IllegalArgumentException("unknown device selection: " + saved);
+        current = picked;
+        return picked;
     }
 
-    /** Keeps the profile name for scripts and fwprep; no other device can be selected. */
+    /** Keeps the chosen profile name for scripts and fwprep; only listed targets are accepted. */
     static void select(Context c, Device d) {
+        SELECT_CALLS.incrementAndGet();
+        if (c == null) throw new IllegalArgumentException("missing context for device selection");
+        Device picked = forModel(d == null ? null : d.model);
+        if (picked == null) throw new IllegalArgumentException("unknown device: " + d);
         try {
-            Files.write(new File(c.getFilesDir(), "device").toPath(), IOS18.model.getBytes(StandardCharsets.UTF_8));
+            java.nio.file.Path target = new File(c.getFilesDir(), "device").toPath();
+            java.nio.file.Path temporary = Files.createTempFile(target.getParent(), ".device-", ".tmp");
+            try {
+                try (java.io.FileOutputStream output = new java.io.FileOutputStream(temporary.toFile())) {
+                    output.write(picked.model.getBytes(StandardCharsets.UTF_8));
+                    output.getFD().sync();
+                }
+                Files.move(temporary, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                // A failed write or rename leaves the previous file in place.
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (IOException e) {
+                    android.util.Log.w("iDroid", "cannot remove temporary device selection", e);
+                }
+            }
         } catch (IOException e) {
             android.util.Log.w("iDroid", "cannot keep the choice of device", e);
+            // Do not cache a choice that was not persisted: the caller must report failure
+            // and Device.current() must keep agreeing with files/device.
+            throw new IllegalStateException("cannot keep the choice of device " + picked.model, e);
         }
-        current = IOS18;
+        current = picked;
     }
 }

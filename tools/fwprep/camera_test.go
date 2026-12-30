@@ -90,10 +90,16 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	if err := writePlist(pref, map[string]any{"CAMUserPreferenceCaptureEncodingBehavior": 2, "other": true}); err != nil {
 		t.Fatal(err)
 	}
-	chosen := read(pref)
 	run("updated", both)
-	if !bytes.Equal(chosen, read(pref)) {
-		t.Fatal("upgrade replaced user preferences")
+	normalized := map[string]any{}
+	if _, err := plist.Unmarshal(read(pref), &normalized); err != nil {
+		t.Fatal(err)
+	}
+	if v := normalized["CAMUserPreferenceCaptureEncodingBehavior"]; v != uint64(1) && v != int64(1) {
+		t.Fatalf("upgrade encoding behavior = %v (%T), want 1", v, v)
+	}
+	if normalized["other"] != true {
+		t.Fatalf("unrelated preference lost: %v", normalized["other"])
 	}
 	if !bytes.Equal(original, read(profilePath+".idroid-original")) {
 		t.Fatal("upgrade replaced source profile")
@@ -248,8 +254,46 @@ func TestCameraUltraWide(t *testing.T) {
 	}
 }
 
-// D27 on an S24 Ultra: the ultra wide device has no session presets of its own. It takes the
-// back camera's names.
+func TestCameraPhotoZoomCapabilityOnlyOnPreparedBackStream(t *testing.T) {
+	makeDevice := func(name string) map[string]any {
+		return map[string]any{"uniqueName": name, "iDroidCamera2ZoomMax": 99.0, "iDroidCamera2LogicalZoomMin": 0.1, "iDroidCamera2OpticalTelephoto": true,
+			"MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{"Photo": map[string]any{}}}}
+	}
+	source, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{
+		makeDevice("Back Camera"), makeDevice("Front Camera"), makeDevice(ultraWideCamera),
+	}}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, max := range []float64{0, 4, 20} {
+		lens := cameraLens{Width: 1920, Height: 1440, Camera2ZoomMax: max, Camera2LogicalZoomMin: 0.6, Camera2OpticalTelephoto: true}
+		out, err := configureCameraProfile(source, map[string]cameraLens{
+			"Back Camera": lens, "Front Camera": lens, ultraWideCamera: lens,
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ AVCaptureDevices []map[string]any }
+		if _, err := plist.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		for _, device := range got.AVCaptureDevices {
+			value, present := device["iDroidCamera2ZoomMax"]
+			want := max >= 5 && device["uniqueName"] == "Back Camera"
+			isBack := device["uniqueName"] == "Back Camera"
+			_, wide := device["iDroidCamera2LogicalZoomMin"]
+			_, tele := device["iDroidCamera2OpticalTelephoto"]
+			if wide != isBack || (wide && device["iDroidCamera2LogicalZoomMin"] != 0.6) || tele != want {
+				t.Fatalf("max=%g device=%v has invalid lens capabilities", max, device)
+			}
+			if present != want || want && value != max {
+				t.Fatalf("max=%g device=%v has stale or invalid photo cap %v", max, device["uniqueName"], value)
+			}
+		}
+	}
+}
+
+// D27 on an S24 Ultra: the ultra wide device takes the back camera's session preset names.
 func TestCameraUltraWideWithoutPresets(t *testing.T) {
 	device := func(name string, presets bool) map[string]any {
 		multi := map[string]any{}
@@ -749,6 +793,45 @@ func TestCameraSourceInfoCacheInvalidationEdges(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("corrupt volatile cache still exists: %v", err)
+	}
+}
+
+func TestDefaultCameraEncodingForcesJPEG(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.camera.plist")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(path, map[string]any{
+		"CAMUserPreferenceCaptureEncodingBehavior":       0,
+		"CAMUserPreferenceCaptureEncodingBehaviorSource": 2,
+		"Unrelated": "keep",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultCameraEncoding(root); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustRead(t, path)
+	prefs := map[string]any{}
+	if _, err := plist.Unmarshal(raw, &prefs); err != nil {
+		t.Fatal(err)
+	}
+	if prefs["CAMUserPreferenceCaptureEncodingBehavior"] != uint64(1) && prefs["CAMUserPreferenceCaptureEncodingBehavior"] != int64(1) {
+		t.Fatalf("encoding behavior = %v (%T), want 1 (JPEG)", prefs["CAMUserPreferenceCaptureEncodingBehavior"], prefs["CAMUserPreferenceCaptureEncodingBehavior"])
+	}
+	if _, ok := prefs["CAMUserPreferenceCaptureEncodingBehaviorSource"]; ok {
+		t.Fatal("encoding behavior source should be removed")
+	}
+	if prefs["Unrelated"] != "keep" {
+		t.Fatal("unrelated preference was not preserved")
+	}
+	before := append([]byte(nil), raw...)
+	if err := defaultCameraEncoding(root); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, mustRead(t, path)) {
+		t.Fatal("second normalize changed the plist")
 	}
 }
 

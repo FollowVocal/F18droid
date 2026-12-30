@@ -14,13 +14,32 @@ import (
 )
 
 type cameraLens struct {
+	Camera2ZoomMax                      float64 `json:"Camera2ZoomMax"`
+	Camera2LogicalZoomMin               float64 `json:"Camera2LogicalZoomMin"`
+	Camera2OpticalTelephoto             bool    `json:"Camera2OpticalTelephoto"`
 	Width, Height                       int
 	PixelSize, FocalLength, LensFNumber *float64
 	HasAutoFocus                        *bool
 }
 
-// The phone's capture profile (board D27). The guest provider reads this path on every device.
-const cameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
+// The phone's capture profile. D27 (iPhone 14) and D93 (iPhone 16 Pro) ship different
+// board profiles; the root contains exactly one of them. The guest provider reads the same
+// path at runtime, and the D93 H16 ISP driver loads H16ISP.mediacapture instead of H13's.
+const (
+	cameraProfileD27 = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
+	cameraProfileD93 = "System/Library/PrivateFrameworks/CMCapture.framework/D93/AVCaptureSession.plist"
+	// cameraProfile is kept as the D27 path for the existing tests and callers.
+	cameraProfile = cameraProfileD27
+)
+
+// cameraProfileForRoot chooses the capture profile by the board directory present in the
+// installed root. D27 roots keep the historical profile and provider path unchanged.
+func cameraProfileForRoot(root string) (rel, board string) {
+	if _, err := os.Stat(filepath.Join(root, cameraProfileD93)); err == nil {
+		return cameraProfileD93, "D93"
+	}
+	return cameraProfileD27, "D27"
+}
 
 // CMCapture derives its built-in source list from cameraProfile once and caches the result in
 // this volatile preference. The cache is keyed by build/model, not by the profile, so a new
@@ -78,7 +97,8 @@ func cameraCmd(args []string) error {
 		}
 	}
 	root := args[0]
-	path := filepath.Join(root, cameraProfile)
+	relProfile, board := cameraProfileForRoot(root)
+	path := filepath.Join(root, relProfile)
 	original := path + ".idroid-original"
 	source, err := os.ReadFile(original)
 	if os.IsNotExist(err) {
@@ -101,7 +121,12 @@ func cameraCmd(args []string) error {
 	if len(module) == 0 {
 		return fmt.Errorf("empty camera provider")
 	}
-	target := filepath.Join(root, "System/Library/MediaCapture/H13ISP.mediacapture")
+	providerName := "H13ISP.mediacapture"
+	if board == "D93" {
+		// CMCapture on D93 probes AppleH16CamIn and asks its H16 driver for this bundle.
+		providerName = "H16ISP.mediacapture"
+	}
+	target := filepath.Join(root, "System/Library/MediaCapture", providerName)
 	preload := filepath.Join(root, "usr/libexec/idroid-h13isp.dylib")
 	for _, dest := range []string{target, preload} {
 		if err = os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
@@ -125,10 +150,10 @@ func cameraCmd(args []string) error {
 	if err = invalidateCameraSourceInfoCache(root); err != nil {
 		return err
 	}
-	if err = defaultCameraEncoding(root); err != nil {
+	if err = cameraEncodingForBoard(root, board); err != nil {
 		return err
 	}
-	return publishCameraServices(filepath.Join(root, registryDir, registryFile))
+	return publishCameraServices(filepath.Join(root, registryDir, registryFile), board)
 }
 
 func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic bool) ([]byte, error) {
@@ -163,6 +188,15 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		}
 		seen[name] = true
 		multi, _ := device["MultiStream"].(map[string]any)
+		// Preserve the firmware's Smart Style capability on the synthesized still format.
+		// D93's original Common format advertises SmartStyleRenderingSupported; D27's does not,
+		// so D27 stays on the legacy graph.
+		origFormats, _ := multi["AVCaptureDeviceFormats"].(map[string]any)
+		origCommon, _ := origFormats["Common"].(map[string]any)
+		smartStyleSupported := false
+		if v, ok := origCommon["SmartStyleRenderingSupported"].(bool); ok && v {
+			smartStyleSupported = true
+		}
 		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
 		if len(presets) == 0 && name == ultraWideCamera {
 			// D27's ultra wide device has no presets of its own (an S24 Ultra's firmware): it
@@ -232,6 +266,17 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 				}
 			}
 		}
+		if smartStyleSupported {
+			if common, ok := formats["Common"].(map[string]any); ok {
+				common["SmartStyleRenderingSupported"] = true
+			}
+			if f, ok := formats[format].(map[string]any); ok {
+				f["SmartStyleRenderingSupported"] = true
+				// CMCapture selects the still capture graph from CaptureStreamFormat; "Photo"
+				// matches the firmware's original still format.
+				f["CaptureStreamFormat"] = "Photo"
+			}
+		}
 		if _, ok := device["visionDataDeliverySupported"]; ok {
 			device["visionDataDeliverySupported"] = false
 		}
@@ -251,6 +296,21 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			}
 		}
 		device["iDroidLensProperties"] = props
+		if name == "Back Camera" && lens.Camera2ZoomMax >= 5 {
+			device["iDroidCamera2ZoomMax"] = lens.Camera2ZoomMax
+		} else {
+			delete(device, "iDroidCamera2ZoomMax")
+		}
+		delete(device, "iDroidCamera2LogicalZoomMin")
+		delete(device, "iDroidCamera2OpticalTelephoto")
+		if name == "Back Camera" {
+			if lens.Camera2LogicalZoomMin > 0 && lens.Camera2LogicalZoomMin <= 0.75 {
+				device["iDroidCamera2LogicalZoomMin"] = lens.Camera2LogicalZoomMin
+			}
+			if lens.Camera2OpticalTelephoto && lens.Camera2ZoomMax >= 5 {
+				device["iDroidCamera2OpticalTelephoto"] = true
+			}
+		}
 		kind := cameraLensKinds[name]
 		device["iDroidStream"] = kind.stream
 		device["iDroidPortType"] = kind.port
@@ -268,6 +328,17 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 	// Camera needs the firmware audio presets to create its AVCaptureDeviceInput.
 	// With no HAL input, advertising it stalls video capture at audio session startup.
 	if withMic && microphone != nil {
+		// D93's firmware Microphone entry opts into decoupled IO and the iPhone 16
+		// cinematic/wind audio graphs. The guest HAL (DigitalMic) is a plain 2-channel
+		// PCM input, and with those options the movie file sink's audio input never
+		// receives its stop marker, leaving recordings unfinalized (no moov). Use the
+		// simpler coupled microphone path that D27 already records audio through.
+		// D27's profile lacks these D93-only keys, so its configuration is unchanged.
+		if _, ok := microphone["cinematicAudioCaptureSupported"]; ok {
+			delete(microphone, "cinematicAudioCaptureSupported")
+			delete(microphone, "windNoiseRemovalSupported")
+			microphone["prefersDecoupledIO"] = false
+		}
 		active = append(active, microphone)
 	}
 	profile["AVCaptureDevices"] = active
@@ -343,8 +414,45 @@ func invalidateCameraSourceInfoCache(root string) error {
 	return writeFileAtomic(path, out)
 }
 
-// The D27 software capture path can encode JPEG. Only seed the default when
-// the guest user has not already selected a capture format.
+// The software capture path can only encode JPEG. Normalize the capture encoding
+// preference every prep, not just when absent: if the guest user (or a previous
+// experiment) selects High Efficiency (0), CameraUI asks CMCapture for a HEIF still
+// and the capture stalls after the scaler with no file delivered to Photos.
+// cameraEncodingForBoard picks the still encoding policy. D93 gains a host-side HEIF
+// pipeline (Android c2.mtk.heif.encoder + the guest idroid-photoimportd Photos importer);
+// once that importer is installed, respect the user's Camera format preference and
+// default a fresh install to High Efficiency (0). D27 and roots without the importer keep
+// the legacy forced-JPEG policy because they have no HEIF backend.
+func cameraEncodingForBoard(root, board string) error {
+	if board == "D93" {
+		if _, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-photoimportd")); err == nil {
+			path := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.camera.plist")
+			prefs := map[string]any{}
+			raw, err := os.ReadFile(path)
+			if err == nil {
+				if _, err = plist.Unmarshal(raw, &prefs); err != nil {
+					return err
+				}
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			if _, ok := prefs["CAMUserPreferenceCaptureEncodingBehavior"]; !ok {
+				prefs["CAMUserPreferenceCaptureEncodingBehavior"] = 0
+			}
+			delete(prefs, "CAMUserPreferenceCaptureEncodingBehaviorSource")
+			out, err := plist.Marshal(prefs, plist.BinaryFormat)
+			if err != nil {
+				return err
+			}
+			if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				return err
+			}
+			return writeFileAtomic(path, out)
+		}
+	}
+	return defaultCameraEncoding(root)
+}
+
 func defaultCameraEncoding(root string) error {
 	path := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.camera.plist")
 	prefs := map[string]any{}
@@ -356,10 +464,8 @@ func defaultCameraEncoding(root string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if _, ok := prefs["CAMUserPreferenceCaptureEncodingBehavior"]; ok {
-		return nil
-	}
 	prefs["CAMUserPreferenceCaptureEncodingBehavior"] = 1
+	delete(prefs, "CAMUserPreferenceCaptureEncodingBehaviorSource")
 	// CameraUI otherwise migrates Most Compatible back to High Efficiency
 	// on first launch, requesting a file type the software encoder lacks.
 	prefs["CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade"] = true
@@ -373,7 +479,7 @@ func defaultCameraEncoding(root string) error {
 	return writeFileAtomic(path, out)
 }
 
-func publishCameraServices(path string) error {
+func publishCameraServices(path string, boards ...string) error {
 	tree, err := readRegistry(path)
 	if err != nil {
 		return err
@@ -386,7 +492,11 @@ func publishCameraServices(path string) error {
 			continue
 		}
 		ids := &ids{maxRegistryID(tree) + 1}
-		for _, s := range cameraServices(ids) {
+		board := "D27"
+		if len(boards) != 0 && boards[0] != "" {
+			board = boards[0]
+		}
+		for _, s := range cameraServicesForBoard(ids, board) {
 			idx := -1
 			for i, entry := range services {
 				node, _, _ := registryNodes(entry)

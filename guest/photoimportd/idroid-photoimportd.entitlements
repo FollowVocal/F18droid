@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Background host-encoded still import into the guest Photos library. -->
+  <key>com.apple.private.tcc.allow</key>
+  <array>
+    <string>kTCCServicePhotos</string>
+    <string>kTCCServicePhotosAdd</string>
+  </array>
+  <key>com.apple.private.photos.service.photolibrary</key><true/>
+  <key>platform-application</key><true/>
+  <key>com.apple.private.security.no-sandbox</key><true/>
+</dict>
+</plist>

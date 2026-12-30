@@ -10,22 +10,40 @@ import (
 	"syscall"
 )
 
+// RegistryNamespace is the profile-owned namespace for registry fill defaults and
+// structural UUID/MAC values. Serial/MLB defaults are synthetic placeholders used only
+// when no per-installation identity is supplied; they are never Apple factory data and
+// real roots always overlay the random per-install identity.
+type RegistryNamespace struct {
+	Serial       string
+	MLB          string
+	PlatformUUID string
+	UUIDPrefix   string // volume UUID prefix and container UUID prefix
+	ECID         uint64
+	MACSeed      [3]byte
+}
+
 // DeviceModelProfile describes a hardware identity profile independently of the random
-// per-installation identity (serial/UUID/ECID/MLB/MAC). D27 is enabled in R117.5; D93 is
-// an R118 interface reservation only and is never selected by the D27 install/registry path.
+// per-installation identity (serial/UUID/ECID/MLB/MAC). R118-B enables D27 and D93.
 type DeviceModelProfile struct {
 	ID                string // stable internal key, e.g. "D27"
 	ProductName       string // marketing name shown in Settings
 	ProductType       string // DeviceTree model / hw.product
 	BoardConfig       string // DeviceTree board / hw.model
+	TargetType        string // hw.targettype / identity target_type
 	SoC               string
-	ChipID            uint32 // SoC chip-id (0x8110 for D27); NOT the random ECID
+	ChipID            uint32 // SoC chip-id (0x8110 D27, 0x8140 D93); NOT the random ECID
+	BoardID           uint32 // SoC board-id (0x0E D27, 0x0C D93)
 	ModelName         string
 	ModelNumber       string // regional part number body, "" when unverified
 	ModelNumberSource string
 	RegulatoryModel   string // regulatory model, "" when unverified
 	RegionInfo        string
 	IMEIStatus        string
+	PanelWidth        uint32
+	PanelHeight       uint32
+	PanelPPI          uint32
+	Registry          RegistryNamespace
 	Enabled           bool
 }
 
@@ -34,15 +52,28 @@ var d27DeviceProfile = DeviceModelProfile{
 	ProductName:       "iPhone 14",
 	ProductType:       "iPhone14,7",
 	BoardConfig:       "D27AP",
+	TargetType:        "D27",
 	SoC:               "A15 / T8110",
 	ChipID:            0x8110,
+	BoardID:           0x0E,
 	ModelName:         "iPhone 14",
 	ModelNumber:       "MPUX3",
 	ModelNumberSource: "tiann/iDroid edd386c3405703e831058254b095f45d197e5b71 tools/fwprep/registry.go stock D27 fill; region CH/A. Regional/color/storage part numbers vary; not asserted as globally unique.",
 	RegulatoryModel:   "A2649",
 	RegionInfo:        "CH/A",
 	IMEIStatus:        "unavailable: no baseband/IMEI hardware in this Guest",
-	Enabled:           true,
+	PanelWidth:        1170,
+	PanelHeight:       2532,
+	PanelPPI:          460,
+	Registry: RegistryNamespace{
+		Serial:       "F2LXJ0NN0D27",
+		MLB:          "C07D27000000000AB",
+		PlatformUUID: "6B0E3C9A-1D27-4F2A-9C11-D27A00000001",
+		UUIDPrefix:   "D27A",
+		ECID:         0x001A2B3C4D5E6F70,
+		MACSeed:      [3]byte{0x02, 0xd2, 0x7a},
+	},
+	Enabled: true,
 }
 
 var d93DeviceProfile = DeviceModelProfile{
@@ -50,14 +81,28 @@ var d93DeviceProfile = DeviceModelProfile{
 	ProductName:     "iPhone 16 Pro",
 	ProductType:     "iPhone17,1",
 	BoardConfig:     "D93AP",
+	TargetType:      "D93",
 	SoC:             "A18 Pro / T8140",
-	ChipID:          0, // unverified in R117.5; must be filled from D93 firmware in R118
+	ChipID:          0x8140,
+	BoardID:         0x0C,
 	ModelName:       "iPhone 16 Pro",
-	ModelNumber:     "",
-	RegulatoryModel: "",
-	RegionInfo:      "",
+	ModelNumber:       "MYLN3",
+	ModelNumberSource: "Apple regulatory model A3294 (China/HK/Macau iPhone 16 Pro); retail listing ehsy.com/product-NZX542 and JD A3294 SKUs: iPhone 16 Pro 128GB Black Titanium CN part number MYLN3CH/A; regional/color/storage part numbers vary.",
+	RegulatoryModel:   "A3294",
+	RegionInfo:        "CH/A",
 	IMEIStatus:      "unavailable: no baseband/IMEI hardware in this Guest",
-	Enabled:         false,
+	PanelWidth:      1206,
+	PanelHeight:     2622,
+	PanelPPI:        460,
+	Registry: RegistryNamespace{
+		Serial:       "D93PLACEH000",
+		MLB:          "D93PLACEHOLDER000",
+		PlatformUUID: "D93A0000-0000-4000-8000-000000000001",
+		UUIDPrefix:   "D93A",
+		ECID:         0x00D93A0000000001,
+		MACSeed:      [3]byte{0x02, 0xd9, 0x3a},
+	},
+	Enabled: true,
 }
 
 func d27Profile() DeviceModelProfile { return d27DeviceProfile }

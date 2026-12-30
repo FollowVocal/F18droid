@@ -32,6 +32,8 @@ static OSStatus (*setAttributes)(void *, CFDictionaryRef);
 static OSStatus (*emit)(void *, void *, OSStatus, VTEncodeInfoFlags, CMSampleBufferRef);
 
 static atomic_uint configuring;
+// Set by plugin.m before registering generic encoders; exposes property callbacks for AVC too.
+static atomic_bool genericEncoder;
 
 #ifndef IDROID_FTVC_ENCODER
 bool cameraEncoderStarting(void) {
@@ -497,16 +499,28 @@ static int copyDisplayHint(CFTypeRef object, CFStringRef key, CFAllocatorRef all
 // What a screen's session may set. VideoToolbox asks setProperty for nothing that is not here.
 static OSStatus copySupported(CFTypeRef object, CFDictionaryRef *out) {
   NSDictionary *settable = @{(id)kVTPropertyReadWriteStatusKey : (id)kVTPropertyReadWriteStatus_ReadWrite};
-  *out = (CFDictionaryRef)[@{
-    (id)kVTCompressionPropertyKey_AverageBitRate : settable,
-    (id)kVTCompressionPropertyKey_ExpectedFrameRate : settable,
-    (id)kVTCompressionPropertyKey_RealTime : settable,
-    (id)kVTCompressionPropertyKey_ProfileLevel : settable,
-    (id)kVTCompressionPropertyKey_AllowFrameReordering : settable,
-    (id)kVTCompressionPropertyKey_MaxKeyFrameInterval : settable,
-    (id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration : settable,
-    @"NegotiationDetails" : settable,
-  } retain];
+  NSArray *keys = @[
+    (id)kVTCompressionPropertyKey_AverageBitRate,
+    (id)kVTCompressionPropertyKey_ExpectedFrameRate,
+    (id)kVTCompressionPropertyKey_RealTime,
+    (id)kVTCompressionPropertyKey_ProfileLevel,
+    (id)kVTCompressionPropertyKey_AllowFrameReordering,
+    (id)kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    (id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+    (id)kVTCompressionPropertyKey_DataRateLimits,
+    (id)kVTCompressionPropertyKey_MaxFrameDelayCount,
+    (id)kVTCompressionPropertyKey_Quality,
+    (id)kVTCompressionPropertyKey_ColorPrimaries,
+    (id)kVTCompressionPropertyKey_TransferFunction,
+    (id)kVTCompressionPropertyKey_YCbCrMatrix,
+    (id)kVTCompressionPropertyKey_H264EntropyMode,
+    (id)kVTCompressionPropertyKey_AllowTemporalCompression,
+    (id)kVTCompressionPropertyKey_PixelTransferProperties,
+    @"NegotiationDetails",
+  ];
+  NSMutableDictionary *supported = [NSMutableDictionary dictionary];
+  for (NSString *key in keys) supported[key] = settable;
+  *out = (CFDictionaryRef)[supported copy];
   return 0;
 }
 
@@ -516,9 +530,31 @@ static int copyProperty(CFTypeRef object, CFStringRef key, CFAllocatorRef alloca
   if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) value = e->bitrate;
   else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) value = e->rate;
   else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) value = e->interval;
-  else return kVTPropertyNotSupportedErr;
+  else if (CFEqual(key, kVTCompressionPropertyKey_RealTime) ||
+           CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
+    *out = kCFBooleanFalse;
+    return 0;
+  } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
+    if (!out) return 0;
+    *out = e->screen ? CFRetain((CFStringRef)kVTProfileLevel_HEVC_Main_AutoLevel)
+                     : CFRetain((CFStringRef)kVTProfileLevel_H264_High_AutoLevel);
+    return 0;
+  } else return kVTPropertyNotSupportedErr;
   *out = CFNumberCreate(allocator, kCFNumberIntType, &value);
   return 0;
+}
+
+static bool ignoredProperty(CFStringRef key) {
+  static const CFStringRef keys[] = {
+    CFSTR("DataRateLimits"), CFSTR("MaxFrameDelayCount"), CFSTR("Quality"),
+    CFSTR("ColorPrimaries"), CFSTR("TransferFunction"), CFSTR("YCbCrMatrix"),
+    CFSTR("H264EntropyMode"), CFSTR("AllowTemporalCompression"),
+    CFSTR("PixelTransferProperties"), CFSTR("PrepareForOptimizedBitmapAlpha"),
+    CFSTR("FramesBeforeCompression"), CFSTR("TimerCallback"),
+  };
+  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i)
+    if (CFEqual(key, keys[i])) return true;
+  return false;
 }
 
 static int setProperty(CFTypeRef object, CFStringRef key, CFTypeRef value) {
@@ -539,12 +575,17 @@ static int setProperty(CFTypeRef object, CFStringRef key, CFTypeRef value) {
     if (!number || [(NSNumber *)value doubleValue] != 0) return kVTParameterErr;  // 0: no limit
   } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
     // 8 bits a sample; the level is the codec's choice for the size and the rates.
-    if (!string || ![(NSString *)value hasPrefix:@"HEVC_Main_"]) return kVTParameterErr;
+    if (!string || !([(NSString *)value hasPrefix:@"HEVC_"] ||
+                     [(NSString *)value hasPrefix:@"AVC_"] ||
+                     [(NSString *)value hasPrefix:@"H264_"])) return kVTParameterErr;
   } else if (CFEqual(key, CFSTR("NegotiationDetails"))) {
     // "FLS" alone is a list of no features.
     e->features = string && [(NSString *)value length] && ![(NSString *)value isEqualToString:@"FLS"];
-  } else if (!CFEqual(key, kVTCompressionPropertyKey_RealTime) &&
-             !CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
+  } else if (CFEqual(key, kVTCompressionPropertyKey_RealTime) ||
+             CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering) ||
+             ignoredProperty(key)) {
+    // accepted; this encoder has no frame reordering and ignores non-essential tuning
+  } else {
     return kVTPropertyNotSupportedErr;
   }
   return 0;
@@ -585,7 +626,8 @@ static int create(OSType type, CFAllocatorRef allocator, CFTypeRef *out) {
   static const struct Table camera = {NULL, &cameraBase, &cameraMethods};
   static const struct Table screen = {NULL, &screenBase, &screenMethods};
   bool isScreen = type == kCMVideoCodecType_HEVC;
-  int rc = CMDerivedObjectCreate(allocator, isScreen ? &screen : &camera, encoderClass(), out);
+  bool props = atomic_load(&genericEncoder) || isScreen;
+  int rc = CMDerivedObjectCreate(allocator, props ? &screen : &camera, encoderClass(), out);
 #endif
   if (!rc) {
     struct Encoder *e = CMBaseObjectGetDerivedStorage(*out);
@@ -611,6 +653,11 @@ static int create(OSType type, CFAllocatorRef allocator, CFTypeRef *out) {
 #ifdef IDROID_FTVC_ENCODER
 static OSStatus registerLocalEncoder(OSType type) {
 #else
+void registerGenericVideoEncoder(OSType codec, NSString *identifier) {
+  atomic_store(&genericEncoder, true);
+  registerVideoEncoder(codec, identifier);
+}
+
 void registerVideoEncoder(OSType codec, NSString *identifier) {
 #endif
   OSStatus (*reg)(OSType, CFDictionaryRef, typeof(create) *) = dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");

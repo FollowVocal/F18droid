@@ -672,14 +672,27 @@ constexpr Decoder decoder = {3, start, decode, nullptr, nullptr, nullptr, nullpt
 constexpr Table table = {nullptr, &base, &decoder};
 }  // namespace
 
+namespace { void log_line(const char* msg, Size len); }
+
 static int create_decoder(unsigned type, Ref allocator, Ref* out, unsigned codec) {
+  static constexpr char kEnter[] = "avc: create_decoder enter (no fallback yet)\n";
+  log_line(kEnter, sizeof(kEnter) - 1);
+
   auto original = reinterpret_cast<Factory>(
       codec == kHevc ? active.hevc_factory : (active.factory ? active.factory : factory_fallback));
   auto fallback = [&]() -> int { return original ? original(type, allocator, out) : kUnsupported; };
   Api api{};
-  if (!api.load(codec)) return fallback();
+  if (!api.load(codec)) {
+    static constexpr char kSym[] = "avc: api.load failed -> builtin fallback\n";
+    log_line(kSym, sizeof(kSym) - 1);
+    return fallback();
+  }
   int fd = api.connect(codec);
-  if (fd < 0) return fallback();
+  if (fd < 0) {
+    static constexpr char kFd[] = "avc: connect failed -> builtin fallback\n";
+    log_line(kFd, sizeof(kFd) - 1);
+    return fallback();
+  }
   int rc = api.CMDerivedObjectCreate(allocator, &table, api.VTVideoDecoderGetClassID(), out);
   if (rc) {
     api.close(fd);
@@ -690,6 +703,8 @@ static int create_decoder(unsigned type, Ref allocator, Ref* out, unsigned codec
   v->api = api;
   v->codec = codec;
   v->fd = fd;
+  static constexpr char kOk[] = "avc: create_decoder ok\n";
+  log_line(kOk, sizeof(kOk) - 1);
   return 0;
 }
 

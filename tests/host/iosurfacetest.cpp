@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include "../../kernel/gpu.h"
+#include "../../kernel/identity.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/path.h"
@@ -66,6 +67,12 @@ namespace ipc {
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
 }  // namespace ipc
+namespace identity {
+// The active Guest product type; defaults to D27 (iPhone14,7), as a root without an identity
+// file does. The R118-D2-FIX-08.15 &BGA test below sets it to the D93 (iPhone17,1) profile.
+Identity g_iosurface_test_identity;
+const Identity& get() { return g_iosurface_test_identity; }
+}  // namespace identity
 namespace gpu {
 // The GPU host's alignment of linear images' rows, as the device info gives it (64: none).
 uint32_t g_rows = 64;
@@ -859,6 +866,84 @@ int main() {
       }
     }
     check(rmdir(path::g_shm_dir) == 0, "the bulk layout test's surfaces release their files");
+  }
+
+  // R118-D2-FIX-08.15: the D93 guest's kCVPixelFormatType_Lossless_32BGRA ('&BGA') display
+  // surface, 1206x2652 as backboardd asks for it at 22G100: refused for every profile but D93;
+  // on D93 served as its linear equivalent BGRA (reported as 'BGRA' in the state page, linear
+  // stride), never as compressed data decoded. Other '&' formats stay Unsupported on D93 too.
+  {
+    const char* base = getenv("TMPDIR");
+    if (!base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/iosurfacetest-lossless.%d", base, getpid());
+    iosurface::set_guest_os_version("18.6.2");
+    iosurface::init();
+    auto ask = [](iosurface::Props& q, std::vector<uint64_t>& out, std::vector<uint8_t>& so) {
+      return iosurface::method(0, {}, "", &q, out, so);
+    };
+    iosurface::Props p{};
+    p.width = 1206;
+    p.height = 2652;
+    p.pixel_format = 0x26424741;  // '&BGA' kCVPixelFormatType_Lossless_32BGRA
+    p.plane_count = 1;
+    p.planes[0] = {1206, 2652, 0, 0, 0, 1024, 16, 16};
+    p.alloc_size = 0xc92000;
+    std::vector<uint64_t> out;
+    std::vector<uint8_t> made;
+
+    strcpy(identity::g_iosurface_test_identity.machine, "iPhone14,7");
+    iosurface::Props d27 = p;
+    made.clear();
+    check(ask(d27, out, made) == static_cast<int32_t>(0xe00002c7) && made.empty(),
+          "D27 (iPhone14,7): &BGA still refused with Unsupported, no surface made");
+    check(d27.pixel_format == 0x26424741, "D27: the refused request is not rewritten");
+
+    strcpy(identity::g_iosurface_test_identity.machine, "iPhone17,1");
+    iosurface::Props d93 = p;
+    made.clear();
+    const int32_t r = ask(d93, out, made);
+    check(r == 0 && made.size() >= 0x88, "D93 (iPhone17,1): &BGA create answers 0 with a surface reply");
+    // The reply struct (reply()): 0x20 alloc size, 0x28 width, 0x30 height, 0x38 stride,
+    // 0x48 pixel format, 0x58 plane count; 0x18 is the surface id.
+    uint32_t id = 0;
+    uint32_t fmt = 0, planes = 0;
+    uint64_t w = 0, h = 0, bpr = 0, alloc = 0;
+    if (made.size() >= 0x64) {
+      memcpy(&id, made.data() + 0x18, 4);
+      memcpy(&alloc, made.data() + 0x20, 8);
+      memcpy(&w, made.data() + 0x28, 8);
+      memcpy(&h, made.data() + 0x30, 8);
+      memcpy(&bpr, made.data() + 0x38, 8);
+      memcpy(&fmt, made.data() + 0x48, 4);
+      memcpy(&planes, made.data() + 0x58, 4);
+    }
+    check(made.size() >= 0x64 && fmt == 0x42475241 && planes == 0 && w == 1206 && h == 2652 &&
+              bpr == 4864 && alloc >= 4864ull * 2652,
+          "D93: reply reports linear BGRA 1206x2652, stride 4864 (64-byte aligned), no planes");
+    if (id) {
+      const uint64_t a[6] = {id};
+      iosurface::trap(5, a);
+    }
+
+    // Not a blanket rule: every other lossless format is still Unsupported on D93.
+    iosurface::Props other = p;
+    other.pixel_format = 0x26526841;  // '&RhA'
+    made.clear();
+    check(ask(other, out, made) == static_cast<int32_t>(0xe00002c7),
+          "D93: &RhA still answers Unsupported");
+
+    // D93 &BGA with a tiny alloc still lays out linearly (alloc derived, not the compressed size).
+    iosurface::Props small = p;
+    small.alloc_size = 1;
+    made.clear();
+    check(ask(small, out, made) == 0 && made.size() >= 0x1c, "D93: &BGA short alloc_size derives the linear size");
+    if (made.size() >= 0x1c) {
+      uint32_t id2 = 0;
+      memcpy(&id2, made.data() + 0x18, 4);
+      const uint64_t a[6] = {id2};
+      iosurface::trap(5, a);
+    }
+    strcpy(identity::g_iosurface_test_identity.machine, "iPhone14,7");
   }
 
   if (failures) {

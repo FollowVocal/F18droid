@@ -43,7 +43,20 @@ subst app/res/xml/shortcuts_classic.xml "$O/res-src/xml/shortcuts_classic.xml"
 "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$O/AndroidManifest.xml" --java "$O/gen" \
   --rename-manifest-package "$APPLICATION_ID" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
-javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
+# The production kernel trust anchor is generated from the verified kernel artifact into the
+# build directory (the tracked copy stays fail-closed). Experimental host classes are part of
+# the app's compile source set, as in every preview build since R117.
+# The generator refuses to write inside the source tree (tracked template stays fail-closed),
+# so generate into a temporary directory outside the repository and clean it up on exit.
+GEN_OUT="$(mktemp -d "${TMPDIR:-/tmp}/f18droid-gen.XXXXXX")"
+trap 'rm -rf "$GEN_OUT"' EXIT
+GEN_ABH="$GEN_OUT/dev/idroid/panel/ApprovedBuildHashes.java"
+mkdir -p "$(dirname "$GEN_ABH")"
+python3 scripts/generate-approved-build-hashes.py --kernel build/android/ikernel \
+  --manifest build/kernel-android/kernel-build-config.json --output "$GEN_ABH"
+JAVA_SOURCES=$(find app/src experimental/host/java "$O/gen" "$GEN_OUT" -name '*.java' \
+  ! -path 'experimental/host/java/dev/idroid/panel/ApprovedBuildHashes.java')
+javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $JAVA_SOURCES
 "$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
 (cd "$O/dex" && zip -q -j ../base.apk classes.dex)
 mkdir -p "$O/lib/arm64-v8a"
@@ -135,7 +148,7 @@ else
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/camera/idroid-camera-zoom.dylib; do
+for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-photoimportd/idroid-photoimportd build/camera/idroid-camera-zoom.dylib build/camera/idroid-h13isp.dylib build/camera/idroid-status-bar.dylib build/camera/idroid-keyboard-layout.dylib; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -143,6 +156,16 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns b
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+# VideoToolbox system encoder plug-in, installed by GuestFiles into System/Library/VideoEncoders.
+if [ -f build/camera/H264H7.videoencoder ]; then
+  mkdir -p "$O/assets/airplay"
+  cp build/camera/H264H7.videoencoder "$O/assets/airplay/"
+  [ ! -f build/camera/libidroid_heif.dylib ] || cp build/camera/libidroid_heif.dylib "$O/assets/airplay/"
+  (cd "$O" && zip -q -r base.apk assets/airplay)
+else
+  echo "build-apk.sh: no build/camera/H264H7.videoencoder: generic video encoding unavailable"
+fi
+
 if [ -d build/guest-installer/share ]; then
   mkdir -p "$O/assets/share"
   cp -R build/guest-installer/share/Payload "$O/assets/share/"

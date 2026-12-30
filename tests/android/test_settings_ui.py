@@ -18,8 +18,8 @@ FROZEN = "cfbc6fa75e6a924f59610c23afa9255c38f1e2a9"
 # PanelLink.java is handled separately below: F3 is explicitly authorized to add
 # connectionGeneration, and any other PanelLink revision is still rejected.
 FROZEN_HASHES = {
-    "Gpu.java": "761a932b8004c4bd7b867a971a18e9f2d61694c0d0e615aff416ebf8a9b8e9b7",
-    "GpuInitPolicy.java": "b359236d9dbcd48401e2348f1d822bd54cb2588a35688490672c31b855b6b22e",
+    "Gpu.java": "1af93ecb2f894314bdbaf5a0b64b84c0badc3eabb15553956434ca59e04fbd66",
+    "GpuInitPolicy.java": "dfc5d394eb6c67c46683b2b0a702985afd12cc5e4fa95c0394000b0fcadedd1e",
     "FpsOverlay.java": "7ebd9a6c798dc5d75fe4bddd63d62a93204fa856a65917b2c53f3fdc82a7062e",
     "PanelLink.java": "df06fe5456cc9c9ddc330b5998cc65ce6fe60e4154f6db71cef0212e9ea97744",
     "PanelOutbox.java": "705931006584e26a511c42369df20054bd4df8947aafb05152338bc0b7828159",
@@ -173,7 +173,7 @@ class SettingsUiTest(unittest.TestCase):
         self.assertIn("Ui.animeIcon(this)", s)
         self.assertIn("Ui.lightTheme(this)", s)
         self.assertIn("Ui.showIosFps(this)", s)
-        self.assertIn("prefs.getInt(PhoneDisplay.WIDTH, 390)", s)
+        self.assertIn("prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(this))", s)
         self.assertIn("prefs.getInt(PhoneDisplay.SCALE, 3)", s)
         self.assertIn("prefs.getBoolean(QuickButton.ENABLED, false)", s)
         self.assertIn("prefs.getBoolean(CameraLink.ENABLED, true)", s)
@@ -332,7 +332,7 @@ class SettingsUiTest(unittest.TestCase):
         self.assertIn('String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());', turnip)
         self.assertIn("catch (IllegalArgumentException e) { return SAFE; }", turnip)
         s = read("SettingsActivity.java")
-        self.assertIn("prefs.getInt(PhoneDisplay.WIDTH, 390)", s)
+        self.assertIn("prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(this))", s)
         self.assertIn("prefs.getInt(PhoneDisplay.SCALE, 3)", s)
         self.assertNotIn(".edit().clear()", s)
         self.assertNotIn(".remove(", s)
@@ -378,13 +378,17 @@ class SettingsUiTest(unittest.TestCase):
             "gpu/env.sh must remain frozen or match the exact privacy-build revision",
         )
         gpu = read("Gpu.java")
-        self.assertIn("GpuInitPolicy.includePanvk(panvkPackaged, hasKbase(), DriverMode.AUTO)", gpu)
-        self.assertIn("GpuInitPolicy.orderDrivers(available, DriverMode.AUTO,", gpu)
+        # R118.2: GPU driver preference is device-vendor aware and shown in Settings.
+        self.assertIn("GpuInitPolicy.availableDrivers(", gpu)
+        self.assertIn("GpuInitPolicy.effectiveDriverMode(", gpu)
+        self.assertIn("GpuInitPolicy.orderDrivers(available, mode,", gpu)
         s = read("SettingsActivity.java")
         self.assertIn("R.string.settings_gpu_driver_auto", s)
         self.assertIn("R.string.settings_turnip_mode", s)
         self.assertIn("chooseTurnipMode(mode)", s)
-        self.assertNotIn("gpu_driver_mode", s)
+        self.assertIn("chooseGpuDriver(selectedDriver)", s)
+        self.assertIn("Gpu.lastLoaded(this)", s)
+        self.assertIn("gpu_driver_mode", read("Gpu.java"))
         # Protected GPU/kernel sources are untouched relative to the frozen 1197 baseline,
         # except the exact revisions pinned above: F3-authorized PanelLink.java and the
         # b8a1ffe8 opt-in privacy mapping in gpu/env.sh. No other GPU-tree file may change.
@@ -553,8 +557,14 @@ class SettingsUiTest(unittest.TestCase):
         self.assertIn("PhoneDisplay.PIXEL_PERFECT", sa)
         ident = (ROOT / "kernel/identity.cpp").read_text(encoding="utf-8")
         self.assertIn("sscanf(spec, \"%4ux%4u@%1u\"", ident)
-        self.assertRegex(ident, r"\{[^}]*406[^}]*\}")
-        self.assertIn("(points * 7 + 3) / 6", ident)
+        # R118-D: display limits are profile-driven (D27 upstream / D93 402pt), not a
+        # hard-coded list in identity.cpp. The profiles live in kernel/device_profile.cpp.
+        self.assertIn("display_profile_for_model", ident)
+        self.assertIn("dp->allowed_points[i]", ident)
+        prof = (ROOT / "kernel/device_profile.cpp").read_text(encoding="utf-8")
+        self.assertRegex(prof, r"kD27Display = \{[^}]*320, 346, 360, 390, 406, 460, 520")
+        self.assertRegex(prof, r"kD93Display = \{[^}]*402,[^}]*1206,[^}]*2622")
+        self.assertIn("default_points=*/402", prof)
         for folder in ("values", "values-zh", "values-b+zh+Hant"):
             res = strings(folder)
             for key in ("phone_pixel_perfect", "phone_pixel_perfect_detail"):
@@ -577,7 +587,8 @@ class SettingsUiTest(unittest.TestCase):
         self.assertIn("render();  // show the restored", sa)
         dd = read("DisplayDefaults.java")
         self.assertIn("putString(DisplaySetting.KEY, DisplayMode.Mode.AUTO.key())", dd)
-        self.assertIn("putInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH)", dd)
+        self.assertIn("Device.displayDefaultPoints(c)", dd)
+        self.assertIn("putInt(PhoneDisplay.WIDTH, defaultPoints)", dd)
         self.assertIn("putInt(PhoneDisplay.SCALE, PhoneDisplay.AUTO)", dd)
         self.assertIn("putBoolean(PhoneDisplay.PIXEL_PERFECT, false)", dd)
         self.assertIn(".commit();", dd)

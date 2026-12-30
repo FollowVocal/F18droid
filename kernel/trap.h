@@ -33,6 +33,9 @@ struct Sys {
 };
 
 void dispatch(ucontext_t* uc);
+// Current guest trap context (valid while handling a synchronous guest trap):
+// the return address and frame-pointer chain of the calling guest thread.
+bool guest_frames(uint64_t* out, int max);
 [[noreturn]] void guest_crashed(int sig);
 
 // The guest's memory as XNU's copyin/copyout reach it (bsd_sysctl.cpp): false where the

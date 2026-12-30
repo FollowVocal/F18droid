@@ -14,6 +14,8 @@
 #include <initializer_list>
 
 #include "commpage.h"
+#include "device_profile.h"
+#include "identity.h"
 #include "log.h"
 #include "signals.h"
 #include "quiescent.h"
@@ -132,7 +134,23 @@ void quiescent_tick() {
     quiescent::publish(counter, g_shared->pace, step, cntvct);
 }
 
-void install() {
+void install_for_model(const char* product_type) {
+  const auto* profile = device_profile::for_model(product_type);
+  if (!profile || !profile->enabled)
+    fatal("commpage: unknown or disabled device profile %s", product_type ? product_type : "(null)");
+  const auto& cpu = profile->cpu;
+  char why[128];
+  if (!device_profile::cpu_profile_consistent(cpu, why, sizeof why))
+    fatal("commpage: invalid CPU profile for %s: %s", product_type, why);
+  if (!cpu.family_known || cpu.family == 0)
+    fatal("commpage: CPU family is UNKNOWN for %s", product_type);  // never fall back to A15
+  const uint32_t family = cpu.family;
+  const int host_ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+  // D27 keeps the pre-R118-C host-driven counts and one-cluster commpage. D93 uses the
+  // DeviceTree-confirmed 2P+4E (6 logical/physical, 2 clusters) topology, never host CPU.
+  const int ncpu = cpu.legacy_host_counts ? host_ncpu : static_cast<int>(cpu.logical_cores);
+  const uint8_t clusters = cpu.legacy_host_counts ? 1 : static_cast<uint8_t>(cpu.clusters);
+  if (ncpu <= 0 || ncpu > 255) fatal("commpage: CPU count %d out of range for %s", ncpu, product_type);
   const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-commpage", 1 /*MFD_CLOEXEC*/));
   void* shared = fd >= 0 && ftruncate(fd, kSharedSize) == 0
                      ? mmap(g_shared, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED | (g_shared ? MAP_FIXED : 0), fd, 0)
@@ -149,7 +167,6 @@ void install() {
   g_shared->pace.store(cntvct() & ~1ull, std::memory_order_relaxed);
   auto* rw = g_shared->page;
   auto* ro = reinterpret_cast<uint8_t*>(vm::kCommpageRo);
-  int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
   uint64_t caps = capabilities(ncpu);
   struct sysinfo si;
   sysinfo(&si);
@@ -164,13 +181,13 @@ void install() {
     put<uint8_t>(p, 0x024, 14);                        // user page shift 32
     put<uint8_t>(p, 0x025, 14);                        // user page shift 64
     put<uint16_t>(p, 0x026, 64);                       // cache line
-    put<uint8_t>(p, 0x02F, 1);                         // clusters
+    put<uint8_t>(p, 0x02F, clusters);                  // clusters
     put<uint8_t>(p, 0x034, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x035, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x037, 14);                        // kernel page shift
     put<uint64_t>(p, 0x038, mem);
-    put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
+    put<uint32_t>(p, 0x080, family);                   // hw.cpufamily from active Device Profile
     put<uint32_t>(p, 0x084, 0);                        // dev firmware: no
   }
   // The A15 timebase is also used by Swift when it converts task deadlines to ticks.
@@ -188,10 +205,13 @@ void install() {
   mprotect(ro, vm::kPage, PROT_READ);
   update_fast_time(!(log_on(Log::kTrap) || log_on(Log::kEnter) || log_on(Log::kCaller)) &&
                    !probes_configured());
-  ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu, host counter %llu Hz (CNTFRQ_EL0 %llu)",
-       (unsigned long long)caps, ncpu, (unsigned long long)mem,
+  ILOG(kLoad, "commpage %s caps %#llx ncpu %d clusters %u cpufamily %#x mem %llu timebase %llu/%llu, host counter %llu Hz (CNTFRQ_EL0 %llu)",
+       product_type, (unsigned long long)caps, ncpu, static_cast<unsigned>(clusters),
+       static_cast<unsigned>(family), (unsigned long long)mem,
        (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom,
        (unsigned long long)host_rate, (unsigned long long)reported_frequency());
 }
+
+void install() { install_for_model(identity::get().machine); }
 
 }  // namespace idroid::commpage

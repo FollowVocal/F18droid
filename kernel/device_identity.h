@@ -32,8 +32,8 @@ const uint8_t* mac_wifi();
 const uint8_t* mac_bt();
 const uint8_t* mac_eth();
 
-// SoC model chip-id (D27 = 0x8110). This is fixed by the Profile and is distinct from
-// ecid(), which is the per-install random unique-chip-id (upstream naming).
+// SoC model chip-id (D27 = 0x8110, D93 = 0x8140). This is fixed by the Profile and is
+// distinct from ecid(), which is the per-install random unique-chip-id (upstream naming).
 uint32_t chip_id();
 
 // Returns true when the active persisted identity is well-formed and consistent with

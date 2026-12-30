@@ -60,7 +60,7 @@ final class FirmwareDownload {
         volatile boolean noSpace;  // while FAILED
     }
 
-    static final Status status = new Status();
+    static volatile Status status = new Status();
 
     /** How many ranges of a member are read at once. */
     private static final int CONNECTIONS = 6;

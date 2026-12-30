@@ -35,6 +35,8 @@ unsigned display_scale();
 
 // Read once a process, from the root set at start.
 const Identity& get();
+// Resets the process-wide cache so host tests can switch path::set_root().
+void reset_for_test();
 // Whether the root is an iPhone's (the firmware iDroid was made for).
 bool phone();
 // Whether the root's system is iOS, as an iPhone's is: the same as phone().

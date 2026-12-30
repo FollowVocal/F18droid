@@ -63,6 +63,52 @@ final class Gpu {
     /** Monotonic init session id: every start()/probe() uses its own socket names. */
     private static final AtomicInteger SESSION = new AtomicInteger();
 
+    /** R118.2: user preference; "auto" (default), "system", "turnip" or "panvk". */
+    static final String DRIVER_MODE = "gpu_driver_mode";
+
+    /** Last successful host launch recorded in files/gpu-driver, and whether it matches this build. */
+    static final class LoadedDriver {
+        final String driver;
+        final String mode;
+        final boolean current;
+        LoadedDriver(String driver, String mode, boolean current) {
+            this.driver = driver;
+            this.mode = mode;
+            this.current = current;
+        }
+    }
+
+    static DriverMode rawDriverMode(Context c) {
+        String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getString(DRIVER_MODE, DriverMode.AUTO.name());
+        try { return DriverMode.valueOf(saved); }
+        catch (IllegalArgumentException e) { return DriverMode.AUTO; }
+    }
+
+    /** Preference after dropping options unsupported by this package or this device's GPU. */
+    static DriverMode driverMode(Context c) {
+        return GpuInitPolicy.effectiveDriverMode(rawDriverMode(c),
+                turnipSupported(c), panvkSupported(c));
+    }
+
+    static void saveDriverMode(Context c, DriverMode mode) {
+        DriverMode effective = GpuInitPolicy.effectiveDriverMode(mode,
+                turnipSupported(c), panvkSupported(c));
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
+                .putString(DRIVER_MODE, effective.name()).apply();
+    }
+
+    static LoadedDriver lastLoaded(Context c) {
+        File home = Kernel.home(c);
+        if (home == null) return null;
+        List<String> record = Kernel.lines(new File(home, DRIVER));
+        if (record.isEmpty()) return null;
+        String driver = record.get(0);
+        String stamp = record.size() >= 2 ? record.get(1) : "";
+        String mode = record.size() >= 3 ? record.get(2) : "";
+        return new LoadedDriver(driver, mode, stamp(c).equals(stamp));
+    }
+
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
@@ -100,6 +146,24 @@ final class Gpu {
      * capture service, the rest of the system compositing on the CPU. The display stays on
      * the CPU.
      */
+    /**
+     * Experimental TEST_PATTERN (R118-D2-FIX-08.16): the same GPU host, display link and relay as
+     * a boot, with --test-pattern: the host draws a deterministic pattern into the panel's layer
+     * itself. No guest, ikernel, SILManager or Exclave takes part. Called only when the marker
+     * file `test-pattern` is beside the guest root (MainActivity); never on a normal boot.
+     */
+    static List<String> startTestPattern(Context c, File home, PhoneDisplay display) {
+        testPattern = true;
+        try {
+            return start(c, home, display, false);
+        } finally {
+            testPattern = false;
+        }
+    }
+
+    /** True only while startTestPattern's host is being launched: adds --test-pattern. */
+    private static volatile boolean testPattern;
+
     static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
@@ -138,11 +202,13 @@ final class Gpu {
                     if (panel != null) Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
                 boolean restricted = restricted(c, a);
-                if (!restricted) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                if (testPattern) cmd.add("--test-pattern");
+                if (!restricted || testPattern) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(attemptSocket);
                 long from = log.length();
                 try {
-                    Process p = launch(cmd, dir, log, a.small, diag);
+                    Process p = launch(cmd, dir, log, a.small, diag,
+                            DisplaySocketName.forApp(c.getPackageName(), android.os.Process.myUid()));
                     if (listens(p, log, from, attemptSocket)) {
                         Log.i(TAG, "the GPU's host is up (" + attemptName(a)
                                 + (restricted ? ", for selected services" : "") + ")");
@@ -162,7 +228,7 @@ final class Gpu {
                 String attemptSocket = sockets[0] != null ? sockets[0] : baseSocket;
                 boolean restricted = restricted(c, a);
                 remember(c, home, a);
-                if (restricted) {
+                if (restricted && !testPattern) {
                     try {
                         PosterCache.refresh(new File(home, "root"));
                     } catch (IOException e) {
@@ -181,7 +247,8 @@ final class Gpu {
     }
 
     private static boolean hasCameraProvider(File home) {
-        return new File(home, "root/System/Library/MediaCapture/H13ISP.mediacapture").isFile();
+        return new File(home, "root/System/Library/MediaCapture/H13ISP.mediacapture").isFile()
+                || new File(home, "root/System/Library/MediaCapture/H16ISP.mediacapture").isFile();
     }
 
     static List<String> serviceOptions(Context c, File home, boolean restricted, boolean enableCamera) {
@@ -246,7 +313,7 @@ final class Gpu {
                 Collections.addAll(cmd, "-v", probeSocket);
                 long from = log.length();
                 try {
-                    Process p = launch(cmd, dir, log, a.small, diag);
+                    Process p = launch(cmd, dir, log, a.small, diag, null);
                     boolean up = listens(p, log, from, probeSocket);
                     boolean ended = end(p);
                     if (!ended) stuck[0] = true;
@@ -293,6 +360,30 @@ final class Gpu {
         return new File("/dev/mali0").exists() || new File("/dev/mali").exists();
     }
 
+    /** Qualcomm Adreno exposes the KGSL device; Turnip is only valid on that GPU family. */
+    private static boolean hasAdreno() {
+        return new File("/dev/kgsl-3d0").exists() || new File("/sys/class/kgsl").exists();
+    }
+
+    static boolean turnipSupported(Context c) {
+        return GpuInitPolicy.turnipCompatible(carriesTurnip(c), hasAdreno());
+    }
+
+    static boolean panvkSupported(Context c) {
+        return GpuInitPolicy.panvkCompatible(carriesPanvk(c), hasKbase());
+    }
+
+    static boolean isAdreno() {
+        return hasAdreno();
+    }
+
+    /** "adreno", "mali" or "other", for the settings page's compatibility note. */
+    static String gpuFamily() {
+        if (hasAdreno()) return "adreno";
+        if (hasKbase()) return "mali";
+        return "other";
+    }
+
     private static boolean shimPresent(Context c) {
         return new File(new File(c.getApplicationInfo().nativeLibraryDir), SHIM).exists();
     }
@@ -326,21 +417,19 @@ final class Gpu {
     }
 
     /**
-     * The drivers to try, in order: the device's own first, then packaged Mesa drivers
-     * (Turnip, PanVK); whichever last succeeded with this package and system goes first.
-     * Normal devices without the shim keep their existing order.
+     * R118.2: the drivers to try, in order. The preference is constrained by the device GPU
+     * family, so Turnip is never forced on Mali/MediaTek/other GPUs; explicit System is
+     * strictly system-only; explicit Turnip lists System after it as a safe fallback.
      */
     private static List<Driver> drivers(Context c, File home) {
-        List<Driver> available = new ArrayList<>();
-        available.add(Driver.SYSTEM);
-        if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
-        boolean panvkPackaged = hasDriver(c, Driver.PANVK);
-        if (GpuInitPolicy.includePanvk(panvkPackaged, hasKbase(), DriverMode.AUTO))
-            available.add(Driver.PANVK);
-        if (home == null) return available;
+        DriverMode mode = driverMode(c);
+        List<Driver> available = GpuInitPolicy.availableDrivers(shimPresent(c),
+                carriesTurnip(c), carriesPanvk(c), hasAdreno(), hasKbase(), mode);
+        if (home == null) return GpuInitPolicy.orderDrivers(available, mode, false,
+                Collections.emptyList(), stamp(c));
         String currentStamp = stamp(c);
         List<String> saved = Kernel.lines(new File(home, DRIVER));
-        return GpuInitPolicy.orderDrivers(available, DriverMode.AUTO,
+        return GpuInitPolicy.orderDrivers(available, mode,
                 preferTurnip(home, currentStamp), saved, currentStamp);
     }
 
@@ -351,6 +440,10 @@ final class Gpu {
 
     static boolean carriesTurnip(Context c) {
         return hasDriver(c, Driver.TURNIP);
+    }
+
+    static boolean carriesPanvk(Context c) {
+        return hasDriver(c, Driver.PANVK);
     }
 
     private static List<String> driver(Context c, Driver drv) {
@@ -409,13 +502,16 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small, boolean diag) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small, boolean diag,
+                                  String displaySocket) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
                 .directory(dir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
+        b.environment().remove(DisplaySocketName.ENV);
+        if (displaySocket != null) b.environment().put(DisplaySocketName.ENV, displaySocket);
         b.environment().put("HOME", dir.getPath());
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());

@@ -250,12 +250,19 @@ Sys open_camera(int flags, uint8_t stream) {
   return open_camera_bridge(flags, stream);
 }
 
+// Generic VideoToolbox encoders exposed by H264H7.videoencoder. Any Guest process may hold
+// these: they only encode pixel buffers the caller supplies (no camera capture capability).
+Sys open_video_encoder(int flags, uint8_t stream) {
+  if ((flags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+  return open_camera_bridge(flags, stream);
+}
+
 // Rear zoom channel opened by guest CameraZoom.m in Camera.app (or cameracaptured).
-Sys open_camera_zoom(int flags) {
+Sys open_camera_zoom(int flags, uint8_t mode) {
   bool allowed = !strcmp(g_exe_path, "/usr/libexec/cameracaptured") ||
                  std::string_view(g_exe_path).ends_with("/Camera.app/Camera");
   if (!allowed || (flags & O_ACCMODE) == O_RDONLY) return Sys::fail(d::EACCES_);
-  return open_camera_bridge(flags, 10);
+  return open_camera_bridge(flags, mode);
 }
 
 // The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
@@ -320,7 +327,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+  if (int e = at_path(dirfd, p, follow, host_path)) {
+    if (gpth && strstr(gpth, "MediaCapture")) logf("ikernel: open-cam %s -> err %d", gpth, e);
+    return Sys::fail(e);
+  }
+  if (gpth && strstr(gpth, "MediaCapture"))
+    logf("ikernel: open-cam %s -> %s flags=%#x", gpth, host_path, dflags);
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
@@ -389,8 +401,19 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     return open_avc_bridge(lflags | O_CLOEXEC, codec);
   }
-  if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
-  if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
+  if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_video_encoder(lflags, 8);
+  if (!strcmp(host_path, "/dev/idroid-screen-encoder")) return open_video_encoder(lflags, 9);
+  if (!strcmp(host_path, "/dev/idroid-heif-encoder")) {
+    if ((lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+    return open_video_encoder(lflags, 11);
+  }
+  if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags, 10);
+  if (!strcmp(host_path, "/dev/idroid-camera-absolute-zoom")) return open_camera_zoom(lflags, 12);
+  if (!strcmp(host_path, "/dev/idroid-camera-live-state")) {
+    if (!std::string_view(g_exe_path).ends_with("/Camera.app/Camera") ||
+        (lflags & O_ACCMODE) != O_WRONLY) return Sys::fail(d::EACCES_);
+    return open_camera_bridge(lflags, 13);
+  }
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
   if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);

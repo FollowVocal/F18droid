@@ -149,6 +149,26 @@ public final class DisplayDefaultsTest {
         check(!Context.FILES.get(PhoneDisplay.PREFS).containsKey("auto-width"),
                 "no auto-width preference invented");
 
+        // R118-D: D93 restores its profile default 402 pt, D27 keeps 390 pt.
+        Device.setCurrentForTest(Device.IPHONE16PRO);
+        Context.resetForTest();
+        Context d93 = new Context();
+        d93.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(PhoneDisplay.WIDTH, 390).putInt(PhoneDisplay.SCALE, 2).apply();
+        DisplayDefaults.restore(d93);
+        check(getInt(PhoneDisplay.PREFS, PhoneDisplay.WIDTH, -1) == 402,
+                "D93 display restore returns to 402 pt");
+        check(getInt(PhoneDisplay.PREFS, PhoneDisplay.SCALE, 0) == PhoneDisplay.AUTO,
+                "D93 display restore returns to AUTO scale");
+        check(new PhoneDisplay(PhoneDisplay.D93, 402, PhoneDisplay.AUTO, false, 1206, 2622)
+                .mode().equals("1206x2622"), "D93 restored 402 pt resolves native");
+        Device.setCurrentForTest(Device.IOS18);
+        Context.resetForTest();
+        Context d27 = new Context();
+        DisplayDefaults.restore(d27);
+        check(getInt(PhoneDisplay.PREFS, PhoneDisplay.WIDTH, -1) == 390,
+                "D27 display restore still returns to 390 pt");
+
         System.out.println("DisplayDefaultsTest: PASS checks=" + checks);
     }
 }
