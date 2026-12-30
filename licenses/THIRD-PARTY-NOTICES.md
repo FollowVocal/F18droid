@@ -34,10 +34,13 @@ Notes:
 
 ## Not bundled / external components
 
-- **Mesa Turnip / PanVK:** Mesa Turnip is MIT-licensed; Mesa is not vendored in
-  `third_party/` (an optional `mesa` pin and `gpu/patches/mesa/` recipe exist for
-  experiments). PanVK is not officially integrated in the R116.8 candidate, and no
-  Turnip/PanVK library is packaged in the R116.8 candidate APK.
+- **Mesa Turnip / PanVK:** Mesa's Turnip driver is MIT-licensed. The default F18droid
+  0.4.0 GPU build includes Turnip (`libvulkan_freedreno.so`) built by `scripts/build-gpu.sh`
+  / `scripts/build-preview-apk.py`. Mesa source is not vendored under `third_party/`; its
+  pinned recipe and optional patches live under `gpu/` and `gpu/patches/mesa/`. Turnip
+  notices (Mesa's license and the copyright/terms of sources built into the driver) are
+  generated at build time and packaged into the APK notices. PanVK is not officially
+  integrated.
 - **Android NDK / SDK, JDK, Rust toolchain, Go toolchain:** supplied by the builder under
   their own licenses; not redistributed by this repository.
 - **Apple firmware, IPSW, iOS system images and Apple binaries:** not included and not
@@ -45,8 +48,8 @@ Notes:
 
 ## Release / APK notice boundary
 
-The R116.8 candidate APK is not uploaded to this repository or GitHub Releases. Any APK
-built from this source must retain the GPL/LGPL/BSD notices and corresponding-source
-availability required by the applicable licenses. Historical local absolute paths found
-in an internally built APK are not present in this public source snapshot; do not upload
-APK binaries or signing assets to GitHub.
+Official F18droid 0.4.0 APK binaries are distributed through GitHub Releases, not
+committed to this repository. Any APK built from this source must retain the
+GPL/LGPL/BSD/MIT notices and corresponding-source availability required by the applicable
+licenses, including build-time Turnip notices. Do not commit APK binaries or signing
+assets to Git.
