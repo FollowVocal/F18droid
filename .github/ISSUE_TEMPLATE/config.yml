@@ -3,7 +3,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: F18droid known issues and verification coverage
-    url: https://github.com/FollowVocal/F18droid/blob/main/docs/KNOWN-ISSUES.md
+    url: https://github.com/FollowVocal/F18droid/blob/main/KNOWN-ISSUES.md
     about: "Confirmed issues, verification coverage, and privacy rules: look here first."
   - name: F18droid README
     url: https://github.com/FollowVocal/F18droid/blob/main/README.md
