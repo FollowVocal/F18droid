@@ -40,9 +40,42 @@ final class GuestFiles {
         MicLink.prepare(c, root.getParentFile());
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        copy(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root);
+    }
+
+    /**
+     * The camera-hole geometry the Guest's status bar follows while running. SpringBoard reads
+     * it from the Guest root and reloads it when the file changes, so display-mode, Pixel-perfect
+     * and navigation-bar changes reach the already running SpringBoard. "none" disables it.
+     */
+    static final String CAMERA_HOLE_FILE = "private/var/mobile/Library/Preferences/.idroid-camera-hole";
+
+    static void publishCameraHole(File root, String spec) {
+        if (root == null || !new File(root, "sbin/launchd").exists()) return;
+        File f = new File(root, CAMERA_HOLE_FILE);
+        byte[] want = ((spec == null || spec.isEmpty() ? "none" : spec) + "\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try {
+            if (f.isFile() && f.length() == want.length && Arrays.equals(readAll(f), want)) return;
+            File dir = f.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            File tmp = File.createTempFile(".idroid-hole-", ".tmp", dir);
+            try {
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(want);
+                    out.getFD().sync();
+                }
+                tmp.setReadable(true, false);
+                if (!tmp.renameTo(f)) Log.w(TAG, "camera hole: atomic replace failed");
+            } finally {
+                if (tmp.exists()) tmp.delete();
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "camera hole: " + e.getMessage());
+        }
     }
 
     /** The libfwprep.so this build runs (the boot guard requires it to exist). */
@@ -78,10 +111,10 @@ final class GuestFiles {
         return cmd;
     }
 
-    /** `fwprep verify -root ROOT -device MODEL`: structural check of the root's version state. */
+    /** `fwprep verify -root ROOT -device MODEL -exclaveos`: structural + D93 ExclaveOS asset check at boot. */
     static java.util.List<String> verifyCommand(Context c, File root) {
         return new java.util.ArrayList<>(Arrays.asList(
-                fwprepBinary(c).getPath(), "verify", "-root", root.getPath(), "-device", Device.current(c).model));
+                fwprepBinary(c).getPath(), "verify", "-root", root.getPath(), "-device", Device.current(c).model, "-exclaveos"));
     }
 
     /** Camera preparation (best effort): may rewrite the registry's camera services. */
@@ -103,14 +136,18 @@ final class GuestFiles {
                 file.failWrite(out);
                 throw e;
             }
-        } else if (!new File(root, "System/Library/MediaCapture/H13ISP.mediacapture").isFile()
-                || !inventory.isFile()) {
+        } else if (!cameraProviderInstalled(root) || !inventory.isFile()) {
             return null;
         }
         ProcessBuilder camera = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
                 provider.getPath(), inventory.getPath());
         if (microphone) camera.command().add("-microphone");
         return camera;
+    }
+
+    private static boolean cameraProviderInstalled(File root) {
+        return new File(root, "System/Library/MediaCapture/H13ISP.mediacapture").isFile()
+                || new File(root, "System/Library/MediaCapture/H16ISP.mediacapture").isFile();
     }
 
     private static void camera(Context c, File root) {
@@ -229,7 +266,9 @@ final class GuestFiles {
             }
             File log = new File(root.getParentFile(), "fwprep-job.log");
             String logPath = displayPath(c, log);
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            String fill = Device.current(c) == Device.IPHONE16PRO ? "yes" : "keep";
+            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath(),
+                    "-island-fill", fill)
                     .redirectErrorStream(true)
                     .redirectOutput(log)
                     .start();

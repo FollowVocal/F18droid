@@ -30,6 +30,7 @@ public final class DownloadService extends Service {
     static String pauseAction(Context c) { return c.getPackageName() + ".download.PAUSE"; }
     private static final String CHANNEL = "download";
     private static final int NOTIFICATION = 1;
+    private static final String TICKET = "firmware-ticket";
 
     private static FirmwareDownload running;  // main thread; also while the install runs
     private static volatile FirmwareInstall installing;
@@ -38,15 +39,31 @@ public final class DownloadService extends Service {
     static boolean localRunning() { return localRun; }
     // Started from the guide on screen, so a plain start is allowed; the service then puts itself
     // in the foreground, and a phone that refuses that leaves no foreground owed (see onStartCommand).
-    static void startLocal(Context c, Uri uri) {
-        c.startService(new Intent(c, DownloadService.class).setAction(startAction(c)).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+    static boolean startLocal(Context c, Uri uri) {
+        return startWork(c, new Intent(c, DownloadService.class).setAction(startAction(c))
+                .setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
     }
     private final Handler main = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifi;
 
-    static void start(Context c) {
-        c.startService(new Intent(c, DownloadService.class).setAction(startAction(c)));
+    static boolean start(Context c) {
+        return startWork(c, new Intent(c, DownloadService.class).setAction(startAction(c)));
+    }
+
+    private static boolean startWork(Context c, Intent intent) {
+        long ticket = Kernel.firmwareSwitchGate.reserveFirmware();
+        if (ticket == 0) {
+            android.widget.Toast.makeText(c, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return false;
+        }
+        try {
+            if (c.startService(intent.putExtra(TICKET, ticket)) != null) return true;
+        } catch (RuntimeException e) {
+            Log.w("iDroid", "cannot start firmware service", e);
+        }
+        Kernel.firmwareSwitchGate.finishFirmware(ticket);
+        return false;
     }
 
     static void pause(Context c) {
@@ -54,7 +71,7 @@ public final class DownloadService extends Service {
     }
 
     static boolean running() {
-        return running != null;
+        return Kernel.firmwareSwitchGate.firmwareBusy();
     }
 
     static boolean installing() {
@@ -68,7 +85,12 @@ public final class DownloadService extends Service {
             if (localRun) { cancelled = true; if (installing != null) installing.stop(); return START_NOT_STICKY; }
             if (installing != null) return START_NOT_STICKY;  // it would start over: it goes on
             if (running != null) running.stop();
-            else stopSelf();
+            else if (!running()) stopSelf();
+            return START_NOT_STICKY;
+        }
+        long ticket = intent == null ? 0 : intent.getLongExtra(TICKET, 0);
+        if (!startAction(this).equals(action) || !Kernel.firmwareSwitchGate.beginFirmware(ticket)) {
+            if (!running()) stopSelf();
             return START_NOT_STICKY;
         }
         try {
@@ -83,45 +105,56 @@ public final class DownloadService extends Service {
             // service, so best with iDroid open.
             Log.w("iDroid", "firmware download: not let into the foreground", e);
         }
-        if (running != null) return START_NOT_STICKY;
-        final FirmwareDownload d = new FirmwareDownload(this);
-        running = d;
-        final Uri local = intent == null ? null : intent.getData();
-        localRun = local != null;
-        cancelled = false;
-        wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "iDroid:download");
-        wake.acquire();
-        wifi = getSystemService(WifiManager.class).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "iDroid:download");
-        if (local == null) wifi.acquire();
-        new Thread(() -> {
-            try {
-                if (local != null) {
-                    installing = new FirmwareInstall(this, local);
-                    if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
-                } else {
-                    if (!FirmwareDownload.downloaded(this)) d.run();
-                    else FirmwareDownload.status.phase = FirmwareDownload.Phase.DONE;
-                    if (FirmwareDownload.status.phase == FirmwareDownload.Phase.DONE && !Kernel.hasFirmware(this)) {
-                        installing = new FirmwareInstall(this);
-                        installing.run();
+        try {
+            final FirmwareDownload d = new FirmwareDownload(this);
+            running = d;
+            final Uri local = intent.getData();
+            localRun = local != null;
+            cancelled = false;
+            wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "iDroid:download");
+            wake.acquire();
+            wifi = getSystemService(WifiManager.class).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "iDroid:download");
+            if (local == null) wifi.acquire();
+            new Thread(() -> {
+                try {
+                    if (local != null) {
+                        installing = new FirmwareInstall(this, local);
+                        if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
+                    } else {
+                        if (!FirmwareDownload.downloaded(this)) d.run();
+                        else FirmwareDownload.status.phase = FirmwareDownload.Phase.DONE;
+                        if (FirmwareDownload.status.phase == FirmwareDownload.Phase.DONE && !Kernel.hasFirmware(this)) {
+                            installing = new FirmwareInstall(this);
+                            installing.run();
+                        }
                     }
+                } finally {
+                    main.post(() -> finishWork(ticket));
                 }
-            } finally {
-                main.post(() -> {
-                    running = null;
-                    installing = null;
-                    localRun = false;
-                    if (wake.isHeld()) wake.release();
-                    if (wifi.isHeld()) wifi.release();
-                    stopForeground(STOP_FOREGROUND_REMOVE);
-                    // Refused the foreground, the progress was a plain notification: remove it too.
-                    getSystemService(NotificationManager.class).cancel(NOTIFICATION);
-                    stopSelf();
-                });
-            }
-        }, "firmware download").start();
+            }, "firmware download").start();
+        } catch (RuntimeException e) {
+            Log.w("iDroid", "cannot start firmware work", e);
+            finishWork(ticket);
+            return START_NOT_STICKY;
+        }
         main.postDelayed(update, 1000);
         return START_NOT_STICKY;
+    }
+
+    private void finishWork(long ticket) {
+        running = null;
+        installing = null;
+        localRun = false;
+        main.removeCallbacks(update);
+        try {
+            if (wake != null && wake.isHeld()) wake.release();
+            if (wifi != null && wifi.isHeld()) wifi.release();
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            getSystemService(NotificationManager.class).cancel(NOTIFICATION);
+        } finally {
+            stopSelf();
+            Kernel.firmwareSwitchGate.finishFirmware(ticket);
+        }
     }
 
     private final Runnable update = new Runnable() {

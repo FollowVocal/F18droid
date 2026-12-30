@@ -164,7 +164,7 @@
     <string name="local_open">ローカルの IPSW を開く</string>
     <string name="local_install">ローカルの IPSW から準備中</string>
     <string name="local_cancel">準備をキャンセル</string>
-    <string name="local_hint">ローカルストレージからオリジナルの iPhone 14 IPSW を選択してください。Apple への小さなキー取得リクエストが必要になる場合があります。</string>
+    <string name="local_hint">ローカルストレージからオリジナルの %1$s IPSW を選択してください。Apple への小さなキー取得リクエストが必要になる場合があります。</string>
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">設定</string>
@@ -258,4 +258,20 @@
     <string name="settings_icon_changed">ランチャーアイコンを更新しました。ホーム画面の更新に少し時間がかかる場合があります</string>
     <string name="settings_ios_fps">iOS のフレームレートを表示</string>
     <string name="settings_ios_fps_detail">iOS の実行画面にリアルタイムの描画フレームレートを表示します。</string>
+    <string name="settings_gpu_driver">GPU ドライバー</string>
+    <string name="settings_gpu_driver_system">システムドライバー</string>
+    <string name="settings_gpu_driver_turnip">Turnip ドライバー</string>
+    <string name="settings_gpu_driver_panvk">PanVK ドライバー（試験的）</string>
+    <string name="settings_gpu_driver_last">前回の読み込み：%1$s</string>
+    <string name="settings_gpu_driver_none">まだ正常な読み込みは記録されていません</string>
+    <string name="settings_gpu_driver_stale">前回の記録は旧ビルドのものです：%1$s</string>
+    <string name="settings_gpu_driver_mode_small">小フォールバック</string>
+    <string name="settings_gpu_driver_mode_adapt">1.3 アダプター</string>
+    <string name="settings_gpu_driver_fallback">Turnip はデバイスを取得できず、前回の起動はシステムドライバーにフォールバックしました</string>
+    <string name="settings_gpu_driver_family_adreno">Qualcomm Adreno</string>
+    <string name="settings_gpu_driver_family_mali">MediaTek / ARM Mali</string>
+    <string name="settings_gpu_driver_family_other">その他の GPU</string>
+    <string name="settings_gpu_driver_device">検出した GPU：%1$s</string>
+    <string name="settings_gpu_driver_turnip_unavailable">Turnip は Qualcomm Adreno かつドライバーが同梱されている場合のみ提供されます。その他の GPU はシステムドライバーを使用します。</string>
+    <string name="settings_gpu_driver_hint">次回の iPhone 起動時に適用されます</string>
 </resources>

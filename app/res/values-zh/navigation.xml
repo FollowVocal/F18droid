@@ -21,4 +21,6 @@
     <string name="nav_confirm_restart">重新启动当前 iOS 客体？</string>
     <string name="nav_back">返回</string>
     <string name="nav_switcher">多任务</string>
+    <string name="side_key">侧键映射为 iPhone 截图</string>
+    <string name="side_key_detail">仅 iPhone 16 Pro。开启后，F18 在前台时本机独立功能侧键会发送 iPhone 侧边键＋音量上键的截图组合；关闭则保留 Android 原有行为。</string>
 </resources>

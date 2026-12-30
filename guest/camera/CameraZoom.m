@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
+#import "LiveShot.h"
 #import <objc/runtime.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,7 +17,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 
-#define CAMERA_ZOOM_DEVICE "/dev/idroid-camera-zoom"
+#define CAMERA_ZOOM_DEVICE "/dev/idroid-camera-absolute-zoom"
 
 // fwprep publishes separate Camera2 streams. A physical wide stream already
 // starts at 1x, even when a separate ultra wide stream is available.
@@ -40,6 +41,13 @@ static double wideFactor(id self, SEL cmd, NSInteger position) {
 }
 
 static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static double probeWideFactor(id self, SEL cmd, NSInteger position) {
+  double factor = originalFactor(self, cmd, position);
+  cameraZoomLog("superWideToWide position=%ld raw=%.3f", (long)position, factor);
+  return factor;
+}
+
+static void cameraZoomLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void cameraZoomLog(const char *format, ...) {
   char message[512];
   va_list args;
@@ -50,24 +58,60 @@ static void cameraZoomLog(const char *format, ...) {
   fflush(stderr);
 }
 
-static void splitZoomFactor(double requested, double hostMaxZoom,
+// 22G100 CAMCaptureCapabilities uses this getter for the single rear camera's
+// photo mode. Leave Apple's video, front, portrait and composite-camera caps alone.
+static double (*originalBackPhotoZoomMax)(id, SEL);
+static double camera2PhotoZoomMax;
+
+static double nativePhotoZoomLimit(double original, double hostMaximum) {
+  if (!isfinite(original) || original <= 1.0 || !isfinite(hostMaximum) || hostMaximum < 5.0)
+    return original;
+  // Hardware supplies up to hostMaximum. Only the remainder uses the original
+  // Guest crop budget, which is still limited by the capture device.
+  return fmax(original, fmin(25.0, hostMaximum * original));
+}
+
+static double backPhotoZoomMax(id self, SEL cmd) {
+  return nativePhotoZoomLimit(originalBackPhotoZoomMax(self, cmd), camera2PhotoZoomMax);
+}
+
+static void installBackPhotoZoomLimit(Class capabilities, NSArray *devices) {
+  for (NSDictionary *device in devices) {
+    if (![device[@"uniqueName"] isEqual:@"Back Camera"] || ![device[@"iDroidStream"] isEqual:@5])
+      continue;
+    NSNumber *reported = device[@"iDroidCamera2ZoomMax"];
+    if (![reported isKindOfClass:[NSNumber class]]) return;
+    double maximum = reported.doubleValue;
+    if (!isfinite(maximum) || maximum < 5.0) return;
+    Method method = class_getInstanceMethod(capabilities, NSSelectorFromString(@"_backPhotoModeMaximumZoomFactor"));
+    if (!method || strcmp(method_getTypeEncoding(method), "d16@0:8")) return;
+    camera2PhotoZoomMax = maximum;
+    originalBackPhotoZoomMax = (void *)method_setImplementation(method, (IMP)backPhotoZoomMax);
+    return;
+  }
+}
+
+static void splitZoomFactor(double requested, double hostMinZoom, double hostMaxZoom,
                             double *outHardware, double *outDigital) {
-  if (isnan(requested) || isinf(requested) || requested <= 1.0) {
-    *outHardware = 1.0;
-    *outDigital = 1.0;
-    return;
-  }
-  if (isnan(hostMaxZoom) || isinf(hostMaxZoom) || hostMaxZoom <= 1.001) {
-    *outHardware = 1.0;
-    *outDigital = requested;
-    return;
-  }
-  double hw = requested < hostMaxZoom ? requested : hostMaxZoom;
-  if (hw < 1.0) hw = 1.0;
-  double digital = requested / hw;
-  if (digital < 1.0) digital = 1.0;
+  if (!isfinite(requested) || requested <= 0.0) requested = 1.0;
+  double hw = fmax(hostMinZoom, fmin(hostMaxZoom, requested));
   *outHardware = hw;
-  *outDigital = digital;
+  // A wider request saturates at the physical lens. Only over-range magnification
+  // can use digital crop, so no software path pretends to supply a wider lens.
+  *outDigital = fmax(1.0, requested / hw);
+}
+
+// AVFoundation reports UI zoom separately from videoZoomFactor. When the device
+// publishes displayVideoZoomFactorMultiplier, carry it into the Host's absolute
+// CONTROL_ZOOM_RATIO. Do not guess a multiplier from an earlier probe result:
+// that leaked one device's optical ratio into unrelated devices and sessions.
+static double zoomDisplayMultiplier(id self) {
+  SEL sel = NSSelectorFromString(@"displayVideoZoomFactorMultiplier");
+  if (self && [self respondsToSelector:sel]) {
+    double m = ((double (*)(id, SEL))objc_msgSend)(self, sel);
+    if (isfinite(m) && m > 0.0 && fabs(m - 1.0) > 0.001) return m;
+  }
+  return 1.0;
 }
 
 // AVFoundation rampToVideoZoomFactor:withRate: defines rate in powers of two per second.
@@ -107,6 +151,7 @@ static int defaultOpenZoomDevice(void) {
 static pthread_mutex_t zoomLock = PTHREAD_MUTEX_INITIALIZER;
 static int (*zoomOpenDevice)(void) = defaultOpenZoomDevice;
 static int zoomFd = -1;
+static double hostMinZoom = 1.0;
 static double hostMaxZoom = 1.0;
 static uint64_t zoomConnGen = 0;
 static BOOL hooksInstalled = NO;
@@ -203,20 +248,22 @@ static BOOL ensureZoomConnectionLocked(BOOL allowReconnect, uint64_t expectedCon
     if (fd < 0) return NO;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    float maxZoom = 1.0f;
-    if (!readHandshakeFloat(fd, &maxZoom) || isnan(maxZoom) || isinf(maxZoom)) {
+    float minZoom = 1.0f, maxZoom = 1.0f;
+    if (!readHandshakeFloat(fd, &minZoom) || !readHandshakeFloat(fd, &maxZoom) ||
+        !isfinite(minZoom) || !isfinite(maxZoom) || minZoom <= 0.0f || maxZoom < minZoom) {
       close(fd);
       return NO;
     }
     zoomFd = fd;
-    hostMaxZoom = maxZoom > 1.0f ? (double)maxZoom : 1.0;
+    hostMinZoom = minZoom;
+    hostMaxZoom = maxZoom;
     zoomConnGen++;
-    cameraZoomLog("camera-zoom handshake host_max=%.3f gen=%llu",
-                  hostMaxZoom, (unsigned long long)zoomConnGen);
+    cameraZoomLog("camera-zoom handshake host_range=%.3f..%.3f gen=%llu",
+                  hostMinZoom, hostMaxZoom, (unsigned long long)zoomConnGen);
   }
   if (outMaxZoom) *outMaxZoom = hostMaxZoom;
   if (outConnGen) *outConnGen = zoomConnGen;
-  return hostMaxZoom > 1.001;
+  return hostMaxZoom > 1.001 || hostMinZoom < 0.999;
 }
 
 static BOOL hostSupportsHardwareZoom(BOOL allowReconnect, uint64_t expectedConnGen,
@@ -257,9 +304,12 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
                                          uint64_t expectedRampGen, uint64_t expectedOpGen,
                                          uint64_t expectedConnGen, uint64_t *outConnGen) {
   if (isnan(requested) || isinf(requested) || requested <= 0.0) return ZoomSendUnsupported;
+  double multiplier = zoomDisplayMultiplier(self);
+  double displayRequested = requested * multiplier;
+  if (!isfinite(displayRequested)) return ZoomSendUnsupported;
   pthread_mutex_lock(&zoomLock);
   ZoomSendResult result = ZoomSendUnsupported;
-  double digital = requested;
+  double digital = 1.0;
   uint64_t connGen = 0;
   BOOL allowReconnect = (expectedConnGen == 0);
   int maxAttempts = allowReconnect ? 2 : 1;
@@ -267,7 +317,7 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
     double maxZoom = 1.0;
     if (!ensureZoomConnectionLocked(allowReconnect, expectedConnGen, &maxZoom, &connGen)) break;
     double hwZoom = 1.0;
-    splitZoomFactor(requested, maxZoom, &hwZoom, &digital);
+    splitZoomFactor(displayRequested, hostMinZoom, maxZoom, &hwZoom, &digital);
     float value = (float)hwZoom;
     uint8_t pkt[5];
     pkt[0] = 1;
@@ -284,11 +334,11 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
       n = send(zoomFd, pkt, sizeof(pkt), MSG_DONTWAIT);
     } while (n < 0 && errno == EINTR);
     if (n == (ssize_t)sizeof(pkt)) {
-      objc_setAssociatedObject(self, &hardwareZoomKey, @(requested), OBJC_ASSOCIATION_COPY);
+      if (self) objc_setAssociatedObject(self, &hardwareZoomKey, @(requested), OBJC_ASSOCIATION_COPY);
       result = ZoomSendOk;
       pthread_mutex_unlock(&rampLock);
-      cameraZoomLog("camera-zoom forward requested=%.3f hw=%.3f digital=%.3f",
-                    requested, hwZoom, digital);
+      cameraZoomLog("camera-zoom forward internal=%.3f multiplier=%.3f display=%.3f hw=%.3f digital=%.3f",
+                    requested, multiplier, displayRequested, hwZoom, digital);
     } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       // Do not treat a full socket buffer as successful delivery.
       result = ZoomSendBusy;
@@ -463,7 +513,7 @@ static void scheduleDirectZoomRetry(id self, double factor, uint64_t opGen, uint
 }
 
 static ZoomSendResult startHardwareRamp(id self, double targetFactor, double durationSec) {
-  if (!isRearDevice(self) || isnan(targetFactor) || isinf(targetFactor) || targetFactor < 1.0)
+  if (!isRearDevice(self) || isnan(targetFactor) || isinf(targetFactor) || targetFactor <= 0.0)
     return ZoomSendUnsupported;
   pthread_mutex_lock(&rampLock);
   uint64_t opGen = ++activeOpGen;
@@ -475,7 +525,7 @@ static ZoomSendResult startHardwareRamp(id self, double targetFactor, double dur
     origCancelVideoZoomRamp(self, selCancelRamp);
 
   double startFactor = currentDisplayedZoom(self);
-  if (startFactor < 1.0) startFactor = 1.0;
+  if (startFactor <= 0.0 || isnan(startFactor) || isinf(startFactor)) startFactor = 1.0;
   if (durationSec <= 0.016 || fabs(targetFactor - startFactor) < 0.01) {
     ZoomSendResult res = applyHardwareZoomStep(self, targetFactor, YES, 0, opGen, connGen, NULL);
     if (res == ZoomSendBusy) scheduleDirectZoomRetry(self, targetFactor, opGen, connGen, 5);
@@ -603,13 +653,23 @@ static BOOL hookedIsRampingVideoZoom(id self, SEL cmd) {
 
 static void hookedSetVideoZoomFactor(id self, SEL cmd, double factor) {
   if (isRearDevice(self)) {
-    pthread_mutex_lock(&rampLock);
+      pthread_mutex_lock(&rampLock);
     uint64_t opGen = ++activeOpGen;
     pthread_mutex_unlock(&rampLock);
     stopActiveRamp(nil, 0);
     uint64_t connGen = 0;
     ZoomSendResult res = applyHardwareZoomStep(self, factor, YES, 0, opGen, 0, &connGen);
-    if (res == ZoomSendOk || res == ZoomSendStale) return;
+    if (res == ZoomSendOk) {
+      // Keep AVFoundation's own state/observers in sync when the requested factor is
+      // already 1.0 (the guest's logical .5x on the separate ultra-wide graph). Without
+      // this, CameraUI tears down the preview graph right after forwarding zoom=0.5.
+      if (fabs(factor - 1.0) < 0.001 && origSetVideoZoomFactor) {
+        cameraZoomLog("camera-zoom sync guest factor=1.000");
+        origSetVideoZoomFactor(self, cmd, factor);
+      }
+      return;
+    }
+    if (res == ZoomSendStale) return;
     if (res == ZoomSendBusy) {
       scheduleDirectZoomRetry(self, factor, opGen, connGen, 5);
       return;
@@ -620,6 +680,7 @@ static void hookedSetVideoZoomFactor(id self, SEL cmd, double factor) {
 }
 
 static void hookedRampToVideoZoomFactor(id self, SEL cmd, double factor, float rate) {
+  cameraZoomLog("rampToVideoZoomFactor factor=%.3f rate=%.3f", factor, (double)rate);
   double dur = rampDurationForRate(currentDisplayedZoom(self), factor, (double)rate);
   if (startHardwareRamp(self, factor, dur) == ZoomSendUnsupported) {
     clearHardwareZoom(self);
@@ -1203,9 +1264,346 @@ __attribute__((used)) static struct {
   (const void *)&dlopen,
 };
 
+// The 22G100 menu labels map mode 0 to Off, 1 to On and 2 to Auto.
+static const NSInteger liveModeOn = 1;
+static SEL liveResolvedMode, liveConfiguredGraph, liveGraphSupported;
+static void (*originalSetLiveResolvedMode)(id, SEL, NSInteger);
+static void (*originalSetLiveConfiguredGraph)(id, SEL, id);
+static void (*originalLiveDidAppear)(id, SEL, BOOL);
+static void (*originalLiveWillDisappear)(id, SEL, BOOL);
+static __unsafe_unretained id liveVisibleController;
+static BOOL liveApplicationActive = YES;
+static BOOL liveRequested;
+static dispatch_queue_t liveStateQueue;
+static int liveStateFd = -1; // owned by liveStateQueue
+
+static void publishLiveState(void) {
+  BOOL on = liveVisibleController && liveApplicationActive && liveRequested;
+  dispatch_async(liveStateQueue, ^{
+    if (!on) {
+      if (liveStateFd >= 0) close(liveStateFd);
+      liveStateFd = -1;
+      return;
+    }
+    if (liveStateFd >= 0) return;
+    int fd = open("/dev/idroid-camera-live-state", O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    uint8_t enabled = 1;
+    if (fd >= 0 && send(fd, &enabled, 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1) {
+      liveStateFd = fd;
+      cameraZoomLog("camera-live native state ON");
+    } else if (fd >= 0) {
+      close(fd);
+    }
+  });
+}
+
+static void updateLiveState(id owner) {
+  if (owner != liveVisibleController) return;
+  NSInteger mode = ((NSInteger (*)(id, SEL))objc_msgSend)(owner, liveResolvedMode);
+  id graph = ((id (*)(id, SEL))objc_msgSend)(owner, liveConfiguredGraph);
+  liveRequested = mode == liveModeOn && graph &&
+      ((BOOL (*)(id, SEL, id))objc_msgSend)(owner, liveGraphSupported, graph);
+  publishLiveState();
+}
+
+static void setLiveResolvedMode(id self, SEL cmd, NSInteger mode) {
+  originalSetLiveResolvedMode(self, cmd, mode);
+  updateLiveState(self);
+}
+
+static void setLiveConfiguredGraph(id self, SEL cmd, id graph) {
+  originalSetLiveConfiguredGraph(self, cmd, graph);
+  updateLiveState(self);
+}
+
+static void liveDidAppear(id self, SEL cmd, BOOL animated) {
+  originalLiveDidAppear(self, cmd, animated);
+  liveVisibleController = self;
+  updateLiveState(self);
+}
+
+static void liveWillDisappear(id self, SEL cmd, BOOL animated) {
+  if (self == liveVisibleController) {
+    liveVisibleController = nil;
+    liveRequested = NO;
+    publishLiveState();
+  }
+  originalLiveWillDisappear(self, cmd, animated);
+}
+
+static Method cameraMethod(Class cls, SEL sel, const char *encoding) {
+  Method method = class_getInstanceMethod(cls, sel);
+  return method && !strcmp(method_getTypeEncoding(method), encoding) ? method : NULL;
+}
+
+static void installLiveStateHooks(void) {
+  if (liveStateQueue) return;
+  Class cls = NSClassFromString(@"CAMViewfinderViewController");
+  if (!cls) return;
+  liveResolvedMode = NSSelectorFromString(@"_resolvedLivePhotoMode");
+  liveConfiguredGraph = NSSelectorFromString(@"_configuredGraphConfiguration");
+  liveGraphSupported = NSSelectorFromString(@"_isLivePhotoSupportedForGraphConfiguration:");
+  Method mode = cameraMethod(cls, NSSelectorFromString(@"_setResolvedLivePhotoMode:"), "v24@0:8q16");
+  Method graph = cameraMethod(cls, NSSelectorFromString(@"_setConfiguredGraphConfiguration:"), "v24@0:8@16");
+  Method appear = cameraMethod(cls, NSSelectorFromString(@"viewDidAppear:"), "v20@0:8B16");
+  Method disappear = cameraMethod(cls, NSSelectorFromString(@"viewWillDisappear:"), "v20@0:8B16");
+  if (!mode || !graph || !appear || !disappear ||
+      !cameraMethod(cls, liveResolvedMode, "q16@0:8") ||
+      !cameraMethod(cls, liveConfiguredGraph, "@16@0:8") ||
+      !cameraMethod(cls, liveGraphSupported, "B24@0:8@16")) return;
+  liveStateQueue = dispatch_queue_create("dev.idroid.camera-live-state", DISPATCH_QUEUE_SERIAL);
+  originalSetLiveResolvedMode = (void *)method_setImplementation(mode, (IMP)setLiveResolvedMode);
+  originalSetLiveConfiguredGraph = (void *)method_setImplementation(graph, (IMP)setLiveConfiguredGraph);
+  originalLiveDidAppear = (void *)method_setImplementation(appear, (IMP)liveDidAppear);
+  originalLiveWillDisappear = (void *)method_setImplementation(disappear, (IMP)liveWillDisappear);
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  [center addObserverForName:@"UIApplicationWillResignActiveNotification"
+                     object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+    liveApplicationActive = NO;
+    publishLiveState();
+  }];
+  [center addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+                     object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+    liveApplicationActive = YES;
+    publishLiveState();
+  }];
+  cameraZoomLog("camera-live native state hooks installed");
+}
+
+static void (*originalHandleStill)(id, SEL, id, id);
+static SEL liveCapturePhoto, livePhotoTimestamp, livePersistenceUUID, liveBurstIdentifier;
+
+static BOOL handOffLiveStill(id request, id result) {
+  if (![result respondsToSelector:liveCapturePhoto] ||
+      ![request respondsToSelector:livePersistenceUUID] ||
+      ![request respondsToSelector:liveBurstIdentifier] ||
+      ((id (*)(id, SEL))objc_msgSend)(request, liveBurstIdentifier)) return NO;
+  id photo = ((id (*)(id, SEL))objc_msgSend)(result, liveCapturePhoto);
+  if (![photo respondsToSelector:livePhotoTimestamp]) return NO;
+  int64_t stamp = liveShotTimestamp(((CMTime (*)(id, SEL))objc_msgSend)(photo, livePhotoTimestamp));
+  if (!stamp) return NO;
+
+  NSString *directory = @IDROID_LIVE_SHOT_DIR;
+  NSString *marker = [directory stringByAppendingPathComponent:
+      [NSString stringWithFormat:@"pts-%lld", (long long)stamp]];
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSDate *made = [files attributesOfItemAtPath:marker error:nil][NSFileModificationDate];
+  if (!made || fabs(made.timeIntervalSinceNow) > 30) return NO;
+  NSString *identifier = [NSString stringWithContentsOfFile:marker encoding:NSASCIIStringEncoding error:nil];
+  if (!liveShotValidID(identifier.UTF8String, identifier.length)) return NO;
+
+  id uuid = ((id (*)(id, SEL))objc_msgSend)(request, livePersistenceUUID);
+  NSString *owner = [uuid isKindOfClass:[NSUUID class]] ? [uuid UUIDString] : uuid;
+  if (![owner isKindOfClass:[NSString class]] || !owner.length) return NO;
+  NSString *shot = [directory stringByAppendingPathComponent:identifier];
+  if (![files isReadableFileAtPath:[shot stringByAppendingPathComponent:@"still.jpg"]]) return NO;
+
+  NSString *claim = [shot stringByAppendingPathComponent:@"claimed"];
+  NSString *prior = [NSString stringWithContentsOfFile:claim encoding:NSUTF8StringEncoding error:nil];
+  if (prior) return [prior isEqualToString:owner];
+  NSString *staged = [shot stringByAppendingPathComponent:
+      [NSString stringWithFormat:@".claim-%@", NSUUID.UUID.UUIDString]];
+  if (![owner writeToFile:staged atomically:YES encoding:NSUTF8StringEncoding error:nil]) return NO;
+  // Replace neither another request's ownership nor a published claim.
+  // Android may deny hard links even within the app's private directory.
+  int renamed = renameatx_np(AT_FDCWD, staged.fileSystemRepresentation,
+                             AT_FDCWD, claim.fileSystemRepresentation, RENAME_EXCL);
+  if (renamed != 0) {
+    int error = errno;
+    unlink(staged.fileSystemRepresentation);
+    if (error != EEXIST)
+      cameraZoomLog("camera-live claim publication failed pts=%lld errno=%d", (long long)stamp, error);
+    return [[NSString stringWithContentsOfFile:claim encoding:NSUTF8StringEncoding error:nil] isEqualToString:owner];
+  }
+  cameraZoomLog("camera-live native save delegated pts=%lld capture=%s",
+                (long long)stamp, identifier.UTF8String);
+  return YES;
+}
+
+static void handleStill(id self, SEL cmd, id request, id result) {
+  @autoreleasepool {
+    if (handOffLiveStill(request, result)) return;
+    originalHandleStill(self, cmd, request, result);
+  }
+}
+
+static void installLivePersistenceHook(void) {
+  if (originalHandleStill) return;
+  Class controller = NSClassFromString(@"CAMPersistenceController");
+  Class request = NSClassFromString(@"CAMStillImageCaptureRequest");
+  Class captureResult = NSClassFromString(@"CAMStillImageCaptureResult");
+  Class photo = NSClassFromString(@"AVCapturePhoto");
+  if (!controller || !request || !captureResult || !photo) return;
+  liveCapturePhoto = NSSelectorFromString(@"capturePhoto");
+  livePhotoTimestamp = NSSelectorFromString(@"timestamp");
+  livePersistenceUUID = NSSelectorFromString(@"persistenceUUID");
+  liveBurstIdentifier = NSSelectorFromString(@"burstIdentifier");
+  Method method = cameraMethod(controller, NSSelectorFromString(
+      @"_handleStillImagePersistenceForRequest:withResult:"), "v32@0:8@16@24");
+  Method time = class_getInstanceMethod(photo, livePhotoTimestamp);
+  const char *types = time ? method_getTypeEncoding(time) : NULL;
+  if (!method || !time || method_getNumberOfArguments(time) != 2 ||
+      (!types || (strcmp(types, "{?=qiIq}16@0:8") && strcmp(types, "{CMTime=qiIq}16@0:8"))) ||
+      !cameraMethod(request, livePersistenceUUID, "@16@0:8") ||
+      !cameraMethod(request, liveBurstIdentifier, "@16@0:8") ||
+      !cameraMethod(captureResult, liveCapturePhoto, "@16@0:8")) return;
+  originalHandleStill = (void *)method_setImplementation(method, (IMP)handleStill);
+  cameraZoomLog("camera-live native persistence hook installed");
+}
+
+static BOOL nativeWidePoint, nativeTelePoint;
+static void (*originalConfigureZoomControl)(id, SEL, id, BOOL);
+static BOOL (*originalViewfinderZoomAllowed)(id, SEL);
+static void (*originalReportedMinimumZoom)(id, SEL, id, double);
+static void (*originalNativeZoomGesture)(id, SEL, double, NSInteger);
+static SEL nativeSetCachedZoom, nativeUpdateZoomUI;
+static char logicalUltraWideActive;
+static SEL nativeGraphMode, nativeGraphDevice, nativeZoomControl, nativeCurrentGraph;
+static SEL nativeBuildPoints, nativeConfigureContinuous, nativeMinZoom, nativeMaxZoom;
+static SEL nativeZoomFactor;
+static Class nativeZoomPoint;
+
+static BOOL usesLogicalPhotoZoom(id graph) {
+  if (!graph || !(nativeWidePoint || nativeTelePoint)) return NO;
+  NSInteger mode = ((NSInteger (*)(id, SEL))objc_msgSend)(graph, nativeGraphMode);
+  NSInteger device = ((NSInteger (*)(id, SEL))objc_msgSend)(graph, nativeGraphDevice);
+  // The 22G100 viewfinder's device-to-position table assigns the rear
+  // position to devices 0 and 2–7. The prepared Guest has one rear source.
+  return mode == 0 && (device == 0 || (device >= 2 && device <= 7));
+}
+
+static NSArray *logicalPhotoFactors(BOOL wide, BOOL tele, double ceiling) {
+  NSMutableArray *zoom = [NSMutableArray array];
+  if (wide) [zoom addObject:@0.5];
+  [zoom addObject:@1];
+  [zoom addObject:@2];
+  if (tele && ceiling > 5) [zoom addObject:@5];
+  [zoom addObject:@(ceiling)];
+  return zoom;
+}
+
+static void configureLogicalPhotoZoom(id self, SEL cmd, id graph, BOOL animated) {
+  originalConfigureZoomControl(self, cmd, graph, animated);
+  if (!usesLogicalPhotoZoom(graph)) return;
+  id control = ((id (*)(id, SEL))objc_msgSend)(self, nativeZoomControl);
+  if (!control) return;
+  double ceiling = camera2PhotoZoomMax >= 5.0 ? nativePhotoZoomLimit(10.0, camera2PhotoZoomMax) : 10.0;
+  NSArray *factors = logicalPhotoFactors(nativeWidePoint, nativeTelePoint, ceiling);
+  NSArray *points = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+      nativeZoomPoint, nativeBuildPoints, factors, factors, nil);
+  double current = ((double (*)(id, SEL))objc_msgSend)(control, nativeZoomFactor);
+  double minimum = nativeWidePoint ? 0.5 : 1.0;
+  current = isfinite(current) && current > 0 ? fmax(minimum, fmin(current, ceiling)) : 1.0;
+  BOOL accepted = ((BOOL (*)(id, SEL, double, id, BOOL, BOOL, BOOL))objc_msgSend)(
+      control, nativeConfigureContinuous, current, points, NO, NO, animated);
+  if (!accepted) return;
+  ((void (*)(id, SEL, double))objc_msgSend)(control, nativeMinZoom, minimum);
+  ((void (*)(id, SEL, double))objc_msgSend)(control, nativeMaxZoom, ceiling);
+  cameraZoomLog("native photo zoom factors=%s", factors.description.UTF8String);
+}
+
+static BOOL viewfinderLogicalZoomAllowed(id self, SEL cmd) {
+  if (originalViewfinderZoomAllowed(self, cmd)) return YES;
+  id graph = ((id (*)(id, SEL))objc_msgSend)(self, nativeCurrentGraph);
+  return usesLogicalPhotoZoom(graph);
+}
+
+static void reportLogicalMinimumZoom(id self, SEL cmd, id controller, double factor) {
+  id graph = ((id (*)(id, SEL))objc_msgSend)(self, nativeCurrentGraph);
+  if (nativeWidePoint && usesLogicalPhotoZoom(graph)) factor = 0.5;
+  originalReportedMinimumZoom(self, cmd, controller, factor);
+}
+
+static void updateLogicalZoom(id self, SEL cmd, double factor, NSInteger interaction) {
+  id graph = ((id (*)(id, SEL))objc_msgSend)(self, nativeCurrentGraph);
+  BOOL logical = nativeWidePoint && usesLogicalPhotoZoom(graph);
+  BOOL wasWide = objc_getAssociatedObject(self, &logicalUltraWideActive) != nil;
+  BOOL wantsWide = logical && isfinite(factor) && factor >= 0.5 && factor < 1.0;
+  if (wantsWide || (wasWide && logical)) {
+    // Fig's single-lens device clamps to 1x. Keep that device and give the
+    // native viewfinder's sub-1x ratio directly to the logical Camera2 bridge.
+    pthread_mutex_lock(&rampLock);
+    uint64_t opGen = ++activeOpGen;
+    pthread_mutex_unlock(&rampLock);
+    stopActiveRamp(nil, 0);
+    double requested = wantsWide ? factor : 1.0;
+    if (commitHardwareZoom(nil, requested, NULL, 0, opGen, 0, NULL) == ZoomSendOk) {
+      objc_setAssociatedObject(self, &logicalUltraWideActive, wantsWide ? @YES : nil,
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      if (wantsWide) {
+        ((void (*)(id, SEL, double))objc_msgSend)(self, nativeSetCachedZoom, factor);
+        ((void (*)(id, SEL, double, BOOL))objc_msgSend)(self, nativeUpdateZoomUI, factor, NO);
+        return;
+      }
+    }
+  }
+  if (wasWide && !logical)
+    objc_setAssociatedObject(self, &logicalUltraWideActive, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  originalNativeZoomGesture(self, cmd, factor, interaction);
+}
+
+static void installLogicalPhotoZoom(NSArray *devices) {
+  if (originalConfigureZoomControl) return;
+  for (NSDictionary *device in devices) {
+    if (![device[@"uniqueName"] isEqual:@"Back Camera"] || ![device[@"iDroidStream"] isEqual:@5]) continue;
+    double minimum = [device[@"iDroidCamera2LogicalZoomMin"] doubleValue];
+    nativeWidePoint = isfinite(minimum) && minimum > 0 && minimum <= 0.75;
+    nativeTelePoint = [device[@"iDroidCamera2OpticalTelephoto"] boolValue];
+    break;
+  }
+  if (!nativeWidePoint && !nativeTelePoint) return;
+  nativeZoomPoint = NSClassFromString(@"CAMZoomPoint");
+  Class viewfinder = NSClassFromString(@"CAMViewfinderViewController");
+  Class graph = NSClassFromString(@"CAMCaptureGraphConfiguration");
+  Class control = NSClassFromString(@"CAMZoomControl");
+  if (!nativeZoomPoint || !viewfinder || !graph || !control) return;
+  nativeGraphMode = NSSelectorFromString(@"mode");
+  nativeGraphDevice = NSSelectorFromString(@"device");
+  nativeCurrentGraph = NSSelectorFromString(@"_currentGraphConfiguration");
+  nativeZoomControl = NSSelectorFromString(@"_zoomControl");
+  nativeBuildPoints = NSSelectorFromString(@"zoomPointsWithFactors:displayZoomFactors:customLensGroup:");
+  nativeConfigureContinuous = NSSelectorFromString(
+      @"configureForContinuousZoomWithZoomFactor:zoomPoints:createButtonForMaxZoomFactor:compactPlatterLayout:animated:");
+  nativeMinZoom = NSSelectorFromString(@"setMinAvailableZoomFactor:");
+  nativeMaxZoom = NSSelectorFromString(@"setMaxAvailableZoomFactor:");
+  nativeZoomFactor = NSSelectorFromString(@"zoomFactor");
+  Method configure = cameraMethod(viewfinder, NSSelectorFromString(
+      @"_configureZoomControlForGraphConfiguration:animated:"), "v28@0:8@16B24");
+  Method allowed = cameraMethod(viewfinder, NSSelectorFromString(@"_isZoomAllowedCurrently"), "B16@0:8");
+  Method reported = cameraMethod(viewfinder, NSSelectorFromString(
+      @"captureController:didOutputMinAvailableVideoZoomFactor:"), "v32@0:8@16d24");
+  nativeSetCachedZoom = NSSelectorFromString(@"_setCachedVideoZoomFactor:");
+  nativeUpdateZoomUI = NSSelectorFromString(@"_updateZoomUIWithZoomFactor:animated:");
+  Method gesture = cameraMethod(viewfinder, NSSelectorFromString(
+      @"_zoomControlDidChangeZoomFactor:interactionType:"), "v32@0:8d16q24");
+  if (!configure || !allowed || !reported || !gesture ||
+      !cameraMethod(object_getClass(nativeZoomPoint), nativeBuildPoints, "@40@0:8@16@24@32") ||
+      !cameraMethod(viewfinder, nativeZoomControl, "@16@0:8") ||
+      !cameraMethod(viewfinder, nativeSetCachedZoom, "v24@0:8d16") ||
+      !cameraMethod(viewfinder, nativeUpdateZoomUI, "v28@0:8d16B24") ||
+      !cameraMethod(viewfinder, nativeCurrentGraph, "@16@0:8") ||
+      !cameraMethod(graph, nativeGraphMode, "q16@0:8") ||
+      !cameraMethod(graph, nativeGraphDevice, "q16@0:8") ||
+      !cameraMethod(control, nativeConfigureContinuous, "B44@0:8d16@24B32B36B40") ||
+      !cameraMethod(control, nativeMinZoom, "v24@0:8d16") ||
+      !cameraMethod(control, nativeMaxZoom, "v24@0:8d16") ||
+      !cameraMethod(control, nativeZoomFactor, "d16@0:8")) return;
+  originalConfigureZoomControl = (void *)method_setImplementation(configure, (IMP)configureLogicalPhotoZoom);
+  originalViewfinderZoomAllowed = (void *)method_setImplementation(allowed, (IMP)viewfinderLogicalZoomAllowed);
+  originalReportedMinimumZoom = (void *)method_setImplementation(reported, (IMP)reportLogicalMinimumZoom);
+  originalNativeZoomGesture = (void *)method_setImplementation(gesture, (IMP)updateLogicalZoom);
+  cameraZoomLog("native logical photo zoom installed wide=%d tele=%d", nativeWidePoint, nativeTelePoint);
+}
+
 __attribute__((constructor)) static void installCameraZoom(void) {
   @autoreleasepool {
     installShutterHook();
+    installLiveStateHooks();
+    installLivePersistenceHook();
+    if (!liveStateQueue || !originalHandleStill) dispatch_async(dispatch_get_main_queue(), ^{
+      installLiveStateHooks();
+      installLivePersistenceHook();
+    });
     installHardwareZoomForwarding();
     if (!hooksInstalled) {
       cameraZoomLog("camera-zoom forwarding deferred to main queue");
@@ -1218,10 +1616,23 @@ __attribute__((constructor)) static void installCameraZoom(void) {
         ? NULL
         : class_getInstanceMethod(capabilities,
             NSSelectorFromString(@"superWideToWideZoomFactorForDevicePosition:"));
-    if (!method || strcmp(method_getTypeEncoding(method), "d24@0:8q16")) return;
+    NSDictionary *profile93 = [NSDictionary dictionaryWithContentsOfFile:
+        @"/System/Library/PrivateFrameworks/CMCapture.framework/D93/AVCaptureSession.plist"];
+    if (profile93) {
+      installBackPhotoZoomLimit(capabilities, profile93[@"AVCaptureDevices"]);
+      installLogicalPhotoZoom(profile93[@"AVCaptureDevices"]);
+      if (method && !strcmp(method_getTypeEncoding(method), "d24@0:8q16")) {
+        originalFactor = (void *)method_setImplementation(method, (IMP)probeWideFactor);
+        cameraZoomLog("superWideToWide probe installed D93 devices=%lu",
+                      (unsigned long)[profile93[@"AVCaptureDevices"] count]);
+      }
+      return;
+    }
     NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
         @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
-    if (!separateWideStream(profile[@"AVCaptureDevices"])) return;
+    installLogicalPhotoZoom(profile[@"AVCaptureDevices"]);
+    if (!method || strcmp(method_getTypeEncoding(method), "d24@0:8q16") ||
+        !separateWideStream(profile[@"AVCaptureDevices"])) return;
     originalFactor = (void *)method_setImplementation(method, (IMP)wideFactor);
   }
 }

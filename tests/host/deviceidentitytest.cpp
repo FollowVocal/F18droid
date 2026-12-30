@@ -113,21 +113,33 @@ static void testProfile() {
   check(!strcmp(d27->board_config, "D27AP"), "D27 board");
   check(!strcmp(d27->soc, "A15 / T8110"), "D27 SoC");
   check(d27->chip_id == 0x8110, "D27 chip-id");
+  check(d27->board_id == 0x0E, "D27 board-id unchanged");
   check(d27->enabled, "D27 enabled");
-  check(!strcmp(d93->product_type, "iPhone17,1"), "D93 product type reserved");
-  check(!strcmp(d93->board_config, "D93AP"), "D93 board reserved");
-  check(!strcmp(d93->soc, "A18 Pro / T8140"), "D93 SoC reserved");
-  check(!d93->enabled, "D93 not enabled in R117.5");
+  check(!strcmp(d27->model_number ? d27->model_number : "", "MPUX3"), "D27 model number unchanged");
+  check(!strcmp(d27->regulatory_model ? d27->regulatory_model : "", "A2649"), "D27 regulatory unchanged");
+  check(!strcmp(d27->region_info ? d27->region_info : "", "CH/A"), "D27 region unchanged");
+  check(!strcmp(d93->product_name, "iPhone 16 Pro"), "D93 product name");
+  check(!strcmp(d93->product_type, "iPhone17,1"), "D93 product type");
+  check(!strcmp(d93->board_config, "D93AP"), "D93 board");
+  check(!strcmp(d93->soc, "A18 Pro / T8140"), "D93 SoC");
+  check(d93->enabled, "D93 enabled in R118-B");
+  check(d93->chip_id == 0x8140, "D93 chip-id 0x8140");
+  check(d93->board_id == 0x0C, "D93 board-id 0x0C");
   check(d93->model_number == nullptr, "D93 model number UNKNOWN, not fabricated");
-  check(d93->chip_id == 0, "D93 chip-id UNKNOWN, not fabricated");
-  check(device_profile::identity_scope_relpath(*d27) != nullptr || true, "scope helper");
+  check(d93->regulatory_model == nullptr, "D93 regulatory model UNKNOWN, not fabricated");
+  check(d93->region_info == nullptr, "D93 region info UNKNOWN, not fabricated");
+  check(device_profile::identity_scope_relpath(*d27) != nullptr, "D27 scope helper");
+  check(device_profile::identity_scope_relpath(*d93) != nullptr, "D93 scope helper");
   check(strcmp(device_profile::identity_scope_relpath(*d27), device_profile::identity_scope_relpath(*d93)) != 0,
         "D27 and D93 identity scopes differ");
+  check(!strcmp(device_profile::identity_scope_relpath(*d93),
+                "/private/var/db/idroid/device-identity-iPhone17_1"),
+        "D93 identity scope path");
 }
 
 static void testProductType() {
   check(device_profile::for_model("iPhone14,7") == device_profile::d27(), "ProductType selects D27");
-  check(device_profile::for_model("iPhone17,1") == device_profile::d93(), "ProductType selects D93 reservation");
+  check(device_profile::for_model("iPhone17,1") == device_profile::d93(), "ProductType selects D93");
   check(device_profile::for_model("iPhone99,9") == nullptr, "unknown ProductType rejected");
   check(!strcmp(identity::get().machine, "iPhone14,7"), "kernel identity default machine");
 }
@@ -299,6 +311,93 @@ static void testMobileGestaltCache() {
   check(access(cache.c_str(), F_OK) == 0, "fresh cache preserved when identity unchanged");
 }
 
+
+static bool fileExists(const std::string& path) {
+  struct stat st;
+  return stat(path.c_str(), &st) == 0;
+}
+
+static void resetKernelIdentity() {
+  identity::reset_for_test();
+  device_id::reset_for_test();
+  path::set_root("");
+}
+
+static void testD93Identity() {
+  std::string root = tempRoot();
+  const std::string d27_file = root + "/private/var/db/idroid/device-identity";
+  writeFile(d27_file, "D27-SENTINEL-MUST-NOT-CHANGE");
+  writeFile(root + "/System/Library/Caches/idroid/identity",
+            "machine=iPhone17,1\n"
+            "board=D93AP\n"
+            "target_type=D93\n"
+            "panel_width=1206\n"
+            "panel_height=2622\n"
+            "panel_ppi=460\n"
+            "os_version=18.6.2\n"
+            "os_build=22G100\n"
+            "os_release=24.6.0\n"
+            "kern_version=Darwin Kernel Version 24.6.0: Tue Jul 15 21:54:57 PDT 2025; root:xnu-11417.140.69~16/RELEASE_ARM64_T8140\n");
+  path::set_root(root.c_str());
+  identity::reset_for_test();
+  device_id::reset_for_test();
+  bool created = false;
+  device_id::init(&created);
+  check(created, "D93 first init created independent identity");
+  check(device_id::active(), "D93 identity active");
+  check(!strcmp(identity::get().machine, "iPhone17,1"), "D93 identity machine");
+  check(!strcmp(identity::get().board, "D93AP"), "D93 identity board");
+  check(!strcmp(identity::get().target_type, "D93"), "D93 identity target type");
+  check(identity::get().panel_width == 1206 && identity::get().panel_height == 2622 &&
+            identity::get().panel_ppi == 460,
+        "D93 panel identity 1206x2622@460");
+  check(!strcmp(device_identity::profile().id, "D93"), "D93 active profile selected");
+  check(device_identity::chip_id() == 0x8140, "D93 chip-id via identity facade");
+  check(device_identity::chip_id() != device_identity::ecid(), "D93 chip-id distinct from ECID");
+  check(device_identity::ecid() != 0, "D93 ECID non-zero");
+  check(validSerial(device_identity::serial()), "D93 generated serial valid");
+  check(strcmp(device_identity::serial(), "F2LXJ0NN0D27") != 0, "D93 serial not D27 fallback");
+  check(strncmp(device_identity::uuid_str(), "6B0E3C9A-1D27", 13) != 0, "D93 UUID not D27 fallback");
+  const uint8_t* mw = device_identity::mac_wifi();
+  check(!(mw[0] == 0x02 && mw[1] == 0xd2 && mw[2] == 0x7a), "D93 MAC not D27 seed");
+  char why[128] = {};
+  check(device_identity::consistent(why, sizeof why), "D93 identity consistent");
+  const std::string d93_file = root + "/private/var/db/idroid/device-identity-iPhone17_1";
+  check(fileExists(d93_file), "D93 identity written to independent namespace");
+  check(readFile(d93_file).find("serial=" + std::string(device_identity::serial()) + "\n") != std::string::npos,
+        "D93 serial persisted in D93 file");
+  check(readFile(d27_file) == "D27-SENTINEL-MUST-NOT-CHANGE", "D93 did not touch D27 identity file");
+  // Restart re-reads the D93 namespace and never generates a second identity.
+  std::string serial = device_identity::serial();
+  identity::reset_for_test();
+  device_id::reset_for_test();
+  bool created2 = true;
+  device_id::init(&created2);
+  check(!created2, "D93 restart reused identity");
+  check(serial == device_identity::serial(), "D93 serial same after restart");
+  resetKernelIdentity();
+}
+
+static void testD93UnknownIdentityRejected() {
+  std::string root = tempRoot();
+  writeFile(root + "/System/Library/Caches/idroid/identity",
+            "machine=iPhone99,1\nboard=UNKNOWN\ntarget_type=UNKNOWN\n");
+  path::set_root(root.c_str());
+  identity::reset_for_test();
+  device_id::reset_for_test();
+  device_id::init();
+  check(!device_id::active(), "unknown device identity is not active");
+  char why[128] = {};
+  check(!device_identity::consistent(why, sizeof why), "unknown device identity rejected");
+  check(strstr(why, "unknown") != nullptr, "unknown device identity reason");
+  check(!fileExists(root + "/private/var/db/idroid/device-identity"), "unknown device did not inherit D27 file");
+  check(!fileExists(root + "/private/var/db/idroid/device-identity-iPhone17_1"),
+        "unknown device did not inherit D93 file");
+  check(!strcmp(device_id::serial(), ""), "unknown device has no D27 serial fallback");
+  check(!strcmp(device_id::mlb(), ""), "unknown device has no D27 MLB fallback");
+  resetKernelIdentity();
+}
+
 struct TestCase { const char* name; void (*fn)(); };
 static const TestCase kTests[] = {
     {"DeviceIdentityProfileTest", testProfile},
@@ -315,6 +414,8 @@ static const TestCase kTests[] = {
     {"IdentityUpgradePersistenceTest", testUpgradePersistence},
     {"AboutPageIdentityTest", testAboutPage},
     {"MobileGestaltCacheInvalidationTest", testMobileGestaltCache},
+    {"D93IdentityNamespaceTest", testD93Identity},
+    {"D93UnknownIdentityRejectedTest", testD93UnknownIdentityRejected},
 };
 
 int main() {

@@ -30,6 +30,8 @@
 #include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/sysctl.h>
+#include <string.h>
 #include <memory>
 #include <mutex>
 #include <time.h>
@@ -59,6 +61,26 @@
 extern std::atomic<uint64_t> gRgfxGpuNsPending;
 
 namespace {
+// R118-D: the Guest hardware model Metal sees. ikernel answers hw.machine from the
+// Guest identity file (iPhone14,7 for D27, iPhone17,1 for D93); reading it here keeps
+// the Reims feature profile aligned with the selected D93 hardware profile without
+// inventing a build-time constant. Any failure keeps the pre-R118-D A15 profile.
+const char *rgfxGuestModel()
+{
+	static const char *model = []() -> const char * {
+#if TARGET_OS_IPHONE
+		char buf[64] = {};
+		size_t n = sizeof buf;
+		if (sysctlbyname("hw.machine", buf, &n, nullptr, 0) == 0 && n > 0 && buf[0]) {
+			buf[sizeof buf - 1] = '\0';
+			return strdup(buf);
+		}
+#endif
+		return static_cast<const char *>("iPhone14,7");
+	}();
+	return model;
+}
+
 // The largest object-lifecycle message the kext takes (ReimsGraphics::kLifecycleMessageMax):
 // half the control ring.
 constexpr uint32_t kLifecycleMessageMax = RGFX_CONTROL_RING_DATA_SIZE / 2;
@@ -2171,7 +2193,7 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
 	// bit the host reports among them; any other value names no family, and is no. On an
 	// iPhone the Apple and Mac families are the profile's (RgfxFeatureProfile.hpp).
 	bool answer = false;
-	if (rgfx_profile::iPhoneFamily(static_cast<int64_t>(gpuFamily), &answer))
+	if (rgfx_profile::iPhoneFamily(static_cast<int64_t>(gpuFamily), &answer, rgfxGuestModel()))
 		return answer;
 	return _caps.supportsFamily(static_cast<int64_t>(gpuFamily));
 }
@@ -2188,7 +2210,7 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
 {
 	bool answer = false;
-	if (rgfx_profile::iPhoneFeatureSet(static_cast<uint64_t>(featureSet), &answer))
+	if (rgfx_profile::iPhoneFeatureSet(static_cast<uint64_t>(featureSet), &answer, rgfxGuestModel()))
 		return answer;
 	return _caps.supportsFeatureSet(static_cast<uint64_t>(featureSet));
 }
@@ -2528,12 +2550,13 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
 - (NSUInteger)featureProfile
 {
 	static const bool metalHasArchitecture = objc_getClass("MTLArchitecture") != Nil;
-	const uint64_t profile = rgfx_profile::forGuest(metalHasArchitecture);
+	const char *guestModel = rgfxGuestModel();
+	const uint64_t profile = rgfx_profile::forGuest(metalHasArchitecture, guestModel);
 	static std::atomic<bool> logged{false};
 	if (!logged.exchange(true)) {
-		rgfxLogLine(@"RGFX: feature profile %llu: the guest's Metal %s the MTLArchitecture class "
+		rgfxLogLine(@"RGFX: feature profile %llu for %s: the guest's Metal %s the MTLArchitecture class "
 		            @"(logged once a process)",
-		            (unsigned long long)profile, metalHasArchitecture ? "has" : "lacks");
+		            (unsigned long long)profile, guestModel, metalHasArchitecture ? "has" : "lacks");
 	}
 	return profile;
 }

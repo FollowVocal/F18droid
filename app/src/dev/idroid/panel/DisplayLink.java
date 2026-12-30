@@ -48,7 +48,9 @@ final class DisplayLink {
         // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
         SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
                 ? target.getSurfaceControl() : null;
-        setSurface(surface, parent != null && parent.isValid() ? parent : null);
+        setSurface(surface, parent != null && parent.isValid() ? parent : null,
+                surface == null ? null : DisplaySocketName.forApp(view.getContext().getPackageName(),
+                        android.os.Process.myUid()));
     }
 
     /** The panel's rectangle on that surface, and whether the panel is on. */
@@ -124,7 +126,7 @@ final class DisplayLink {
 
     private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
 
-    private static native void setSurface(Surface surface, SurfaceControl parent);
+    private static native void setSurface(Surface surface, SurfaceControl parent, String socketName);
 
     private static native void setFrameRate(float hz);
 

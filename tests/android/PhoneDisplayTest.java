@@ -19,6 +19,7 @@ public final class PhoneDisplayTest {
     }
 
     public static void main(String[] args) throws Exception {
+        cameraHole();
         // Legacy MobileGestalt cache refresh.
         java.nio.file.Path root = java.nio.file.Files.createTempDirectory("phone-scale");
         java.nio.file.Path cache = root.resolve("private/var/containers/Shared/SystemGroup/"
@@ -36,9 +37,11 @@ public final class PhoneDisplayTest {
                 java.nio.file.Files.deleteIfExists(p);
         }
 
-        // WIDTHS are 5 -> 6 with #1896's 406 pt; stock layout is canonical 1170x2532.
-        check(PhoneDisplay.WIDTHS.length == 6, "six widths");
-        check(Arrays.equals(PhoneDisplay.WIDTHS, new int[]{320, 346, 390, 406, 460, 520}), "width list");
+        // R118.4-6 adds optional 360 pt: 320/346/360/390/406/460/520; stock 1170x2532.
+        check(PhoneDisplay.WIDTHS.length == 7, "seven widths");
+        check(Arrays.equals(PhoneDisplay.WIDTHS, new int[]{320, 346, 360, 390, 406, 460, 520}), "width list");
+        eq("1080x2340", new PhoneDisplay(360, 3), "360@3 stock");
+        eq("720x1560", new PhoneDisplay(360, 2), "360@2 stock");
         check(new PhoneDisplay(-1, 0).standard(), "AUTO invalid width falls back to stock points");
         check(new PhoneDisplay(390, 3).standard(), "390@3 stock standard");
         eq("1170x2532", new PhoneDisplay(390, 3), "390@3 stock");
@@ -153,6 +156,191 @@ public final class PhoneDisplayTest {
             for (PhoneDisplay p : new PhoneDisplay[]{fast, full3})
                 System.out.println(p.mode() + "@" + p.scale);
         }
+        // R118-D: D93 hardware profile adds native 402 pt (1206x2622 @3x) and keeps D27 intact.
+        check(PhoneDisplay.profileForModel("iPhone14,7") == PhoneDisplay.D27, "D27 profile lookup");
+        check(PhoneDisplay.profileForModel("iPhone17,1") == PhoneDisplay.D93, "D93 profile lookup");
+        check(PhoneDisplay.profileForModel("iPhone99,1") == PhoneDisplay.D27, "unknown profile keeps D27");
+        check(PhoneDisplay.D93.defaultPoints == 402, "D93 default 402 pt");
+        check(Arrays.equals(PhoneDisplay.D93.widths,
+                new int[]{320, 346, 360, 390, 402, 406, 460, 520}), "D93 width list includes 360/402");
+        check(PhoneDisplay.D27.defaultPoints == 390 && PhoneDisplay.D27.widths.length == 7,
+                "D27 default 390 and optional 360 width");
+        check(new PhoneDisplay(PhoneDisplay.D93, 360, 3, false, 1256, 2760).points == 360,
+                "D93 optional 360 pt accepted");
+        PhoneDisplay d93 = new PhoneDisplay(PhoneDisplay.D93, -1, 3, false, 0, 0);
+        check(d93.points == 402 && d93.mode().equals("1206x2622") && d93.scale == 3,
+                "D93 default resolves 402@3 1206x2622");
+        PhoneDisplay d93Host = new PhoneDisplay(PhoneDisplay.D93, 402, 3, false, 1206, 2622);
+        check(d93Host.mode().equals("1206x2622"), "D93 host 1206x2622");
+        check(!d93Host.standard() && d93Host.effective(Collections.emptyList()) == d93Host,
+                "D93 native 402 is not ikernel's built-in 390 default and must be passed as --phone-display");
+        PhoneDisplay d93Fast = new PhoneDisplay(PhoneDisplay.D93, 402, 2, false, 1206, 2622);
+        check(d93Fast.mode().equals("804x1748") && d93Fast.scale == 2, "D93 402@2 native");
+        PhoneDisplay d93AutoSaving = new PhoneDisplay(PhoneDisplay.D93, 402, PhoneDisplay.AUTO, true, 1206, 2622);
+        check(d93AutoSaving.spec().equals("804x1748@2"), "D93 AUTO saving picks 2x");
+        PhoneDisplay d93Auto = new PhoneDisplay(PhoneDisplay.D93, 402, PhoneDisplay.AUTO, false, 1206, 2622);
+        check(d93Auto.spec().equals("1206x2622@3"), "D93 AUTO normal picks 3x");
+        check(d93Host.effective(Arrays.asList("--phone-display", "1206x2622@3"))
+                .spec().equals("1206x2622@3"), "D93 explicit native override");
+        PhoneDisplay d93Tall = new PhoneDisplay(PhoneDisplay.D93, 402, 3, false, 1206, 2796);
+        check(d93Tall.effective(Arrays.asList("--phone-display", "1206x2796@3"))
+                .mode().equals("1206x2796"), "D93 tall within 21:9 override");
+        check(new PhoneDisplay(PhoneDisplay.D93, 390, 3, false, 0, 0).mode().equals("1170x2544"),
+                "D93 explicit 390 pt follows D93 native aspect");
+        check(d93Host.effective(Arrays.asList("--panel", "1206x2622@460")) != null,
+                "D93 matching explicit panel keeps geometry");
+        try {
+            d93Host.effective(Arrays.asList("--phone-display", "1206x2616@3"));
+            throw new AssertionError("D93 shorter than native must throw");
+        } catch (IllegalArgumentException expected) { }
+
         System.out.println("PhoneDisplayTest: PASS checks=" + checks);
+    }
+
+    private static PhoneDisplay.Cutout sample(String label, int w, int h, int scale,
+            int turns, int pw, int ph, float l, float t, float r, float b, boolean rect,
+            int nav, DisplayMode.Mode mode, boolean pixels) {
+        PhoneDisplay.Cutout c = PhoneDisplay.cutout(w, h, scale, 0, 0, nav, turns, pw, ph,
+                l, t, r, b, rect, mode, pixels);
+        System.out.printf(java.util.Locale.ROOT,
+                "%s bounds=(%.2f,%.2f,%.2f,%.2f) realRect=%b kind=%s centre=%.2f size=%.2fx%.2f top=%.2f safeTop>=2 fallback=%s%n",
+                label, l, t, r, b, rect, c.kind, c.centre, c.width, c.height, c.clearance, c.reason);
+        return c;
+    }
+
+    private static void cutoutMatrix() {
+        DisplayMode.Mode fit = DisplayMode.Mode.FIT;
+        check(sample("D27 wide notch", 1080,2400,3,0,1080,2400,300,0,780,90,true,0,fit,false)
+                .kind.equals("notch"), "wide D27 notch is rejected by D93 classifier");
+        check(sample("circle",1080,2400,3,0,1080,2400,504,30,576,102,false,0,fit,false)
+                .spec.equals("22.00,24.00,24.00"), "floating circle");
+        check(sample("teardrop",1080,2400,3,0,1080,2400,504,0,576,120,false,0,fit,false)
+                .spec.equals("28.00,24.00,24.00"), "teardrop round end");
+        check(sample("deep window",1170,2544,3,0,1200,2608,566,0,634,144,true,0,fit,false)
+                .kind.equals("deep window"), "actual rectangle uses window");
+        check(sample("bounding rect only",1170,2544,3,0,1200,2608,566,0,634,144,false,0,fit,false)
+                .kind.equals("round end"), "bounding rect cannot be a window");
+        check(sample("unsafe midpoint",1080,2400,3,0,1080,2400,518,0,562,84,true,0,fit,false)
+                .kind.equals("round-end fallback"), "unsafe window midpoint falls back to the round end");
+        PhoneDisplay realme = new PhoneDisplay(390,3,false,1264,2780);
+        PhoneDisplay.Cutout square = sample("GT7 Pro square-drawn drop",realme.width,realme.height,3,0,
+                1264,2780,574,0,690,140,true,0,fit,false);
+        check(square.spec != null && square.kind.equals("square-drawn drop"), "near-square #5884");
+        check(square.spec.equals(sample("square rotated 90",realme.width,realme.height,3,1,
+                2780,1264,0,574,140,690,true,0,fit,false).spec), "rotate 90");
+        check(square.spec.equals(sample("square rotated 180",realme.width,realme.height,3,2,
+                1264,2780,574,2640,690,2780,true,0,fit,false).spec), "rotate 180");
+        check(square.spec.equals(sample("square rotated 270",realme.width,realme.height,3,3,
+                2780,1264,2640,574,2780,690,true,0,fit,false).spec), "rotate 270");
+        check(sample("padded exact fit",1080,2400,3,0,1080,2400,497,12,583,98,false,0,fit,false)
+                .spec != null, "exact safe top");
+        check(sample("one px above",1080,2400,3,0,1080,2400,497,11,583,97,false,0,fit,false)
+                .spec == null, "reject one px outside");
+        check(sample("small pinned",1080,2400,3,0,1080,2400,522,24,558,60,false,0,fit,false)
+                .spec == null, "reject undersized top");
+        check(sample("oversized",1080,2400,3,0,1080,2400,495,12,585,126,true,0,fit,false)
+                .spec == null, "reject oversized");
+        check(sample("near 12pt letterbox",1080,2366,3,0,1080,2400,504,53,576,125,false,0,fit,false)
+                .spec != null, "keep short black edges");
+        check(sample("over 12pt letterbox",1080,2362,3,0,1080,2400,504,53,576,125,false,0,fit,false)
+                .spec == null, "reject large black edges");
+        check(sample("nonfinite",1080,2400,3,0,1080,2400,Float.NaN,53,576,125,false,0,fit,false)
+                .spec == null, "no nonfinite coordinates");
+        check(sample("out of bounds",1080,2400,3,0,1080,2400,504,-1,576,125,false,0,fit,false)
+                .spec == null, "outside physical panel");
+        check(sample("zero",0,2400,3,0,1080,2400,504,53,576,125,false,0,fit,false).spec == null, "no zero dimensions");
+
+        for (int scale : new int[]{2, 3}) {
+            PhoneDisplay d27 = new PhoneDisplay(PhoneDisplay.D27,390,scale,false,0,0);
+            check(d27.width == 390 * scale && d27.height == 844 * scale, "D27 native raster");
+            for (DisplayMode.Mode mode : DisplayMode.Mode.values()) {
+                DisplayMode.Rect frame = DisplayMode.placement(mode,false,1256,2736,
+                        (float) d27.width / d27.height,d27.width,d27.height);
+                check(Math.abs(DisplayMode.normalizedX(frame,628) - 0.5f) < 0.001f,
+                        "D27 three-way alignment with nav");
+                System.out.printf("D27 390pt %dx %s nav=24 frame=%d,%d,%d,%d cutout=disabled by Guest model gate%n",
+                        scale,mode,frame.left,frame.top,frame.right,frame.bottom);
+            }
+        }
+
+        for (int points : PhoneDisplay.D93.widths) for (int scale : new int[]{2, 3}) {
+            PhoneDisplay display = new PhoneDisplay(PhoneDisplay.D93, points, scale, false, 1256, 2760);
+            for (int nav : new int[]{0, 24}) for (DisplayMode.Mode mode : DisplayMode.Mode.values()) {
+                for (boolean pixels : new boolean[]{false, true}) {
+                    DisplayMode.Rect frame = DisplayMode.placement(mode, pixels, 1256,2760 - nav,
+                            (float) display.width / display.height, display.width, display.height);
+                    check(Math.abs(DisplayMode.normalizedX(frame, 628) - 0.5f) < 0.001,
+                            "viewport and touch share centre");
+                    PhoneDisplay.Cutout c = PhoneDisplay.cutout(display.width,display.height,scale,
+                            0,0,nav,0,1256,2760,590,0,666,140,false,mode,pixels);
+                    PhoneDisplay.Cutout runtime = PhoneDisplay.cutoutAtFrame(display.width,
+                            display.height,scale,1256,2760-nav,frame.left,frame.top,
+                            frame.right,frame.bottom,590,0,666,140,false);
+                    check(java.util.Objects.equals(c.spec, runtime.spec),
+                            "runtime cutout matches boot layout for " + mode + " pixels=" + pixels + " nav=" + nav);
+                    check(c.spec != null || runtime.spec == null, "runtime keeps rejection fallback");
+                    if (c.spec != null) {
+                        double guestY = 140 - c.height / 2 * frame.height() / display.height * scale;
+                        check(Math.abs(DisplayMode.normalizedY(frame, (float) guestY)
+                                * display.height / scale - c.centre) < 0.01f
+                                && c.clearance >= 2, "cutout and touch use identical vertical viewport");
+                    }
+                    if (points == 402) System.out.printf("D93 %dpt %dx %s pixels=%b nav=%d frame=%d,%d,%d,%d cutout=%s fallback=%s%n",
+                            points,scale,mode,pixels,nav,frame.left,frame.top,frame.right,frame.bottom,c.spec,c.reason);
+                }
+            }
+        }
+    }
+
+    private static void cameraHole() {
+        cutoutMatrix();
+        // Upstream 6e6ef80 cases (the hole is projected into guest points, the circular end
+        // clamped when Android reports only a rectangle reaching the top edge).
+        String exact = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 503.5f, 29.5f, 576, 102);
+        String scaled = PhoneDisplay.cameraHole(1170, 2600, 3, 0, 0, 1080, 2400, 503.5f, 29.5f, 576, 102);
+        check("21.92,24.17,24.17".equals(exact), "Pixel 8 hole " + exact);
+        check("23.74,26.18,26.18".equals(scaled), "scaled hole " + scaled);
+        String edge = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 503.5f, 0, 576, 102);
+        String two = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 420, 30, 660, 105);
+        check("21.92,24.17,24.17".equals(edge), "edge-only hole " + edge);
+        check("22.50,80.00,25.00".equals(two), "two-camera hole " + two);
+        String left = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 1, 2400, 1080, 29.5f, 504, 102, 576.5f);
+        String down = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 2, 1080, 2400, 504, 2298, 576.5f, 2370.5f);
+        String over = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 3, 2400, 1080, 2298, 503.5f, 2370.5f, 576);
+        check(exact.equals(left) && exact.equals(down) && exact.equals(over), "rotated camera hole");
+        check(PhoneDisplay.panel(java.util.Arrays.asList("--panel", "1080x2340"))
+                && !PhoneDisplay.panel(java.util.Arrays.asList("--phone-display", "1080x2340@3")),
+                "the screen's size as --panel");
+        String above = PhoneDisplay.cameraHole(1170, 2544, 3, 63, 0, 1080, 2410, 504, 30, 576, 102);
+        String beside = PhoneDisplay.cameraHole(1170, 2544, 3, 63, 1, 2410, 1080, 30, 504, 102, 576);
+        String narrow = PhoneDisplay.cameraHole(1170, 2532, 3, 63, 0, 1080, 2392, 504, 30, 576, 102);
+        check("23.85,26.00,26.01".equals(above) && above.equals(beside)
+                && "23.92,26.10,26.09".equals(narrow)
+                && PhoneDisplay.cameraHole(1170, 2544, 3, 0, 0, 1080, 2410, 504, 30, 576, 102) == null,
+                "camera hole above the bar " + above + " " + beside + " " + narrow);
+        check(PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 509, 30, 581, 102) != null
+                && PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 511, 30, 583, 102) == null
+                && PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 566, 30, 614, 78) == null,
+                "a camera hole beside the middle");
+        check(PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 0, 0, 0, 0) == null
+                && PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 300, 0, 780, 90) == null
+                && PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 60, 30, 130, 100) == null
+                && PhoneDisplay.cameraHole(1080, 2336, 3, 0, 0, 1080, 2400, 503.5f, 29.5f, 576, 102) == null
+                && PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1600, 2400, 764, 30, 836, 102) == null
+                && PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1812, 2176, 870, 30, 942, 102) == null,
+                "no camera hole to line up with");
+        // R118.4-6 DEV-B geometry: 1256x2760 panel, 76x140 cutout at top centre. D93 402 pt
+        // (1206x2622) has 4.7 pt centred letterbox, so the hole is visible and aligned; 360 pt
+        // too; D27 must remain accepted only when the frame aligns.
+        String d93_402 = PhoneDisplay.cameraHole(1206, 2652, 3, 0, 0, 1256, 2760, 590, 0, 666, 140);
+        String d93_360 = PhoneDisplay.cameraHole(1080, 2370, 3, 0, 0, 1256, 2760, 590, 0, 666, 140);
+        String d93_390 = PhoneDisplay.cameraHole(1170, 2568, 3, 0, 0, 1256, 2760, 590, 0, 666, 140);
+        check(d93_402 != null && d93_360 != null && d93_390 != null,
+                "DEV-B D93 camera hole at 402/390/360 pt " + d93_402 + " " + d93_360 + " " + d93_390);
+        check(PhoneDisplay.cutoutAtFrame(1206,2652,3,1256,2736,0,0,0,0,590,0,666,140,false).spec == null
+                && PhoneDisplay.cutoutAtFrame(1206,2652,3,1256,2736,0,14,1256,2736,590,0,666,140,true)
+                   .kind.equals("deep window"),
+                "runtime frame validates and preserves real-Region rectangle classification");
+        System.out.println("cameraHole DEV-B: " + d93_402 + " | " + d93_390 + " | " + d93_360);
     }
 }

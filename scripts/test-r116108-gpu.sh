@@ -7,7 +7,7 @@ OUT=${TMPDIR:-/tmp}/r116108-java
 rm -rf "$OUT"; mkdir -p "$OUT"
 TESTS=(Maintenance8FeatureMappingTest TexelOffsetFeatureTest CNNConvWinogradShaderTest
        PipelineFallbackTest SpotlightPipelineFailureTest DriverSelectionTest
-       GpuBundleIntegrityTest GpuInitPolicyTest)
+       GpuBundleIntegrityTest GpuInitPolicyTest GpuDriverChoiceTest)
 SRC=("$ROOT/app/src/dev/idroid/panel/GpuInitPolicy.java")
 for c in "${TESTS[@]}"; do SRC+=("$ROOT/tests/host/$c.java"); done
 javac -d "$OUT" "${SRC[@]}"

@@ -6,4 +6,5 @@
     <string name="settings_refresh_help">“自动”会跟随 Android 允许的屏幕刷新率。限制到 60 Hz 或 30 Hz 可以省电，但画面可能不够流畅。更改在下次启动客体系统时生效。</string>
     <string name="settings_turnip_help">仅当 iDroid 使用 Turnip 图形驱动时，此设置才会生效。如果画面出现黑点或失真，请选择“安全模式（禁用 UBWC）”，然后重启客体系统。</string>
     <string name="settings_logs_help">点按“分享日志”会在本机生成 ZIP 文件，再由你选择分享目标。文件中可能包含设备信息、文件名和崩溃报告。公开发布前请检查是否含有个人信息。</string>
+    <string name="settings_gpu_driver_help">自动模式优先使用系统 GPU 驱动；仅当设备为 Qualcomm Adreno 且安装包内含 Turnip 时才会在系统驱动失败后尝试 Turnip；Turnip 加载失败会安全回退到系统驱动。MediaTek/Mali GPU 保持系统驱动。该设置在下一次启动 iPhone 时生效，列表中会显示上次实际加载的驱动。</string>
 </resources>

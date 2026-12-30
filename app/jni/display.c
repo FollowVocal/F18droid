@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "../../kernel/display_socket.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -69,6 +70,9 @@ static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the su
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
+// R118-D2-FIX-08.16 diagnostics (log only, guarded by g_lock): how many of the first frames
+// were said in the log, applied to the layer and not applied.
+static int first_applied_said, first_miss_said;
 // Frames whose buffer was actually applied to the layer (not coalesced/superseded). Lock-free:
 // sampled at most once a second by the optional FPS overlay.
 static int64_t g_applied_frames;
@@ -428,8 +432,14 @@ static int superseded(int fd) {
 }
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
+static int shown_said = -1;  // R118-D2-FIX-08.16: the last visibility said in the log
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && g_alpha > 0;
+  if (visible != shown_said) {
+    shown_said = visible;
+    LOGI("display link: layer visible=%d (panel=%d on_screen=%d alpha=%.3f seq=%u)",
+         visible, g_shown, g_on_screen, g_alpha, (unsigned)g_on_screen_seq);
+  }
   ASurfaceTransaction_setVisibility(t, g_layer->control,
                                     visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
   if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
@@ -577,8 +587,20 @@ static void serve(int fd) {
         __atomic_fetch_add(&g_applied_frames, 1, __ATOMIC_RELAXED);
         resized = g_size_changed;
         g_size_changed = 0;
+        // R118-D2-FIX-08.16: the first frames applied to the panel layer, so a log tells a
+        // frame that arrived from one that never came (log only; nothing about the frame changes).
+        if (first_applied_said < 3) {
+          ++first_applied_said;
+          LOGI("display link: frame %u applied to the layer (%dx%d buffer, %s acquire fence)",
+               (unsigned)p.c, (int)b->width, (int)b->height, fence >= 0 ? "with" : "no");
+        }
         pthread_mutex_unlock(&g_lock);
       } else {
+        if (b && first_miss_said < 3) {
+          ++first_miss_said;
+          LOGI("display link: frame %u not applied (layer %s, superseded %d)", (unsigned)p.c,
+               g_layer ? "there" : "missing", skip);
+        }
         uint32_t generation = g_generation;
         pthread_mutex_unlock(&g_lock);
         release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
@@ -694,22 +716,20 @@ static void pin_to_perf_cores(void) {
 }
 
 static void* listen_main(void* arg) {
-  (void)arg;
+  struct sockaddr_un sa;
+  const socklen_t length = display_socket_address(arg, &sa);
+  free(arg);
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
   hint_init_for_tid((int32_t)syscall(SYS_gettid));
   pthread_mutex_unlock(&g_lock);
-  struct sockaddr_un sa = {0};
-  sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
-  int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
+  int ls = length ? socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) : -1;
+  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, length) != 0 ||
       listen(ls, 1) != 0) {
     LOGI("display link: cannot listen: %s", strerror(errno));
     if (ls >= 0) close(ls);
-    return NULL;
+    goto ended;
   }
   for (;;) {
     int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
@@ -717,15 +737,28 @@ static void* listen_main(void* arg) {
       if (errno == EINTR) continue;
       break;
     }
+#ifdef __linux__
+    struct ucred peer;
+    socklen_t peer_length = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_length) != 0
+        || peer_length != sizeof(peer) || peer.uid != getuid()) {
+      close(fd);
+      continue;
+    }
+#endif
     serve(fd);
   }
   close(ls);
+ended:
+  pthread_mutex_lock(&g_lock);
+  g_started = 0;
+  pthread_mutex_unlock(&g_lock);
   return NULL;
 }
 
 // The surface the layer lies on (null: none), from the panel's view.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
-                                                                   jobject parent) {
+                                                                   jobject parent, jstring socket_name) {
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
   if (g_on_frame_size == NULL) {
@@ -836,15 +869,29 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   }
   pace(0, 0, 0);
   send_showing();
-  if (!g_started) {
-    g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
-    g_started = 1;
-    pthread_t t;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
-    pthread_attr_destroy(&attr);
+  if (!g_started && surface && socket_name) {
+    const char* name = (*env)->GetStringUTFChars(env, socket_name, NULL);
+    if (name) {
+      struct sockaddr_un address;
+      char* listener_name = display_socket_address(name, &address) ? strdup(name) : NULL;
+      (*env)->ReleaseStringUTFChars(env, socket_name, name);
+      if (listener_name) {
+        g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
+        pthread_t t;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int err = pthread_create(&t, &attr, listen_main, listener_name);
+        pthread_attr_destroy(&attr);
+        if (err == 0) g_started = 1;
+        else {
+          LOGI("display link: cannot start listener: %s", strerror(err));
+          free(listener_name);
+        }
+      } else {
+        LOGI("display link: missing or invalid app socket name");
+      }
+    }
   }
   pthread_mutex_unlock(&g_lock);
 }
@@ -905,6 +952,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
   if (alpha > 1) alpha = 1;
   pthread_mutex_lock(&g_lock);
   if (alpha != g_alpha) {
+    LOGI("display link: alpha %.3f -> %.3f (panel=%d on_screen=%d)", g_alpha, alpha, g_shown, g_on_screen);
     g_alpha = alpha;
     if (g_layer) {
       ASurfaceTransaction* t = ASurfaceTransaction_create();

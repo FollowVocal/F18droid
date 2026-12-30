@@ -13,4 +13,5 @@
 
     <string name="settings_logs_help">點按「分享日誌」會在本機產生 ZIP 檔案，再由你選擇分享目標。檔案中可能包含裝置資訊、檔案名稱和當機報告。公開發布前請檢查是否含有個人資訊。</string>
 
+    <string name="settings_gpu_driver_help">自動模式優先使用系統 GPU 驅動；僅當裝置為 Qualcomm Adreno 且安裝包內含 Turnip 時，才會在系統驅動失敗後嘗試 Turnip；Turnip 載入失敗會安全退回系統驅動。MediaTek/Mali GPU 保持系統驅動。此設定在下次啟動 iPhone 時生效，列表會顯示上次實際載入的驅動。</string>
 </resources>

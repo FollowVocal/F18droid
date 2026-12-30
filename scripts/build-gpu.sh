@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [driver | shim]     (default: lib bundle host)
+#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [driver | shim]
+#   (default: lib bundle host driver; includes the bundled Turnip driver)
 #
 #   lib     reims-vgpu's host library for Android arm64, laid out as `cargo xtask dist` lays
 #           one out on Linux: build/gpu/dist/lib/libreims_vgpu.so, bin/reims-vgpu-compile (the
@@ -121,9 +122,11 @@ build_host() {
     mkdir -p "$H/bin" "$H/lib"
     cp "$DIST/lib/libreims_vgpu.so" "$H/lib/"
     cp "$DIST/bin/reims-vgpu-compile" "$H/bin/"
+    "$CC_aarch64_linux_android" ${IDROID_PRIV_CFLAGS:-} -std=c11 -O2 -Wall -Wextra -Werror \
+        -c "$REPO/gpu/host/test_pattern.c" -o "$H/test_pattern.o"
     "$CXX_aarch64_linux_android" ${IDROID_PRIV_CFLAGS:-} -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -I "$DIST/include" -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
-        -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$H/bin/gpu-host" \
+        -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" "$H/test_pattern.o" -o "$H/bin/gpu-host" \
         -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
         -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
     echo "built $H/bin/gpu-host"
@@ -294,7 +297,8 @@ CROSS
     "$NDK_BIN/llvm-strip" -o "$1/libvulkan_freedreno.so" "$M/build/src/freedreno/vulkan/libvulkan_freedreno.so"
 }
 
-[ $# -gt 0 ] || set -- lib bundle host
+# F18droid local build: bundle the Turnip driver as part of the default build instead of a separate manual command.
+[ $# -gt 0 ] || set -- lib bundle host driver
 for part in "$@"; do
     case "$part" in
         lib) build_lib ;;

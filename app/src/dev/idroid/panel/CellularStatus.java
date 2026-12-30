@@ -74,21 +74,25 @@ final class CellularStatus {
             default: service = "unavailable"; break;
         }
         boolean ambiguous = "ambiguous".equals(selection);
-        String rat = ambiguous ? "unavailable" : radioTechnology(overrideNetworkType, networkType);
-        String signal = !ambiguous && signalLevel >= 0 && signalLevel <= 4
+        // R119: a device with no SIM / no active subscription must never keep a stale
+        // operator, signal bars or radio label from an earlier callback.
+        boolean cleared = ambiguous || simState == SIM_ABSENT || "none".equals(selection);
+        String rat = cleared ? "unavailable" : radioTechnology(overrideNetworkType, networkType);
+        String signal = !cleared && signalLevel >= 0 && signalLevel <= 4
                 ? Integer.toString(signalLevel) : "unavailable";
-        boolean serviceKnown = !ambiguous && serviceState >= 0 && serviceState <= 3;
-        boolean hasOperator = !ambiguous && operator != null && !operator.trim().isEmpty();
+        boolean serviceKnown = !cleared && serviceState >= 0 && serviceState <= 3;
+        boolean hasOperator = !cleared && operator != null && !operator.trim().isEmpty();
         StringBuilder out = new StringBuilder();
         out.append("version=1\n")
-                .append("available=").append(serviceKnown ? "true" : "false").append('\n')
+                .append("available=").append(ambiguous ? "false" : (serviceState >= 0 && serviceState <= 3 ? "true" : "false")).append('\n')
                 .append("permission=granted\n");
         if (selection != null) {
             out.append("sim_selection=").append(clean(selection, "unknown")).append('\n')
                     .append("sim_slots=").append(slots >= 0 ? Integer.toString(slots) : "unknown").append('\n');
         }
         out.append("sim=").append(ambiguous ? "unavailable" : sim).append('\n')
-                .append("service=").append(ambiguous ? "unavailable" : service).append('\n')
+                .append("service=").append(cleared && simState != SIM_ABSENT ? "unavailable"
+                        : (ambiguous ? "unavailable" : service)).append('\n')
                 .append("rat=").append(rat).append('\n')
                 .append("signal=").append(signal).append('\n')
                 .append("roaming=").append(serviceKnown ? (roaming ? "true" : "false") : "unavailable").append('\n')
@@ -96,6 +100,12 @@ final class CellularStatus {
                 .append("transport=").append(clean(transport, "unavailable")).append('\n')
                 .append("internet=").append(internetUp ? "up" : "down").append('\n');
         return out.toString();
+    }
+
+    /** R119: append a host timestamp and monotonic sequence to the wire snapshot. */
+    static String stamp(String snapshot, long updatedMs, long sequence) {
+        return snapshot + "updated_ms=" + Math.max(0L, updatedMs) + "\n"
+                + "sequence=" + Math.max(0L, sequence) + "\n";
     }
 
     /** Android's display override can say 5G where the raw data type still reports LTE. */

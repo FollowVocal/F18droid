@@ -42,7 +42,10 @@ public final class SetupActivity extends Activity {
     private Ui ui;
     private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
 
+    static final String OPEN_FIRMWARE = "open-firmware";
     private Step step = Step.WELCOME;
+    private boolean switching;
+    private DeviceSwitchCoordinator<Device> deviceSwitch;
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView stepLabel, title;
     private LinearLayout body;
@@ -63,6 +66,12 @@ public final class SetupActivity extends Activity {
     protected void onCreate(Bundle saved) {
         Ui.applyTheme(this);
         super.onCreate(saved);
+        if (getIntent().getBooleanExtra(OPEN_FIRMWARE, false)) step = Step.FIRMWARE;
+        final android.content.Context app = getApplicationContext();
+        deviceSwitch = new DeviceSwitchCoordinator<>(
+                java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "setup-device-switch")),
+                runnable -> main.post(runnable),
+                (target, cancel) -> Kernel.switchTo(app, target, cancel::isCancelled));
         ui = new Ui(this);
         WHITE = ui.textPrimary;
         GREY = ui.textSecondary;
@@ -95,6 +104,7 @@ public final class SetupActivity extends Activity {
         back = new Button(this);
         back.setText(R.string.back);
         back.setOnClickListener(v -> {
+            if (switching || DownloadService.running()) return;
             java.util.List<Step> steps = steps();
             int at = steps.indexOf(step);
             if (at > 0) go(steps.get(at - 1));
@@ -155,7 +165,14 @@ public final class SetupActivity extends Activity {
         scroll.scrollTo(0, 0);
     }
 
+    @Override
+    protected void onDestroy() {
+        if (deviceSwitch != null) deviceSwitch.shutdown();
+        super.onDestroy();
+    }
+
     private void render() {
+        if (DownloadService.running()) step = Step.FIRMWARE;
         body.removeAllViews();
         progress = null;
         java.util.List<Step> steps = steps();
@@ -166,6 +183,7 @@ public final class SetupActivity extends Activity {
         next.setText(R.string.next);
         next.setEnabled(true);
         next.setOnClickListener(v -> {
+            if (switching || DownloadService.running()) return;
             java.util.List<Step> now = steps();
             int at = now.indexOf(step);
             if (at >= 0 && at + 1 < now.size()) go(now.get(at + 1));
@@ -183,6 +201,8 @@ public final class SetupActivity extends Activity {
                 notice(); break;
             case FIRST_BOOT: firstBoot(); break;
         }
+        if (switching || DownloadService.running()) next.setEnabled(false);
+        back.setEnabled(!switching && !DownloadService.running());
         next.setAlpha(next.isEnabled() ? 1 : 0.4f);
     }
 
@@ -192,38 +212,76 @@ public final class SetupActivity extends Activity {
         title.setText(words(getText(R.string.welcome_title)));
         text(body, getText(R.string.welcome_body), 16, WHITE);
         next.setText(R.string.welcome_start);
-        // The single supported target: no iOS 27 profile or version picker is offered.
-        Device d = Device.current(this);
+        deviceRows();
+        text(body, getText(R.string.welcome_note), 13, GREY);
+    }
+
+    private void deviceRows() {
+        Device selected = Device.current(this);
+        for (Device option : Device.listed()) deviceRow(option, option == selected);
+    }
+
+    // Uses the same profile list and selectable-card pattern as upstream's guide.
+    private void deviceRow(Device d, boolean selected) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(16), dp(12), dp(16), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(CARD);
         bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(2), GREEN);
+        if (selected) bg.setStroke(dp(2), GREEN);
         row.setBackground(bg);
         LinearLayout words = new LinearLayout(this);
         words.setOrientation(LinearLayout.VERTICAL);
         TextView name = new TextView(this);
-        name.setText(d.system + " " + d.version + " · " + d.build);
+        name.setText(d.system + " " + d.version + " · " + d.name);
         name.setTextColor(WHITE);
         name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         words.addView(name);
         TextView detail = new TextView(this);
-        detail.setText(d.name + " · " + d.model + " · Darwin " + d.darwin);
+        String size = Setup.bytes(d.downloadTotal());
+        detail.setText(d.displayName() + " · " + (d.installed(this)
+                ? getString(R.string.welcome_installed) + " · " + size
+                : getString(R.string.welcome_download, size)));
         detail.setTextColor(GREY);
         detail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         words.addView(detail);
         row.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         TextView mark = new TextView(this);
-        mark.setText("✓");
+        mark.setText(selected ? "✓" : "");
         mark.setTextColor(GREEN);
         mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         mark.setTypeface(Typeface.DEFAULT_BOLD);
         row.addView(mark);
+        row.setSelected(selected);
+        row.setContentDescription(name.getText() + ", " + detail.getText());
+        if (!selected && !switching && !DownloadService.running()) row.setOnClickListener(v -> choose(d));
+        if (switching || DownloadService.running()) row.setAlpha(0.5f);
         body.addView(row, wrap(dp(8)));
-        text(body, getText(R.string.welcome_note), 13, GREY);
+    }
+
+    private void choose(Device target) {
+        if (switching || DownloadService.running() || target == Device.current(this)) return;
+        boolean download = step == Step.FIRMWARE;
+        switching = true;
+        render();
+        if (!deviceSwitch.submit(target, outcome -> {
+            switching = false;
+            if (isFinishing() || isDestroyed()) return;
+            if (outcome.ok) {
+                MainActivity.openSelectedDevice(getApplicationContext(), download);
+                finish();
+                return;
+            }
+            if (!outcome.cancelled) android.widget.Toast.makeText(this,
+                    getString(R.string.settings_device_switch_failed, String.valueOf(outcome.error)),
+                    android.widget.Toast.LENGTH_LONG).show();
+            render();
+        })) {
+            switching = false;
+            render();
+        }
     }
 
     private void device() {
@@ -489,6 +547,8 @@ public final class SetupActivity extends Activity {
     private void firmware() {
         title.setText(words(getText(R.string.firmware_title)));
         firmwareShape = firmwareShape();
+        deviceRows();
+        if (switching) return;
         if (Kernel.hasFirmware(this)) {
             item(R.string.firmware_title, getString(R.string.firmware_installed), GREEN);
             return;
@@ -515,7 +575,7 @@ public final class SetupActivity extends Activity {
                 pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 startActivityForResult(pick, 42);
             });
-            text(body, getString(R.string.local_hint), 14, GREY);
+            text(body, getString(R.string.local_hint, device.name), 14, GREY);
         }
         if (FirmwareDownload.downloaded(this)) {
             // Downloaded: made into the root on this device (FirmwareInstall), which takes minutes.
@@ -528,7 +588,7 @@ public final class SetupActivity extends Activity {
                 updateProgress();
             } else {
                 button(body, getString(R.string.install_start), v -> {
-                    DownloadService.start(this);
+                    if (!DownloadService.start(this)) return;
                     FirmwareInstall.status.phase = FirmwareInstall.Phase.RUNNING;
                     main.postDelayed(this::render, 100);
                 });
@@ -562,7 +622,7 @@ public final class SetupActivity extends Activity {
                 if (Build.VERSION.SDK_INT >= 33
                         && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
                     requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
-                DownloadService.start(this);
+                if (!DownloadService.start(this)) return;
                 FirmwareDownload.status.phase = FirmwareDownload.Phase.CONNECTING;
                 // The last install's failure is acted on now: do not show it beside the download.
                 FirmwareInstall.status.phase = FirmwareInstall.Phase.IDLE;

@@ -95,6 +95,7 @@ final class CameraVideoGallery {
         int ppsCount;
         int lengthSize;
         String firstError;
+        int rotationDegrees;   // Android clockwise display rotation from tkhd matrix (0/90/180/270)
 
         boolean valid() { return firstError == null; }
     }
@@ -171,6 +172,8 @@ final class CameraVideoGallery {
             dir = watchHome;
         }
         if (c == null || dir == null || !dir.isDirectory()) return;
+        // Guest Live pairs (same-stem IMG_*.JPG + IMG_*.MOV) sync as ONE Android Motion Photo.
+        MotionPhotoGallery.pollOnce(c, dir);
         List<File> files = new ArrayList<>();
         collectMovs(dir, files, 0);
         for (File f : files) {
@@ -188,7 +191,8 @@ final class CameraVideoGallery {
         if (entries == null) return;
         for (File f : entries) {
             if (f.isDirectory()) collectMovs(f, out, depth + 1);
-            else if (f.getName().toLowerCase(Locale.US).endsWith(".mov")) out.add(f);
+            else if (f.getName().toLowerCase(Locale.US).endsWith(".mov")
+                    && !MotionPhotoGallery.hasPairedJpeg(f)) out.add(f);
         }
     }
 
@@ -402,12 +406,14 @@ final class CameraVideoGallery {
         boolean video = false;
         long trackDurationMs = 0;
         int mdia = -1, mdiaEnd = -1;
+        int tkhd = -1, tkhdEnd = -1;
         while (q < end) {
             long[] b = box(buf, q, end, "trak");
             String type = fourcc(buf, q + 4);
             int payload = q + 8;
             int boxEnd = q + (int) b[0];
             if ("mdia".equals(type)) { mdia = payload; mdiaEnd = boxEnd; }
+            else if ("tkhd".equals(type)) { tkhd = payload; tkhdEnd = boxEnd; }
             q = boxEnd;
         }
         if (mdia < 0) return false;
@@ -431,6 +437,7 @@ final class CameraVideoGallery {
             r = boxEnd;
         }
         if (!video || minf < 0) return false;
+        if (tkhd >= 0) out.rotationDegrees = parseTkhdRotation(buf, tkhd, tkhdEnd);
         int stbl = -1, stblEnd = -1;
         int s = minf;
         while (s < minfEnd) {
@@ -461,6 +468,38 @@ final class CameraVideoGallery {
         }
         if (timescale == 0) throw new MovFormatException("mdhd timescale is zero");
         return duration * 1000L / timescale;
+    }
+
+    /**
+     * Converts the 3x3 tkhd display matrix to the value expected by
+     * MediaMuxer.setOrientationHint(). QuickTime portrait MOVs typically carry
+     * [0 1 0; -1 0 0], which MediaMuxer preserves when given 90. The mapping was
+     * verified against the muxer's output tkhd matrix on DEV-B.
+     */
+    private static int parseTkhdRotation(ByteBuffer buf, int p, int end) throws MovFormatException {
+        if (end - p < 16) throw new MovFormatException("tkhd too short");
+        int version = buf.get(p) & 0xFF;
+        int matrix = p + (version == 1 ? 52 : 40);
+        if (matrix + 36 > end) throw new MovFormatException("tkhd matrix truncated");
+        int a = buf.getInt(matrix);
+        int b = buf.getInt(matrix + 4);
+        int c = buf.getInt(matrix + 12);
+        int d = buf.getInt(matrix + 16);
+        int one = 65536;
+        if (nearFixed(a, one) && nearFixed(d, one) && nearFixed(b, 0) && nearFixed(c, 0)) return 0;
+        if (nearFixed(a, 0) && nearFixed(d, 0)
+                && nearFixed(b, one) && nearFixed(c, -one)) return 90;
+        if (nearFixed(a, -one) && nearFixed(d, -one)
+                && nearFixed(b, 0) && nearFixed(c, 0)) return 180;
+        if (nearFixed(a, 0) && nearFixed(d, 0)
+                && nearFixed(b, -one) && nearFixed(c, one)) return 270;
+        // Unsupported/rotated-with-skew or mirrored transform: do not guess a rotation.
+        return 0;
+    }
+
+    private static boolean nearFixed(int value, int target) {
+        long diff = Math.abs((long) value - target);
+        return diff <= 2048; // about 3% of 16.16 fixed point 1.0
     }
 
     private static void parseStbl(ByteBuffer buf, int p, int end, int mdatPayloadStart,
@@ -522,9 +561,41 @@ final class CameraVideoGallery {
                 ok = true;
                 break;
             }
+            if ("hvc1".equals(format) || "hev1".equals(format)) {
+                if (boxEnd - q < 86) throw new MovFormatException(format + " entry too short");
+                out.sampleEntry = format;
+                out.width = buf.getShort(q + 32) & 0xFFFF;
+                out.height = buf.getShort(q + 34) & 0xFFFF;
+                if (out.width <= 0 || out.height <= 0)
+                    throw new MovFormatException(format + " has invalid dimensions " + out.width + "x" + out.height);
+                parseHvcC(buf, q + 86, boxEnd, out);
+                ok = true;
+                break;
+            }
             q = boxEnd;
         }
-        if (!ok) throw new MovFormatException("stsd has no avc1 sample entry");
+        if (!ok) throw new MovFormatException("stsd has no avc1/hvc1 sample entry");
+    }
+
+    /** HEVC decoder configuration (hvcC) inside an hvc1/hev1 sample entry. */
+    private static void parseHvcC(ByteBuffer buf, int p, int end, MovInfo out) throws MovFormatException {
+        int q = p;
+        int hvccEnd = -1;
+        while (q < end) {
+            long[] b = box(buf, q, end, out.sampleEntry);
+            String type = fourcc(buf, q + 4);
+            int boxEnd = q + (int) b[0];
+            if ("hvcC".equals(type)) { hvccEnd = boxEnd; p = q + 8; break; }
+            q = boxEnd;
+        }
+        if (hvccEnd < 0) throw new MovFormatException(out.sampleEntry + " missing hvcC");
+        if (hvccEnd - p < 23) throw new MovFormatException("hvcC too short");
+        int version = buf.get(p) & 0xFF;
+        if (version != 1) throw new MovFormatException("hvcC configurationVersion=" + version);
+        out.lengthSize = (buf.get(p + 21) & 0x03) + 1;
+        if (out.lengthSize != 4) throw new MovFormatException("hvcC lengthSize=" + out.lengthSize + " (expected 4)");
+        int arrays = buf.get(p + 22) & 0xFF;
+        if (arrays < 1) throw new MovFormatException("hvcC has no arrays");
     }
 
     private static void parseAvcC(ByteBuffer buf, int p, int end, MovInfo out) throws MovFormatException {

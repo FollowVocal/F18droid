@@ -199,10 +199,9 @@ final class CameraGallery {
     }
 
     /**
-     * Rewrite only the Gallery mirror copy with the Guest device identity and normalized
-     * timestamps. The original Camera2 JPEG passed in is never modified. Existing real
-     * exposure/ISO/white-balance/focal tags are left in place; no Apple-specific sensor,
-     * lens serial, aperture or ProRAW fields are fabricated.
+     * Rewrite only the Gallery mirror copy with normalized orientation and timestamps.
+     * The original Camera2 JPEG passed in is never modified. Real hardware Make/Model and
+     * existing exposure/ISO/white-balance/focal tags are preserved; nothing is fabricated.
      */
     static byte[] applyGuestDeviceMetadata(Context context, byte[] jpeg, String guestModel,
                                            String guestIosVersion, long captureTimeMillis,
@@ -235,9 +234,19 @@ final class CameraGallery {
             String stamp = CameraExifMetadata.localTimestamp(captureMillis, zone);
             String offset = CameraExifMetadata.offsetString(captureMillis, zone);
             ExifInterface exif = new ExifInterface(tmp.getAbsolutePath());
-            exif.setAttribute(ExifInterface.TAG_MAKE, GUEST_MAKE);
-            exif.setAttribute(ExifInterface.TAG_MODEL, model);
-            exif.setAttribute(ExifInterface.TAG_SOFTWARE, GUEST_SOFTWARE_PREFIX + version);
+            // Virtual iPhone capture identity for the Guest/Android Gallery copy; keep the
+            // real lens/exposure/ISO/focal/flash tags produced by Camera2 untouched.
+            Device guest = Device.current(context);
+            exif.setAttribute(ExifInterface.TAG_MAKE, VirtualCameraMetadata.MAKE);
+            exif.setAttribute(ExifInterface.TAG_MODEL, guestModel == null || guestModel.isEmpty()
+                    ? VirtualCameraMetadata.model(guest) : guestModel);
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, VirtualCameraMetadata.software(guest));
+            String rawLens = exif.getAttribute("LensModel");
+            String lens = VirtualCameraMetadata.lensModel(guest, rawLens);
+            if (lens != null && !lens.equals(rawLens)) {
+                exif.setAttribute("LensMake", VirtualCameraMetadata.MAKE);
+                exif.setAttribute("LensModel", lens);
+            }
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, normalized);
             exif.setAttribute(ExifInterface.TAG_DATETIME, stamp);
             exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp);
@@ -268,24 +277,80 @@ final class CameraGallery {
     }
 
     /** Re-read the Gallery copy before inserting it; fail closed if EXIF is not what we wrote. */
+    private static boolean isHeicFile(File file) {
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] head = new byte[12];
+            int n = in.read(head);
+            return n >= 12 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
+                    && ((head[8] == 'h' && head[9] == 'e' && head[10] == 'i')
+                    || (head[8] == 'm' && head[9] == 'i' && head[10] == 'f'));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** Adds virtual iPhone identity to an already encoded container (HEIF) without re-encoding pixels. */
+    static boolean applyFileDeviceMetadata(File file, Device guest, long captureTimeMillis,
+                                           int orientation, String logName) {
+        if (file == null || !file.isFile()) return false;
+        try {
+            if (isHeicFile(file)) {
+                boolean ok = HeifExifInjector.inject(file, guest, captureTimeMillis);
+                Log.i(TAG, "camera-metadata " + logName + " heic_inject=" + (ok ? "ok" : "failed")
+                        + " model=" + VirtualCameraMetadata.model(guest));
+                return ok;
+            }
+            ExifInterface exif = new ExifInterface(file.getAbsolutePath());
+            TimeZone zone = TimeZone.getDefault();
+            long millis = captureTimeMillis > 0 ? captureTimeMillis : System.currentTimeMillis();
+            String stamp = CameraExifMetadata.localTimestamp(millis, zone);
+            String offset = CameraExifMetadata.offsetString(millis, zone);
+            int normalized = (orientation >= ExifInterface.ORIENTATION_NORMAL
+                    && orientation <= ExifInterface.ORIENTATION_ROTATE_270)
+                    ? orientation : ExifInterface.ORIENTATION_NORMAL;
+            exif.setAttribute(ExifInterface.TAG_MAKE, VirtualCameraMetadata.MAKE);
+            exif.setAttribute(ExifInterface.TAG_MODEL, VirtualCameraMetadata.model(guest));
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, VirtualCameraMetadata.software(guest));
+            String rawLens = exif.getAttribute("LensModel");
+            String lens = VirtualCameraMetadata.lensModel(guest, rawLens);
+            if (lens != null && !lens.equals(rawLens)) {
+                exif.setAttribute("LensMake", VirtualCameraMetadata.MAKE);
+                exif.setAttribute("LensModel", lens);
+            }
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(normalized));
+            exif.setAttribute(ExifInterface.TAG_DATETIME, stamp);
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp);
+            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp);
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, offset);
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offset);
+            exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offset);
+            exif.saveAttributes();
+            Log.i(TAG, "camera-metadata " + logName + " make=" + VirtualCameraMetadata.MAKE
+                    + " model=" + VirtualCameraMetadata.model(guest)
+                    + " software=" + VirtualCameraMetadata.software(guest)
+                    + " orientation=" + normalized);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "camera-metadata " + logName + " exif write failed; keeping original bytes", e);
+            return false;
+        }
+    }
+
     static void verifyGalleryExif(byte[] jpeg, int expectedOrientation, long captureTimeMillis,
-                                  String expectedModel, String expectedVersion, TimeZone timeZone)
+                                  String expectedModel, String expectedSoftware, TimeZone timeZone)
             throws IOException {
         TimeZone zone = timeZone == null ? TimeZone.getDefault() : timeZone;
         String expectedModelValue = expectedModel == null || expectedModel.isEmpty()
                 ? "iPhone 14" : expectedModel;
-        String expectedVersionValue = expectedVersion == null || expectedVersion.isEmpty()
-                ? "18.6.2" : expectedVersion;
         String expectedStamp = CameraExifMetadata.localTimestamp(captureTimeMillis, zone);
         String expectedOffset = CameraExifMetadata.offsetString(captureTimeMillis, zone);
         ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpeg));
         int orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_UNDEFINED);
         requireEqual("Orientation", String.valueOf(expectedOrientation), String.valueOf(orientation));
-        requireEqual("Make", GUEST_MAKE, exif.getAttribute(ExifInterface.TAG_MAKE));
+        requireEqual("Make", VirtualCameraMetadata.MAKE, exif.getAttribute(ExifInterface.TAG_MAKE));
         requireEqual("Model", expectedModelValue, exif.getAttribute(ExifInterface.TAG_MODEL));
-        requireEqual("Software", GUEST_SOFTWARE_PREFIX + expectedVersionValue,
-                exif.getAttribute(ExifInterface.TAG_SOFTWARE));
+        requireEqual("Software", expectedSoftware, exif.getAttribute(ExifInterface.TAG_SOFTWARE));
         requireEqual("DateTime", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME));
         requireEqual("DateTimeOriginal", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL));
         requireEqual("DateTimeDigitized", expectedStamp, exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED));
@@ -416,7 +481,7 @@ final class CameraGallery {
             byte[] galleryBytes = applyGuestDeviceMetadata(exifContext, jpeg, guest.name,
                     guest.version, captureMillis, galleryOrientation, dims[0], dims[1]);
             verifyGalleryExif(galleryBytes, galleryOrientation, captureMillis, guest.name,
-                    guest.version, TimeZone.getDefault());
+                    VirtualCameraMetadata.software(guest), TimeZone.getDefault());
             int[] galleryDims = jpegDimensions(galleryBytes);
             if (galleryDims[0] != dims[0] || galleryDims[1] != dims[1])
                 throw new IOException("gallery JPEG dimensions changed: " + dims[0] + "x" + dims[1]

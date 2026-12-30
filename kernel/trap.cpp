@@ -39,7 +39,26 @@ void log_frames(int tid, const ucontext_t* uc) {
   logf("%s", buf);
 }
 
+thread_local ucontext_t* t_current_uc = nullptr;
+
 }  // namespace
+
+bool guest_frames(uint64_t* out, int max) {
+  if (!t_current_uc || max <= 0) return false;
+  int n = 0;
+  out[n++] = t_current_uc->uc_mcontext.pc;
+  if (n < max) out[n++] = t_current_uc->uc_mcontext.regs[30];
+  uint64_t fp = t_current_uc->uc_mcontext.regs[29];
+  for (int i = 0; i < 20 && n < max && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
+    uint64_t f[2];
+    memcpy(f, reinterpret_cast<void*>(fp), 16);
+    if (f[1] == 0) break;
+    out[n++] = f[1];
+    if (f[0] <= fp) break;
+    fp = f[0];
+  }
+  return n > 0;
+}
 
 const char* bsd_name(int n) {
   if (n >= 0 && n < static_cast<int>(sizeof gen::kBsd / sizeof gen::kBsd[0]) && gen::kBsd[n].name)
@@ -177,7 +196,10 @@ static void call(ucontext_t* uc) {
 // begins one nor gets back from it.
 void dispatch(ucontext_t* uc) {
   proc::stay_if_ending();
+  ucontext_t* const prev = t_current_uc;
+  t_current_uc = uc;
   call(uc);
+  t_current_uc = prev;
   proc::stay_if_ending();
 }
 

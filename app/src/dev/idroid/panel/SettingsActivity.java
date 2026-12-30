@@ -22,6 +22,7 @@ import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.Executors;
 
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
@@ -45,6 +46,9 @@ public final class SettingsActivity extends Activity {
     private TextView logsDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
+    /** Serializes and runs device switches off the UI thread; see DeviceSwitchCoordinator. */
+    private DeviceSwitchCoordinator<Device> deviceSwitch;
+    private boolean switchingDevice;
 
     @Override protected void onStart() {
         super.onStart();
@@ -55,6 +59,11 @@ public final class SettingsActivity extends Activity {
         diagnostics.pause();
         if (crashes != null) crashes.dismiss();
         super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        if (deviceSwitch != null) deviceSwitch.shutdown();
+        super.onDestroy();
     }
     private boolean collecting;
 
@@ -94,6 +103,15 @@ public final class SettingsActivity extends Activity {
         Ui.applyTheme(this);
         Ui.applyIcon(this);
         super.onCreate(saved);
+        final android.content.Context app = getApplicationContext();
+        deviceSwitch = new DeviceSwitchCoordinator<>(
+                Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "device-switch");
+                    t.setDaemon(true);
+                    return t;
+                }),
+                runnable -> new Handler(Looper.getMainLooper()).post(runnable),
+                (target, cancel) -> Kernel.switchTo(app, target, cancel::isCancelled));
         WindowBrightness.apply(this);
         ui = new Ui(this);
         WHITE = ui.textPrimary;
@@ -237,6 +255,13 @@ public final class SettingsActivity extends Activity {
                 : getString(R.string.settings_device_runtime_no_firmware);
         row(g, getString(R.string.settings_device_runtime), runtime, null);
 
+        LinearLayout pick = group(getString(R.string.settings_device_guest));
+        for (Device option : Device.listed()) {
+            boolean active = option == current;
+            row(pick, option.displayName(), active ? current.system + " " + current.version : "",
+                    active ? null : v -> switchDevice(option));
+        }
+
         boolean installed = current.installed(this);
         g = group(getString(R.string.settings_device_management));
         if (installed)
@@ -268,7 +293,8 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         if (current.ios()) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
+            PhoneDisplay display = Device.phoneDisplay(this,
+                    prefs.getInt(PhoneDisplay.WIDTH, Device.displayDefaultPoints(this)),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
             LinearLayout screen = group(getString(R.string.settings_display_screen));
             DisplayMode.Mode displayMode = DisplaySetting.load(this);
@@ -315,16 +341,20 @@ public final class SettingsActivity extends Activity {
         brightnessGroup.addView(brightness, bar);
 
         LinearLayout gpu = group(getString(R.string.settings_display_graphics));
-        ui.row(gpu, getString(R.string.settings_gpu_driver), getString(R.string.settings_gpu_driver_auto), null);
-        if (Gpu.carriesTurnip(this)) {
+        GpuInitPolicy.DriverMode selectedDriver = Gpu.driverMode(this);
+        ui.row(gpu, getString(R.string.settings_gpu_driver),
+                gpuDriverDetail(selectedDriver, Gpu.lastLoaded(this)),
+                R.string.settings_gpu_driver_help, v -> chooseGpuDriver(selectedDriver));
+        if (Gpu.turnipSupported(this)) {
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
             ui.row(gpu, getString(R.string.settings_turnip_mode),
                     getString(R.string.settings_turnip_detail, getString(mode.label)),
                     R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
-            ui.footer(gpu, current.words(getString(R.string.display_next_boot)));
-        } else {
-            ui.footer(gpu, current.words(getString(R.string.display_next_boot)));
         }
+        String gpuNote = getString(R.string.settings_gpu_driver_device, gpuFamilyLabel());
+        if (!Gpu.turnipSupported(this))
+            gpuNote += "\n" + getString(R.string.settings_gpu_driver_turnip_unavailable);
+        ui.footer(gpu, current.words(getString(R.string.settings_gpu_driver_hint)) + "\n" + gpuNote);
         LinearLayout diag = group(null);
         row(diag, getString(R.string.settings_gpu_diag), getString(R.string.settings_gpu_diag_detail),
                 v -> diagnostics.show(this));
@@ -347,6 +377,11 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
+            if (current == Device.IPHONE16PRO) {
+                ui.switchRow(guest, getString(R.string.side_key), getString(R.string.side_key_detail),
+                        prefs.getBoolean("side_key_action", false),
+                        (button, checked) -> prefs.edit().putBoolean("side_key_action", checked).apply());
+            }
             boolean cameraOn = prefs.getBoolean(CameraLink.ENABLED, true);
             ui.switchRow(guest, getString(R.string.settings_camera),
                     getString(R.string.settings_camera_detail) + "\n" + getString(CameraControl.state(this)),
@@ -464,8 +499,115 @@ public final class SettingsActivity extends Activity {
         });
     }
 
+    private String gpuDriverLabel(String id) {
+        if ("system".equals(id)) return getString(R.string.settings_gpu_driver_system);
+        if ("turnip".equals(id)) return getString(R.string.settings_gpu_driver_turnip);
+        if ("panvk".equals(id)) return getString(R.string.settings_gpu_driver_panvk);
+        return id;
+    }
+
+    private String gpuModeLabel(GpuInitPolicy.DriverMode mode) {
+        switch (mode) {
+            case SYSTEM: return getString(R.string.settings_gpu_driver_system);
+            case TURNIP: return getString(R.string.settings_gpu_driver_turnip);
+            case PANVK: return getString(R.string.settings_gpu_driver_panvk);
+            default: return getString(R.string.settings_gpu_driver_auto);
+        }
+    }
+
+    private String gpuFamilyLabel() {
+        String family = Gpu.gpuFamily();
+        if ("adreno".equals(family)) return getString(R.string.settings_gpu_driver_family_adreno);
+        if ("mali".equals(family)) return getString(R.string.settings_gpu_driver_family_mali);
+        return getString(R.string.settings_gpu_driver_family_other);
+    }
+
+    private String gpuDriverDetail(GpuInitPolicy.DriverMode selected, Gpu.LoadedDriver loaded) {
+        String last;
+        if (loaded == null) {
+            last = getString(R.string.settings_gpu_driver_none);
+        } else {
+            String label = gpuDriverLabel(loaded.driver);
+            if ("small".equals(loaded.mode))
+                label += " (" + getString(R.string.settings_gpu_driver_mode_small) + ")";
+            else if ("adapt".equals(loaded.mode))
+                label += " (" + getString(R.string.settings_gpu_driver_mode_adapt) + ")";
+            last = getString(loaded.current
+                    ? R.string.settings_gpu_driver_last : R.string.settings_gpu_driver_stale, label);
+        }
+        String detail = gpuModeLabel(selected) + "\n" + last;
+        if (selected == GpuInitPolicy.DriverMode.TURNIP && loaded != null && loaded.current
+                && "system".equals(loaded.driver))
+            detail += "\n" + getString(R.string.settings_gpu_driver_fallback);
+        return detail;
+    }
+
+    private void chooseGpuDriver(GpuInitPolicy.DriverMode current) {
+        java.util.List<GpuInitPolicy.DriverMode> modes = new java.util.ArrayList<>();
+        modes.add(GpuInitPolicy.DriverMode.AUTO);
+        modes.add(GpuInitPolicy.DriverMode.SYSTEM);
+        if (Gpu.turnipSupported(this)) modes.add(GpuInitPolicy.DriverMode.TURNIP);
+        if (Gpu.panvkSupported(this)) modes.add(GpuInitPolicy.DriverMode.PANVK);
+        String[] labels = new String[modes.size()];
+        for (int i = 0; i < modes.size(); i++) labels[i] = gpuModeLabel(modes.get(i));
+        int checked = modes.indexOf(current);
+        ui.choose(getString(R.string.settings_gpu_driver), labels, checked < 0 ? 0 : checked, which -> {
+            Gpu.saveDriverMode(this, modes.get(which));
+            render();
+        });
+    }
+
     /** Whether a system is being deleted (deleteSystem), on the main thread. */
     private static boolean deleting;
+
+    /**
+     * Switches the active guest target after stopping the old one, then refreshes this page.
+     * The blocking stop and panel probe run on DeviceSwitchCoordinator's worker thread (never
+     * the UI thread); the result comes back on the main looper and only then is the page
+     * refreshed. Rapid taps are rejected while a switch is in flight, and a failed or
+     * cancelled switch reports an error and does not pretend the target was saved.
+     */
+    private void switchDevice(Device d) {
+        if (deleting || switchingDevice || deviceSwitch == null) return;
+        if (d == null || d == Device.current(this)) return;
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        switchingDevice = true;
+        boolean submitted = deviceSwitch.submit(d, outcome -> {
+            switchingDevice = false;
+            if (isFinishing() || isDestroyed()) return;
+            if (outcome.ok) {
+                MainActivity.openSelectedDevice(getApplicationContext(), !Kernel.hasFirmware(this));
+                finish();
+                return;
+            }
+            if (!outcome.cancelled) reportSwitchFailure(outcome);
+            render();
+        });
+        if (!submitted) switchingDevice = false;
+    }
+
+    /** One toast for one failed switch, chosen from the typed panel probe result. */
+    private void reportSwitchFailure(DeviceSwitchCoordinator.Outcome<Device> outcome) {
+        PanelProbeResult probe = outcome.probeResult;
+        if (probe == PanelProbeResult.CANCELLED) return;
+        final int message;
+        if (probe == PanelProbeResult.TIMEOUT) {
+            message = R.string.settings_device_switch_failed_panel_timeout;
+        } else if (probe == PanelProbeResult.PROTOCOL_ERROR) {
+            message = R.string.settings_device_switch_failed_panel_protocol;
+        } else if (probe == PanelProbeResult.CONNECTION_REFUSED || probe == PanelProbeResult.IO_ERROR) {
+            message = R.string.settings_device_switch_failed_panel_connection;
+        } else {
+            android.widget.Toast.makeText(this,
+                    getString(R.string.settings_device_switch_failed, String.valueOf(outcome.error)),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
+    }
 
     /**
      * A device's system deleted, to free its storage (tiann/iDroid#1291): one of those
@@ -566,7 +708,8 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
-        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3, PhoneDisplay.AUTO};
+        int[] choices = zoom ? Device.current(this).displayProfile().widths
+                : new int[]{2, 3, PhoneDisplay.AUTO};
         String[] labels = new String[choices.length];
         int checked = 0;
         for (int i = 0; i < choices.length; i++) {

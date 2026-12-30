@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "device_profile.h"
 #include "path.h"
 
 namespace idroid::identity {
@@ -66,23 +67,40 @@ const Identity& get() {
   return g_id;
 }
 
+void reset_for_test() {
+  g_id = Identity{};
+  g_loaded = false;
+  g_scale = 3;
+}
+
 unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
-  // PhoneDisplay rounds to even points from the stock aspect through 21:9. Its WIDTHS are
-  // these (PhoneDisplayTest and tests/host/identitytest.cpp check both sides).
+  // PhoneDisplay and ikernel take every limit from the same hardware profile: D27 keeps
+  // {320,346,390,406,460,520} with the 844/390..21/9 range, D93 adds 402 pt (native
+  // 1206x2622@3, PPI 460) while retaining the upstream widths as explicit choices.
+  const device_profile::DisplayProfile* dp = device_profile::display_profile_for_model(get().machine);
+  if (!dp || !dp->present) return false;
   unsigned w, h, scale;
   if (sscanf(spec, "%4ux%4u@%1u", &w, &h, &scale) != 3) return false;
-  for (unsigned points : {320u, 346u, 390u, 406u, 460u, 520u}) {
+  for (uint32_t i = 0; i < dp->allowed_count; ++i) {
+    const uint32_t points = dp->allowed_points[i];
+    // PhoneDisplay rounds half-height to the nearest point: the even-point height is
+    // 2 * ((points * num + den) / (2 * den)) points. D27 keeps the exact upstream
+    // 844/390..21/9 bounds; D93 uses 874/402..21/9.
+    const uint32_t min_half = (points * dp->min_aspect_num + dp->min_aspect_den) /
+                              (2 * dp->min_aspect_den);
+    const uint32_t max_half = (points * dp->max_aspect_num + dp->max_aspect_den) /
+                              (2 * dp->max_aspect_den);
     if ((scale == 2 || scale == 3) && w == points * scale && h % (2 * scale) == 0 &&
-        h >= 2 * ((points * 422 + 195) / 390) * scale && h <= 2 * ((points * 7 + 3) / 6) * scale) {
+        h >= 2 * min_half * scale && h <= 2 * max_half * scale) {
       char mode[32];
       snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
       if (strcmp(spec, mode)) continue;
       g_id.panel_width = w;
       g_id.panel_height = h;
-      g_id.panel_ppi = (460 * w + 585) / 1170;
+      g_id.panel_ppi = (dp->native_ppi * w + dp->native_width / 2) / dp->native_width;
       g_scale = scale;
       return true;
     }

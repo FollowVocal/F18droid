@@ -37,6 +37,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "exclave_rt/kernel_glue.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -250,7 +251,7 @@ bool only_matches(const char* gpath) {
 // The strings added to a program's environment, into `out` (room for 23): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
-constexpr int kGuestEnvCapacity = 23;
+constexpr int kGuestEnvCapacity = 24;
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
   auto add = [&](const char* value) {
@@ -287,20 +288,47 @@ int guest_env(const char* gpath, const char** out) {
       break;
     }
   if (!dyldSet && identity::phone()) {
-    if (std::string_view(gpath) == "/usr/libexec/cameracaptured") {
+    const std::string_view executable(gpath);
+    const size_t slash = executable.rfind('/');
+    // Load the keyboard shim only into iOS 18 app executables. Launch daemons and
+    // extensions (including .appex processes) retain their existing preloads.
+    const bool app = slash != std::string_view::npos && executable.substr(0, slash).ends_with(".app");
+    auto readable = [](const char* guest) {
       char host[path::kMax];
-      if (path::resolve("/usr/libexec/idroid-h13isp.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-h13isp.dylib");
+      return path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0;
+    };
+    const bool keyboard = app && std::string_view(identity::get().os_version).starts_with("18.") &&
+                          readable("/usr/libexec/idroid-keyboard-layout.dylib");
+    bool loaded = false;
+    // D93 SpringBoard keeps the status bar/Dynamic Island hook aligned to the camera hole.
+    if (std::string_view(identity::get().machine) == "iPhone17,1" &&
+        executable == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" &&
+        readable("/usr/libexec/idroid-status-bar.dylib")) {
+      add(keyboard ? "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib:/usr/libexec/idroid-keyboard-layout.dylib"
+                   : "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib");
+      loaded = true;
+      static const char* const hole = getenv("IDROID_CAMERA_HOLE");
+      if (hole && *hole) {
+        static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + hole;
+        add(variable.c_str());
+      }
     }
-    if (std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+    if (executable == "/usr/libexec/cameracaptured" && readable("/usr/libexec/idroid-h13isp.dylib"))
+      add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-h13isp.dylib");
+    if (executable.ends_with("/Camera.app/Camera")) {
       // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted;
       // verify the signed Camera app before injecting.
-      char identifier[64], host[path::kMax];
+      char identifier[64];
       if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
           std::string_view(identifier) == "com.apple.camera" &&
-          path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib");
+          readable("/usr/libexec/idroid-camera-zoom.dylib")) {
+        add(keyboard ? "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib:/usr/libexec/idroid-keyboard-layout.dylib"
+                     : "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib");
+        loaded = true;
+      }
     }
+    if (keyboard && !loaded)
+      add("DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-keyboard-layout.dylib");
   }
   // Only the guest bluetoothd gets the VIRT transport, and only when main.cpp kept the
   // verified Bluetooth link enabled (null on the current 22G100 target).
@@ -532,6 +560,8 @@ void on_exit(int status) {
   shm::wake_all(&g->events);
   torch::on_process_exit();
   ipc::task_destroy(self().task, self().pid);
+  // Release every Exclave compatibility runtime object owned by the dead pid.
+  exclave_pid_exit(self().pid);
   shm::Hold h(g->lock);
   self().task_gone = true;
 }
@@ -797,6 +827,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool have_persona = false;
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
+  // _posix_spawn_args_desc[16]/[17] conclave_id_size / conclave_id. XNU
+  // (kern_exec.c, xnu-11417) accepts it only when size in (0, 128], copies
+  // MAXCONCLAVENAME bytes, rejects it with SETEXEC (EINVAL) and binds the new
+  // task via task_add_conclave() against the xnuproxy static table. This
+  // kernel has no such table, so the request is recorded for diagnostics only
+  // (BindingState::Requested, never Bound) and the task stays conclave-less
+  // (trap 88 -> KERN_DENIED). Diagnostic states: see ExclaveSpawnDiag.
+  int spawn_conclave_state = a[2] ? kSpawnDiagNoRequest : kSpawnDiagNoAdesc;
+  uint64_t spawn_conclave_size = 0;
+  char spawn_conclave[128] = {};  // MAXCONCLAVENAME
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     uint64_t attr = desc[1];
@@ -843,6 +883,28 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       have_persona = true;
       ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
            persona[2], persona[3]);
+    }
+    if (desc[16] != 0 || desc[17] != 0) {
+      // _posix_spawn_args_desc[16] = conclave_id_size, [17] = conclave_id.
+      // XNU condition: size > 0 && size <= MAXCONCLAVENAME (128).
+      spawn_conclave_size = desc[16];
+      if (desc[16] == 0 || desc[16] > sizeof(spawn_conclave)) {
+        spawn_conclave_state = kSpawnDiagInvalidSize;
+      } else if (!desc[17]) {
+        spawn_conclave_state = kSpawnDiagNullPtr;
+      } else if (vm::range_in_guest(desc[17], sizeof(spawn_conclave))) {
+        // Native copyin(MAXCONCLAVENAME) and force-terminate [127] = 0.
+        memcpy(spawn_conclave, reinterpret_cast<const void*>(desc[17]), sizeof(spawn_conclave));
+        spawn_conclave[sizeof(spawn_conclave) - 1] = 0;
+        spawn_conclave_state = kSpawnDiagRequest;
+      } else if (vm::range_in_guest(desc[17], desc[16])) {
+        // Only the declared bytes are readable; still a usable diagnostic.
+        memcpy(spawn_conclave, reinterpret_cast<const void*>(desc[17]), static_cast<size_t>(desc[16]));
+        spawn_conclave[desc[16]] = 0;
+        spawn_conclave_state = kSpawnDiagRequest;
+      } else {
+        spawn_conclave_state = kSpawnDiagUnreadable;
+      }
     }
     if (attr) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
@@ -984,6 +1046,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     free(envp);
     return result;
   };
+  // FIX-08.20 (1269): report the conclave_id request BEFORE fork_guest().
+  // Every guest process is a host fork() (fork_guest) with its own
+  // copy-on-write copy of the Exclave compatibility dispatcher, so state
+  // recorded in the parent after the fork is invisible to the child, and the
+  // child is the process whose dispatcher receives trap 88. Recording the
+  // request here lets the child see it in its own copy and resolve the bind
+  // right before it enters the new image (see below, child/exec path).
+  if (!setexec)
+    exclave_note_spawn(gpath, pid, spawn_conclave_state, spawn_conclave_size, spawn_conclave);
   pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) {
     int e = errno;
@@ -1032,6 +1103,21 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   }
+  if (setexec) {
+    // SETEXEC runs in place (same guest pid): native rejects conclave_id with
+    // EINVAL; diagnostics only here (no semantic change).
+    exclave_note_spawn(gpath, pid,
+                       spawn_conclave_state == kSpawnDiagRequest ? kSpawnDiagSetexec : spawn_conclave_state,
+                       spawn_conclave_size, spawn_conclave);
+  }
+  // FIX-08.20 (1269): resolve the recorded conclave_id request in THIS process
+  // (the one about to enter the new image). Its dispatcher is the copy that
+  // will receive trap 88 calls: for a fresh spawn the request was recorded
+  // before fork_guest(), so the forked child has it; for SETEXEC the request
+  // was recorded by the parent of THIS process before it was forked, so this
+  // process has it too. A binding resolved in another process would not be
+  // visible here (copy-on-write state after fork).
+  exclave_resolve_spawn_binding(pid);
   // File actions.
   bool keep[1025] = {};
   if (fa) {

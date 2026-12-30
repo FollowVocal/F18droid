@@ -194,27 +194,34 @@ type regNode struct {
 }
 
 // Values iBoot would fill in from syscfg; anything else left as a placeholder is dropped.
-// Model/SoC fields come from the D27 DeviceModelProfile so the registry and the identity
-// manager cannot drift. Random per-install fields are overwritten by applyIdentityFills.
-var fills = buildFills()
-
-func buildFills() map[string][]byte {
-	p := d27Profile()
+// All profile-owned fields come from DeviceModelProfile so D27 and D93 cannot leak fills
+// into each other. Random per-install fields are overwritten by applyIdentityFills.
+func buildFills(p DeviceModelProfile) map[string][]byte {
+	mac := p.Registry.MACSeed
 	return map[string][]byte{
-		"serial-number":           []byte("F2LXJ0NN0D27\x00"),
-		"mlb-serial-number":       []byte("C07D27000000000AB\x00"),
+		"serial-number":           append([]byte(p.Registry.Serial), 0),
+		"mlb-serial-number":       append([]byte(p.Registry.MLB), 0),
 		"region-info":             append([]byte(p.RegionInfo), 0),
 		"model-number":            append([]byte(p.ModelNumber), 0),
 		"regulatory-model-number": append([]byte(p.RegulatoryModel), 0),
 		"config-number":           make([]byte, 16),
-		"unique-chip-id":          u64(0x001A2B3C4D5E6F70),
+		"unique-chip-id":          u64(p.Registry.ECID),
 		"chip-id":                 u32(p.ChipID),
-		"board-id":                u32(0x0E),
-		"mac-address-wifi0":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
-		"mac-address-bluetooth0":  {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02},
-		"mac-address-ethernet0":   {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03},
-		"local-mac-address":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
+		"board-id":                u32(p.BoardID),
+		"mac-address-wifi0":       {mac[0], mac[1], mac[2], 0x00, 0x00, 0x01},
+		"mac-address-bluetooth0":  {mac[0], mac[1], mac[2], 0x00, 0x00, 0x02},
+		"mac-address-ethernet0":   {mac[0], mac[1], mac[2], 0x00, 0x00, 0x03},
+		"local-mac-address":       {mac[0], mac[1], mac[2], 0x00, 0x00, 0x01},
 	}
+}
+
+func profileForTree(dt *dtNode) DeviceModelProfile {
+	if m, ok := dt.prop("model"); ok {
+		if p, ok := deviceProfileForModel(cstr(m)); ok {
+			return p
+		}
+	}
+	return d27Profile()
 }
 
 // Properties XNU adds to device tree nodes at boot.
@@ -304,14 +311,23 @@ func strs(s ...string) vArray {
 	return a
 }
 
-// volumeUUID stands for a volume's UUID: made from the BSD name, the same every time.
-func volumeUUID(bsd string) string {
+// volumeUUID stands for a volume's UUID: made from the BSD name and the profile's prefix,
+// the same every time.
+func volumeUUID(bsd, prefix string) string {
 	h := fnv.New32a()
 	h.Write([]byte(bsd))
-	return fmt.Sprintf("D27A%08X-0000-4000-8000-000000000001", h.Sum32()%0xFFFFFFFF)
+	return fmt.Sprintf("%s%08X-0000-4000-8000-000000000001", prefix, h.Sum32()%0xFFFFFFFF)
 }
 
-func cameraServices(id *ids) []*regNode {
+func cameraServicesForBoard(id *ids, board string) []*regNode {
+	// 22G100 CMCapture probes only AppleH16/H13/H10/H9/H6CamIn via IOServiceMatching
+	// (_sCameraDriverInfo). Publish the one matching this board's ISP driver: D27/A15 uses
+	// AppleH13CamIn + H13ISP.mediacapture, D93/H16 uses AppleH16CamIn + H16ISP.mediacapture.
+	// The legacy iDroidCamera remains for compatibility with existing consumers and boot paths.
+	driver := "AppleH13CamIn"
+	if board == "D93" {
+		driver = "AppleH16CamIn"
+	}
 	return []*regNode{
 		service("iDroidPreviewScaler", "AppleM2ScalerCSCDriver", base, vDict{
 			{"IOSurfaceAcceleratorCapabilitiesDict", vDict{
@@ -333,14 +349,13 @@ func cameraServices(id *ids) []*regNode {
 			}},
 		}, id),
 		service("iDroidCamera", "AppleCamera", base, vDict{{"FirmwareLoaded", vBool(true)}}, id),
-		// 22G100 CMCapture probes only AppleH16/H13/H10/H9/H6CamIn via IOServiceMatching
-		// (_sCameraDriverInfo). Publish the D27/A15 name alongside the legacy entry so the
-		// system's camera driver service lookup succeeds. The legacy iDroidCamera remains
-		// for compatibility with existing consumers and boot paths.
-		service("AppleH13CamIn", "AppleH13CamIn", base, vDict{
-			{"FirmwareLoaded", vBool(true)},
-		}, id),
+		service(driver, driver, base, vDict{{"FirmwareLoaded", vBool(true)}}, id),
 	}
+}
+
+// cameraServices keeps the D27 list for existing callers and tests.
+func cameraServices(id *ids) []*regNode {
+	return cameraServicesForBoard(id, "D27")
 }
 
 func buildRegistry(dt *dtNode, camera bool) *regNode {
@@ -355,12 +370,36 @@ func buildRegistryWithVersion(dt *dtNode, camera bool, ioKitBuildVersion string)
 }
 
 func buildRegistryWithVersionAndIdentity(dt *dtNode, camera bool, ioKitBuildVersion string, devID *deviceIdentity) *regNode {
+	return buildRegistryForProfile(dt, camera, ioKitBuildVersion, devID, profileForTree(dt))
+}
+
+func buildRegistryForProfile(dt *dtNode, camera bool, ioKitBuildVersion string, devID *deviceIdentity, p DeviceModelProfile) *regNode {
 	id := &ids{0x100000100}
-	deviceFills := fills
+	profileFills := buildFills(p)
+	deviceFills := profileFills
 	if devID != nil {
-		deviceFills = applyIdentityFills(fills, devID)
+		deviceFills = applyIdentityFills(profileFills, devID)
 	}
 	tree := dtToNodes(dt, id, deviceFills)
+	// D93's Apple DeviceTree leaves chosen/chip-id, board-id and unique-chip-id as
+	// non-placeholder zeros (unlike the placeholder props filled above). Fill them from
+	// the D93 profile + per-install identity. D27 keeps its historical output untouched.
+	if p.ID != d27DeviceProfile.ID {
+		var applyChosen func(*regNode)
+		applyChosen = func(n *regNode) {
+			if n.name == "chosen" {
+				for _, k := range []string{"unique-chip-id", "chip-id", "board-id"} {
+					if f, ok := deviceFills[k]; ok {
+						n.props.set(k, vData(f))
+					}
+				}
+			}
+			for _, c := range n.children {
+				applyChosen(c)
+			}
+		}
+		applyChosen(tree)
+	}
 	// Only services the kernel implements (or that are harmless when present) are published:
 	// a published service sends its clients down the hardware path.
 	services := []*regNode{
@@ -373,8 +412,10 @@ func buildRegistryWithVersionAndIdentity(dt *dtNode, camera bool, ioKitBuildVers
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
 		service("AppleKeyStore", "AppleKeyStore", base, nil, id),
 	}
-	if camera {
-		services = append(services, cameraServices(id)...)
+	// Camera services are board-specific: D27 keeps the verified H13 provider; D93 uses
+	// its own AppleH16CamIn driver entry and H16ISP provider prepared by fwprep camera.
+	if camera && (p.ID == d27DeviceProfile.ID || p.ID == d93DeviceProfile.ID) {
+		services = append(services, cameraServicesForBoard(id, p.ID)...)
 	}
 	services = append(services,
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
@@ -394,7 +435,7 @@ func buildRegistryWithVersionAndIdentity(dt *dtNode, camera bool, ioKitBuildVers
 		}
 		props := vDict{{"BSD Name", vStr(bsd)}, {"RoleValue", vNum(roleValues[role])}, {"BSD Major", vNum(1)},
 			{"BSD Minor", vNum(uint64(minor + 3))}, {"Role", strs(role)}, {"FullName", vStr(name)},
-			{"UUID", vStr(volumeUUID(bsd))}, {"Content", vStr(apfsContent)}, {"Writable", vBool(writable)},
+			{"UUID", vStr(volumeUUID(bsd, p.Registry.UUIDPrefix))}, {"Content", vStr(apfsContent)}, {"Writable", vBool(writable)},
 			{"Sealed", vStr(sealedStr)}, {"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
 			{"Ejectable", vBool(false)}, {"Encrypted", vBool(!sealed)}, {"Size", vNum(4 << 30)},
 			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")}}
@@ -411,7 +452,7 @@ func buildRegistryWithVersionAndIdentity(dt *dtNode, camera bool, ioKitBuildVers
 		chain:  []string{"AppleAPFSContainer", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
 		planes: 1, id: id.take(),
 		props: vDict{{"BSD Name", vStr("disk0s1")}, {"Content", vStr("EF57347C-0000-11AA-AA11-00306543ECAC")},
-			{"UUID", vStr("D27A0000-0000-4000-8000-0000000000C0")}}}
+			{"UUID", vStr(p.Registry.UUIDPrefix + "0000-0000-4000-8000-0000000000C0")}}}
 	container.children = []*regNode{
 		volume("disk0s1s1", "System", "System", false, true, "com.apple.os.update-0000000000000000"),
 		volume("disk0s1s2", "Data", "Data", true, false, ""),
@@ -486,26 +527,32 @@ func buildRegistryWithVersionAndIdentity(dt *dtNode, camera bool, ioKitBuildVers
 	drop(tree, "baseband")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
+	// A second display pipe (dispext0, the external-display subsystem of iPhone 16 Pro)
+	// carries a framebuffer service of its own, as on the phone: the framework counts the
+	// pipes by device_type ("display-subsystem" and "ext-display-subsystem") and waits for
+	// as many framebuffer services as pipes. The external head is a separate display with
+	// its own geometry; it is not a copy of the built-in panel (IOMFBDisplayExternal=true).
 	if disp0 := find(tree, "disp0"); disp0 != nil {
-		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
-			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
-				{"IOMFBNumLayers", framebufferLayers()}}})
+		disp0.children = append(disp0.children, framebufferShim("disp0", false, id))
+	}
+	if dispext0 := find(tree, "dispext0"); dispext0 != nil {
+		dispext0.children = append(dispext0.children, framebufferShim("dispext0", true, id))
 	}
 	if node := find(tree, "backlight"); node != nil && lcd(dt) {
 		node.children = append(node.children, backlightService(node, id))
 	}
 	// The platform expert is named after the board and carries the device tree root's model
 	// and compatible; a tree without them is taken for the phone's.
-	model, compatible, board := []byte("iPhone14,7\x00"), []byte("D27AP\x00iPhone14,7\x00AppleARM\x00"), "D27AP"
+	model := append([]byte(p.ProductType), 0)
+	compatible := append([]byte(p.BoardConfig+"\x00"+p.ProductType+"\x00AppleARM"), 0)
+	board := p.BoardConfig
 	if m, ok := dt.prop("model"); ok && len(m) > 1 {
 		model = m
 	}
 	if c, ok := dt.prop("compatible"); ok && len(c) > 1 {
 		compatible, board = c, cstr(c)
 	}
-	platformSerial, platformUUID := "F2LXJ0NN0D27", "6B0E3C9A-1D27-4F2A-9C11-D27A00000001"
+	platformSerial, platformUUID := p.Registry.Serial, p.Registry.PlatformUUID
 	if devID != nil {
 		platformSerial, platformUUID = devID.Serial, devID.UUID
 	}
@@ -530,6 +577,20 @@ func buildRegistryWithVersionAndIdentity(dt *dtNode, camera bool, ioKitBuildVers
 // of the screen in layer 2, and the map, shown alone and stretched, covered the whole screen.
 func framebufferLayers() value {
 	return vDict{{"MaxNumLayers", vU32(1)}, {"FullFrameRequired", vBool(true)}}
+}
+
+// framebufferShim is the framebuffer service of one display pipe: disp0's drives the
+// built-in panel; dispext0's is the external display head (IOMobileFramebuffer.framework
+// reads IOMFBDisplayExternal to tell the two apart, and names the second "external-N").
+// Each is a child of its pipe's DeviceTree node so that the framework's walk of the pipes
+// (device_type: display-subsystem / ext-display-subsystem) and its lookup of the
+// framebuffer service under each pipe find it.
+func framebufferShim(name string, external bool, id *ids) *regNode {
+	return &regNode{name: name, class: "IOMobileFramebufferShim",
+		chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
+		props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(external)},
+			{"IOMFBNumLayers", framebufferLayers()}}}
 }
 
 // powerd matches this IOPMPowerSource. The kernel overlays one host reading per
@@ -741,7 +802,12 @@ func makeRegistry(devicetree, out string, camera bool) error {
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry). 8: the root's IOKitBuildVersion follows the verified
 // firmware version (and a phone root's identity carries its OS version metadata).
-const registryVersion = "9\n"
+// 10 (FIX-08.17): D93 gets a second IOMobileFramebufferShim under its dispext0 node
+// (IOMFBDisplayExternal=true); D27 has no dispext0 node, so its registry is unchanged
+// (the stamp still moves to 10 and the same registry is rebuilt once).
+// 11 (R118.3.2): D93 roots made before 1336 got an empty model-number/region-info/
+// regulatory-model-number registry; rebuilding fills them from the D93 profile.
+const registryVersion = "11\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
@@ -862,7 +928,13 @@ func refreshRegistryFor(root, tree, profile string) (bool, error) {
 	_, regErr := readRegistry(filepath.Join(dir, registryFile))
 	regOK := regErr == nil
 	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
-	rv := resolveRootVersion(root, dir, profile)
+	modelHint := ""
+	if keptErr == nil {
+		if m, ok := dt.prop("model"); ok {
+			modelHint = cstr(m)
+		}
+	}
+	rv := resolveRootVersionForModel(root, dir, profile, modelHint)
 	if rv.err != nil && profile != "" {
 		return false, rv.err
 	}
@@ -933,10 +1005,17 @@ func installRegistryFor(root, tree, profile string) error {
 		return err
 	}
 	dir := filepath.Join(root, registryDir)
+	modelHint := ""
+	if m, ok := dt.prop("model"); ok {
+		modelHint = cstr(m)
+	}
 	// Resolve before creating anything: abnormal version materials on a selected profile
-	// (or an unknown/real-root invalid state) fail without touching the root.
-	if rv := resolveRootVersion(root, dir, profile); rv.err != nil {
-		return rv.err
+	// (or an unknown/real-root invalid state) fail without touching the root. Non-phone
+	// trees keep the legacy upstream path without phone firmware resolution.
+	if _, nonPhone := deviceProfileForModel(modelHint); modelHint == "" || nonPhone {
+		if rv := resolveRootVersionForModel(root, dir, profile, modelHint); rv.err != nil {
+			return rv.err
+		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -949,21 +1028,47 @@ func installRegistryFor(root, tree, profile string) error {
 // so a retry is safe. It never deletes or rewrites an existing valid version configuration
 // when the root's SystemVersion is unknown/invalid; those states return an error up front.
 func writeRegistry(root, dir string, dt *dtNode, keepTree []byte, profile string) error {
-	model, _ := dt.prop("model")
-	if m := cstr(model); m != "" && m != phoneModel {
+	modelProp, _ := dt.prop("model")
+	model := cstr(modelProp)
+	p := d27Profile()
+	if model != "" {
+		var known bool
+		p, known = deviceProfileForModel(model)
+		if !known {
+			if profile != "" {
+				exp, ok := expectedForProfile(profile)
+				if !ok {
+					return fmt.Errorf("unknown device profile %q", profile)
+				}
+				if model != exp.model {
+					return fmt.Errorf("device profile %q expects model %s, device tree is %s", profile, exp.model, model)
+				}
+			}
+			// Non-phone roots keep the upstream path.
+			return writeNonPhoneRegistry(root, dir, dt, keepTree)
+		}
+		if !p.Enabled {
+			return fmt.Errorf("device profile %s is disabled", p.ID)
+		}
 		if profile != "" {
 			exp, ok := expectedForProfile(profile)
 			if !ok {
 				return fmt.Errorf("unknown device profile %q", profile)
 			}
-			if m != exp.model {
-				return fmt.Errorf("device profile %q expects model %s, device tree is %s", profile, exp.model, m)
+			if p.ProductType != exp.model {
+				return fmt.Errorf("device profile %q expects model %s, device tree is %s", profile, exp.model, p.ProductType)
 			}
 		}
-		// Non-phone roots keep the upstream path; this port supports iPhone14,7 only.
-		return writeNonPhoneRegistry(root, dir, dt, keepTree)
+	} else if profile != "" {
+		exp, ok := expectedForProfile(profile)
+		if !ok {
+			return fmt.Errorf("unknown device profile %q", profile)
+		}
+		if exp.model != d27DeviceProfile.ProductType {
+			return fmt.Errorf("device profile %q expects model %s, device tree has no model", profile, exp.model)
+		}
 	}
-	rv := resolveRootVersion(root, dir, profile)
+	rv := resolveRootVersionForModel(root, dir, profile, model)
 	if rv.err != nil {
 		return rv.err
 	}
@@ -980,13 +1085,14 @@ func writeRegistry(root, dir string, dt *dtNode, keepTree []byte, profile string
 	if err := writeIdentity(root, dir, dt, rv); err != nil {
 		return fail(err)
 	}
-	// One persisted per-installation identity, created before registry.bin so the IOKit
-	// registry and DeviceTree fills carry the same serial/UUID/ECID/MACs ikernel will load.
-	devID, err := ensureDeviceIdentity(root)
+	// One persisted per-installation identity per profile, created before registry.bin so
+	// the IOKit registry and DeviceTree fills carry the same serial/UUID/ECID/MACs ikernel
+	// will load, in this profile's independent namespace.
+	devID, err := ensureDeviceIdentityForProfile(root, p)
 	if err != nil {
 		return fail(fmt.Errorf("device identity: %w", err))
 	}
-	reg := buildRegistryWithVersionAndIdentity(dt, false, iokitBuildVersionForState(rv), devID)
+	reg := buildRegistryForProfile(dt, false, iokitBuildVersionForState(rv), devID, p)
 	if err := writeVersionFile(filepath.Join(dir, registryFile), serializeRegistry(nodeValue(reg))); err != nil {
 		return fail(err)
 	}

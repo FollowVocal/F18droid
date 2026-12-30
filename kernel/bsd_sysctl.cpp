@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
-// with host counts for CPUs and memory, and the device and system of the root (identity.h).
+// sysctl: Darwin-compatible values driven by the active Device Profile. The D27 profile
+// preserves the pre-R118-C iPhone 14 / A15 baseline (host CPU counts, A15 family, existing
+// caches/perflevel surface). D93 reports the DeviceTree-confirmed A18 Pro identity and
+// 2P+4E topology from kernel/device_profile.h; fields without evidence return ENOENT
+// instead of an invented or A15-derived value. hw.memsize keeps reporting host memory.
 #include <sys/sysinfo.h>
 #include <sys/auxv.h>
 #include <sys/uio.h>
@@ -15,6 +18,7 @@
 #include "darwin.h"
 #include "identity.h"
 #include "device_identity.h"
+#include "device_profile.h"
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
@@ -29,7 +33,7 @@ namespace {
 
 namespace d = idroid::darwin;
 
-enum class T { kStr, kI32, kI64, kOpaque };
+enum class T { kStr, kI32, kI64, kOpaque, kAbsent };
 
 struct Value {
   T type;
@@ -59,6 +63,91 @@ int64_t memsize() {
 Value str(const char* s) { return {T::kStr, s}; }
 Value i32(int64_t v) { return {T::kI32, nullptr, v}; }
 Value i64(int64_t v) { return {T::kI64, nullptr, v}; }
+// The active CPU profile does not confirm this field (or it is absent on this profile).
+// read_value turns it into ENOENT: never fabricate an A15 or host value.
+Value absent() { return {T::kAbsent}; }
+
+// CPU fields come only from the selected Device Profile. Unknown/inconsistent profiles
+// fail closed (all CPU getters return kAbsent), never fall back to D27/A15.
+const device_profile::CpuProfile* active_cpu() {
+  const auto* p = device_profile::for_model(identity::get().machine);
+  if (!p || !p->cpu.present) return nullptr;
+  if (!device_profile::cpu_profile_consistent(p->cpu, nullptr, 0)) return nullptr;
+  return &p->cpu;
+}
+
+Value cpu_count() {
+  const auto* c = active_cpu();
+  if (!c) return absent();
+  if (c->legacy_host_counts) return i32(ncpu());
+  return i32(c->logical_cores);
+}
+
+Value cpu_family() {
+  const auto* c = active_cpu();
+  if (!c || !c->family_known || c->family == 0) return absent();
+  return i32(static_cast<int32_t>(c->family));
+}
+
+Value cpu_subfamily() {
+  const auto* c = active_cpu();
+  if (!c || !c->subfamily_known) return absent();
+  return i32(c->subfamily);
+}
+
+Value cpu_global_cache(int which) {  // 0=L1I, 1=L1D, 2=L2 (XNU: lowest perflevel)
+  const auto* c = active_cpu();
+  if (!c) return absent();
+  bool known = false;
+  uint64_t value = 0;
+  if (which == 0) { known = c->l1i_known; value = c->l1i_cache; }
+  else if (which == 1) { known = c->l1d_known; value = c->l1d_cache; }
+  else { known = c->l2_known; value = c->l2_cache; }
+  return known ? i64(static_cast<int64_t>(value)) : absent();
+}
+
+Value cpu_nperflevels() {
+  const auto* c = active_cpu();
+  return c ? i32(c->nperflevels) : absent();
+}
+
+Value perflevel_count(uint32_t level, bool logical) {
+  const auto* c = active_cpu();
+  if (!c || level >= c->nperflevels) return absent();
+  if (c->legacy_host_counts) return i32(ncpu());  // D27 perflevel0 keeps host counts
+  const auto& p = c->perflevels[level];
+  return i32(logical ? p.logical_cores : p.physical_cores);
+}
+
+Value perflevel_name(uint32_t level) {
+  const auto* c = active_cpu();
+  if (!c || c->legacy_host_counts || !c->extended_perflevel_sysctl ||
+      level >= c->nperflevels || !c->perflevels[level].name)
+    return absent();
+  return str(c->perflevels[level].name);
+}
+
+Value perflevel_cache(uint32_t level, int which) {  // 0=L1I, 1=L1D, 2=L2
+  const auto* c = active_cpu();
+  if (!c || c->legacy_host_counts || !c->extended_perflevel_sysctl ||
+      level >= c->nperflevels)
+    return absent();
+  const auto& p = c->perflevels[level];
+  bool known = false;
+  uint64_t value = 0;
+  if (which == 0) { known = p.l1i_known; value = p.l1i_cache; }
+  else if (which == 1) { known = p.l1d_known; value = p.l1d_cache; }
+  else { known = p.l2_known; value = p.l2_cache; }
+  return known ? i64(static_cast<int64_t>(value)) : absent();
+}
+
+Value perflevel_cpusperl2(uint32_t level) {
+  const auto* c = active_cpu();
+  if (!c || c->legacy_host_counts || !c->extended_perflevel_sysctl ||
+      level >= c->nperflevels || c->perflevels[level].cpus_per_l2 == 0)
+    return absent();
+  return i32(c->perflevels[level].cpus_per_l2);
+}
 
 struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
 timeval32x g_boottime;
@@ -112,7 +201,11 @@ const Entry kEntries[] = {
     {"kern.monotonicclock_rate_usecs", {0}, [] { return i32(1); }},
     {"kern.tcsm_available", {0}, [] { return i32(0); }},
     {"kern.exclaves_status", {0}, [] { return i32(0xFF); }},  // EXCLAVES_STATUS_NOT_SUPPORTED
-    {"kern.exclaves_relaxed_requirements", {0}, [] { return i32(1); }},
+    // XNU (xnu-11417): kern.exclaves_relaxed_requirements reads
+    // exclaves_relaxed_requirements, a constant 0 on RELEASE kernels; only a
+    // development/debug kernel can relax EXCLAVES_R_CONCLAVE_RESOURCES. FIX-08.19
+    // corrected the previous value 1, which advertised a relaxed kernel.
+    {"kern.exclaves_relaxed_requirements", {0}, [] { return i32(0); }},
     {"kern.initproc_spawned", {0}, [] { return i32(1); }},
     {"kern.minimalboot", {0}, [] { return i32(0); }},
     {"kern.bootargs", {0}, [] { return str(""); }},
@@ -131,36 +224,50 @@ const Entry kEntries[] = {
     {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
     {"hw.machine", {6, 1}, [] { return str(identity::get().machine); }},
     {"hw.model", {6, 2}, [] { return str(identity::get().board); }},
-    {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
+    {"hw.ncpu", {6, 3}, [] { return cpu_count(); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
     {"hw.usermem", {6, 6}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
     {"hw.pagesize", {6, 7}, [] { return i64(16384); }},
     {"hw.memsize", {6, 24}, [] { return i64(memsize()); }},
-    {"hw.availcpu", {6, 25}, [] { return i32(ncpu()); }},
-    {"hw.activecpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.physicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
-    {"hw.logicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    {"hw.availcpu", {6, 25}, [] { return cpu_count(); }},
+    {"hw.activecpu", {0}, [] { return cpu_count(); }},
+    {"hw.physicalcpu", {0}, [] { return cpu_count(); }},
+    {"hw.physicalcpu_max", {0}, [] { return cpu_count(); }},
+    {"hw.logicalcpu", {0}, [] { return cpu_count(); }},
+    {"hw.logicalcpu_max", {0}, [] { return cpu_count(); }},
     {"hw.cputype", {0}, [] { return i32(0x0100000C); }},
     {"hw.cpusubtype", {0}, [] { return i32(2); }},
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
-    {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(0xda33d83du)); }},
-    {"hw.cpusubfamily", {0}, [] { return i32(2); }},
+    {"hw.cpufamily", {0}, [] { return cpu_family(); }},
+    {"hw.cpusubfamily", {0}, [] { return cpu_subfamily(); }},
     {"hw.cachelinesize", {0}, [] { return i64(128); }},
-    {"hw.l1icachesize", {0}, [] { return i64(131072); }},
-    {"hw.l1dcachesize", {0}, [] { return i64(65536); }},
-    {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
+    {"hw.l1icachesize", {0}, [] { return cpu_global_cache(0); }},
+    {"hw.l1dcachesize", {0}, [] { return cpu_global_cache(1); }},
+    {"hw.l2cachesize", {0}, [] { return cpu_global_cache(2); }},
     {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str(identity::get().target_type); }},
     {"hw.product", {0}, [] { return str(identity::get().machine); }},
-    {"hw.nperflevels", {0}, [] { return i32(1); }},
-    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    {"hw.nperflevels", {0}, [] { return cpu_nperflevels(); }},
+    {"hw.perflevel0.name", {0}, [] { return perflevel_name(0); }},
+    {"hw.perflevel0.physicalcpu", {0}, [] { return perflevel_count(0, false); }},
+    {"hw.perflevel0.logicalcpu", {0}, [] { return perflevel_count(0, true); }},
+    {"hw.perflevel0.physicalcpu_max", {0}, [] { return perflevel_count(0, false); }},
+    {"hw.perflevel0.logicalcpu_max", {0}, [] { return perflevel_count(0, true); }},
+    {"hw.perflevel0.l1icachesize", {0}, [] { return perflevel_cache(0, 0); }},
+    {"hw.perflevel0.l1dcachesize", {0}, [] { return perflevel_cache(0, 1); }},
+    {"hw.perflevel0.l2cachesize", {0}, [] { return perflevel_cache(0, 2); }},
+    {"hw.perflevel0.cpusperl2", {0}, [] { return perflevel_cpusperl2(0); }},
+    {"hw.perflevel1.name", {0}, [] { return perflevel_name(1); }},
+    {"hw.perflevel1.physicalcpu", {0}, [] { return perflevel_count(1, false); }},
+    {"hw.perflevel1.logicalcpu", {0}, [] { return perflevel_count(1, true); }},
+    {"hw.perflevel1.physicalcpu_max", {0}, [] { return perflevel_count(1, false); }},
+    {"hw.perflevel1.logicalcpu_max", {0}, [] { return perflevel_count(1, true); }},
+    {"hw.perflevel1.l1icachesize", {0}, [] { return perflevel_cache(1, 0); }},
+    {"hw.perflevel1.l1dcachesize", {0}, [] { return perflevel_cache(1, 1); }},
+    {"hw.perflevel1.l2cachesize", {0}, [] { return perflevel_cache(1, 2); }},
+    {"hw.perflevel1.cpusperl2", {0}, [] { return perflevel_cpusperl2(1); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
@@ -255,6 +362,8 @@ const Entry* by_oid(const int* oid, unsigned n) {
 
 Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   Value v = e.get();
+  // Unknown CPU fields / absent perflevels are reported as missing, not guessed.
+  if (v.type == T::kAbsent) return Sys::fail(d::ENOENT_);
   int32_t i32v = static_cast<int32_t>(v.i);
   const void* src;
   size_t len;
@@ -262,6 +371,7 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
     case T::kStr: src = v.s; len = strlen(v.s) + 1; break;
     case T::kI32: src = &i32v; len = 4; break;
     case T::kI64: src = &v.i; len = 8; break;
+    case T::kAbsent: return Sys::fail(d::ENOENT_);
     default: src = v.p; len = v.len; break;
   }
   if (!oldlenp) return Sys::ok();

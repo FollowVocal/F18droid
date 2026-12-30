@@ -100,6 +100,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final float SPLASH_WIDTH = 0.40f;
     /** How long iOS may take to say it is ready, once there (the first boot of a Data volume takes minutes). */
     private static final long READY_AT_LATEST_MS = 120_000;
+    /**
+     * R118-D2-FIX-08.16 Round 5: a link that comes back within this long after it dropped is
+     * taken as the same connection. A guest whose daemons restart on their own (R118-D2 D93:
+     * backboardd ends about every 30 s, the link is back in under a second) would otherwise
+     * start the READY_AT_LATEST_MS clock again on every reconnect and never reach the fallback.
+     */
+    private static final long RECONNECT_GRACE_MS = 15_000;
     private final long readyAtLatest;
     /**
      * After iOS's word: frames that stop for QUIET_MS have taken the Apple logo away; ones that
@@ -113,6 +120,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile boolean panelOn = true;
     private BootStats stats;
     private long linkBaseline;
+    // Experimental TEST_PATTERN (R118-D2-FIX-08.16): the GPU layer is the whole panel at once,
+    // with no guest panel link behind it. Off in every normal boot.
+    private volatile boolean testPattern;
 
     void observe(PanelLink source, BootStats boot, boolean fresh) {
         synchronized (lock) {
@@ -131,17 +141,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private boolean connected;
+    private float alphaSaid = -1f;     // guarded by lock: the last shown() value said in the log
     private boolean ready;             // guarded by lock; iOS said its Home Screen is up
     private long connectedAt;          // guarded by lock
+    private long linkUpSince;          // guarded by lock: when the link first came up; 0: never
+    private long linkDownAt;           // guarded by lock: when the link last dropped; 0: not since up
     // Guarded by lock: the frames after iOS's word, how many there were then, how many were last
     // seen and when, and when the first after it came (0: none yet).
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     private long linkPresentedFrames;  // guarded by lock: link frames copied into the panel bitmap
+    // R118-D2-FIX-08.17 (P2): the frame count when the newest frame was seen, and when.
+    private long frameMovedAt, frameTotalSeen;  // guarded by lock
     private int connectionChanges;     // guarded by lock: changes on every connection transition
     // The host pictures' size the rectangle was made for (0 where it is not made for them: the
     // link's frames, no link). Main thread's; the link's reads it and posts back.
     private volatile long laidOutSize;
+    // The last real layout, read on the main thread when publishing the camera-hole geometry.
+    private volatile int cutoutPaneWidth, cutoutPaneHeight, cutoutPanelWidth, cutoutPanelHeight;
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
@@ -202,9 +219,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    // R118-D2-FIX-08.17 (P2): every 5 s say the panel's frame count and how long ago its
+    // newest frame came, so an old picture held on screen is not taken for live rendering.
+    private static final long FRESHNESS_MS = 5000;
+    private final android.os.Handler freshnessHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable freshness = new Runnable() {
+        @Override public void run() {
+            long now = SystemClock.uptimeMillis();
+            synchronized (lock) {
+                long total = DisplayLink.frames() + linkFrames;
+                if (total != frameTotalSeen) {
+                    frameTotalSeen = total;
+                    frameMovedAt = now;
+                }
+                long age = frameMovedAt == 0 ? -1 : now - frameMovedAt;
+                android.util.Log.i("iDroid", "panel: freshness uptime=" + now + " frames=" + total
+                        + " linkFrames=" + linkFrames + " presented=" + linkPresentedFrames
+                        + " ageMs=" + age + " connected=" + connected + " ready=" + ready
+                        + " linkUpSince=" + linkUpSince + " connGen=" + connectionChanges
+                        + " testPattern=" + testPattern);
+            }
+            freshnessHandler.postDelayed(this, FRESHNESS_MS);
+        }
+    };
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        freshnessHandler.postDelayed(freshness, FRESHNESS_MS);
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.registerOnSharedPreferenceChangeListener(phoneDisplayChanged);
             refreshPixelPerfect(phoneDisplayPrefs);
@@ -217,6 +260,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        freshnessHandler.removeCallbacks(freshness);
         cancelTouches();
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
@@ -260,6 +304,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             this.link = link;
             this.linkGeneration = link == null ? 0 : link.generation();
+            linkUpSince = 0;
+            linkDownAt = 0;
         }
         onConnection(link, false);
     }
@@ -422,21 +468,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         boolean nativeSize = pixelPerfect && panelWidth > 0 && panelHeight > 0
                 && panelWidth <= width && panelHeight <= height;
-        DisplayMode.Rect placed;
-        if (nativeSize) {
-            // Upstream #1896 pixel-perfect: one guest pixel per Android pixel, centered, with
-            // black bars around it. This is distinct from DisplayMode.NATIVE, which also
-            // respects the user-selected Auto/Fit/Fill preference when pixel-perfect is off.
-            int left = Math.round((width - panelWidth) / 2f);
-            int top = Math.round((height - panelHeight) / 2f);
-            placed = new DisplayMode.Rect(left, top, left + panelWidth, top + panelHeight);
-        } else {
-            placed = DisplayMode.layout(displayMode, width, height, aspect,
-                    panelWidth, panelHeight);
-            if (DisplayMode.hairlineSnap(displayMode, width, height, aspect, panelWidth, panelHeight)) {
-                placed = new DisplayMode.Rect(0, 0, width, height);
-            }
-        }
+        DisplayMode.Rect placed = DisplayMode.placement(displayMode, pixelPerfect, width, height,
+                aspect, panelWidth, panelHeight);
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         int l = placed.left, t = placed.top, r = placed.right, b = placed.bottom;
         synchronized (lock) {
@@ -444,9 +477,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             nativeSizeLayout = nativeSize;
         }
         pixelScale = (r - l) / (float) panelWidth;
+        cutoutPaneWidth = width;
+        cutoutPaneHeight = height;
+        cutoutPanelWidth = panelWidth;
+        cutoutPanelHeight = panelHeight;
+        if (Device.current(getContext()) == Device.IPHONE16PRO) post(this::publishCameraCutout);
         placeLayer();
         Runnable told = onLayout;
         if (told != null) post(told);
+    }
+
+    /**
+     * Makes SpringBoard's camera hole follow the rectangle this view actually drew. Called on
+     * the main thread after every layout (mode, Pixel-perfect, navigation bar, size, frame-size
+     * changes); the Guest reloads the file without a boot.
+     */
+    private void publishCameraCutout() {
+        int pw = cutoutPanelWidth, ph = cutoutPanelHeight;
+        if (pw <= 0 || ph <= 0 || cutoutPaneWidth <= 0 || cutoutPaneHeight <= 0) return;
+        Context c = getContext();
+        PhoneDisplay display = Kernel.phoneDisplay(c);
+        if (display == null) return;
+        int[] loc = new int[2];
+        getLocationOnScreen(loc);
+        RectF s = new RectF();
+        screen(s);
+        String spec = Device.cameraHoleForFrame(c, pw, ph, display.scale,
+                cutoutPaneWidth, cutoutPaneHeight,
+                loc[0] + s.left, loc[1] + s.top, loc[0] + s.right, loc[1] + s.bottom);
+        GuestFiles.publishCameraHole(new java.io.File(Kernel.home(c), "root"), spec);
     }
 
     /** Cancel contacts in the mode in which they began. */
@@ -580,6 +639,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     }
                 }
                 alpha = shown(SystemClock.uptimeMillis());
+                if (alpha != alphaSaid) {
+                    alphaSaid = alpha;
+                    android.util.Log.i("iDroid", "panel: shown " + alpha + " (connected=" + connected
+                            + " ready=" + ready + " onScreen=" + layerOnScreen + " frame=" + (frame != null)
+                            + " splash=" + (splashStart != 0) + " failed=" + failed + ")");
+                }
             }
             // A failure shows nothing of the GPU's own layer, whatever the link says it has
             // ready: the reason is the screen.
@@ -688,13 +753,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return now - lastFrameAt >= QUIET_MS || now - firstFrameAt >= MOVING_MS;
     }
 
+    /**
+     * Experimental TEST_PATTERN: shows the GPU host's layer at once and fully, without a guest
+     * panel link or boot animation. source_type=TEST_PATTERN, never a real desktop; off by default.
+     */
+    void testPattern(boolean on) {
+        testPattern = on;
+        draw();
+        placeLayer();
+    }
+
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
-        return connected && (ready || now - connectedAt >= readyAtLatest);
+        if (testPattern) return true;
+        // Round 5: a link that dropped less than RECONNECT_GRACE_MS ago is still the same
+        // connection, so a quick reconnect (D93's 30 s backboardd cycle) does not take the
+        // fallback back to the splash for seconds every time.
+        boolean linkAlive = connected || (linkUpSince != 0 && now - linkDownAt <= RECONNECT_GRACE_MS);
+        if (!linkAlive) return false;
+        return ready || now - linkUpSince >= readyAtLatest;
     }
 
     /** iosShown without moving anything on. Holds lock. */
     private float shown(long now) {
+        if (testPattern) return 1f;
         if (splashStart == 0) return up(now) ? 1 : 0;  // not yet started: black
         return splashFade == 0 ? 0 : Math.min(1, (float) (now - splashFade) / SPLASH_FADE_MS);
     }
@@ -744,6 +826,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 hadFrame = frame != null;
                 frame = null;
                 ++linkFrames;
+                frameMovedAt = SystemClock.uptimeMillis();
+                frameTotalSeen = DisplayLink.frames() + linkFrames;
             }
             if (hadFrame) draw();
             return;
@@ -757,6 +841,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             frame.copyPixelsFromBuffer(pixels);
             ++linkFrames;
             ++linkPresentedFrames;
+            frameMovedAt = SystemClock.uptimeMillis();
+            frameTotalSeen = DisplayLink.frames() + linkFrames;
         }
         if (resized) {
             int lw = getWidth(), lh = getHeight();
@@ -872,7 +958,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             boolean wasUp = up(now);
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
-            connectedAt = now;
+            if (isConnected) {
+                // The same connection when the link is back within the grace: its clock keeps running.
+                if (linkUpSince == 0 || now - linkDownAt > RECONNECT_GRACE_MS) {
+                    linkUpSince = now;
+                    connectedAt = now;
+                }
+            } else {
+                linkDownAt = now;
+                connectedAt = now;
+            }
+            android.util.Log.i("iDroid", "panel link: " + (isConnected ? "connected" : "disconnected")
+                    + " gen=" + gen + " ready=" + ready + " linkUpSince=" + linkUpSince
+                    + " age=" + (linkUpSince == 0 ? 0 : now - linkUpSince));
             ++connectionChanges;
             if (wasUp) downSince = now;
             // Cleared while holding lock: a stale reader callback can never wipe a newer
@@ -898,6 +996,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             ready = isReady;
             if (wasUp && !up(now)) downSince = now;
+            android.util.Log.i("iDroid", "panel: ready=" + isReady + " connected=" + connected);
         }
         draw();
         post(this::keepMoving);
@@ -997,6 +1096,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             float x = DisplayMode.normalizedX(screen.left, screen.right, px);
             float y = DisplayMode.normalizedY(screen.top, screen.bottom, py);
+            if (phase != PanelLink.MOVE || (finger == 0 && (tdMoveSeq % 15) == 1))
+                android.util.Log.i("TouchDbg", "PanelView.send nanos=" + nanos + " f=" + finger + " ph=" + phase
+                        + " px=" + px + " py=" + py + " nx=" + x + " ny=" + y + " screen=["
+                        + screen.left + "," + screen.top + "," + screen.right + "," + screen.bottom + "]");
             fingerX[finger] = x;
             fingerY[finger] = y;
             PanelLink l = link;
@@ -1234,10 +1337,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return edge;
     }
 
+    private int tdMoveSeq;
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         noteEdge(e);
-        return touch(e);
+        int a = e.getActionMasked();
+        if (a != MotionEvent.ACTION_MOVE || (tdMoveSeq++ % 15) == 1) {
+            String st;
+            synchronized (lock) {
+                st = "splashStart=" + splashStart + " link=" + (link != null) + " connected=" + connected
+                        + " screen=[" + screen.left + "," + screen.top + "," + screen.right + "," + screen.bottom + "]";
+            }
+            android.util.Log.i("TouchDbg", "PanelView.onTouchEvent act=" + a + " nptr=" + e.getPointerCount()
+                    + " p0=" + e.getPointerId(0) + " x=" + e.getX() + " y=" + e.getY() + " rawY=" + e.getRawY()
+                    + " wh=" + getWidth() + "x" + getHeight() + " panelOn=" + panelOn + " waking=" + waking
+                    + " native=" + nativeSizeLayout + " " + st);
+        }
+        boolean r = touch(e);
+        if (a != MotionEvent.ACTION_MOVE) android.util.Log.i("TouchDbg", "PanelView.onTouchEvent ret=" + r + " act=" + a);
+        return r;
     }
 
     private boolean touch(MotionEvent e) {

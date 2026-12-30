@@ -29,6 +29,7 @@ const (
 	testIOS27Version = "27.2.1"
 	testIOS27Build   = "24B156"
 	testKernIOS18    = "Darwin Kernel Version 24.6.0: Tue Jul 15 21:54:59 PDT 2025; root:xnu-11417.140.69~16/RELEASE_ARM64_T8110"
+	testKernIOS18D93 = "Darwin Kernel Version 24.6.0: Tue Jul 15 21:54:57 PDT 2025; root:xnu-11417.140.69~16/RELEASE_ARM64_T8140"
 	testKernIOS27    = "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8110"
 )
 
@@ -321,16 +322,20 @@ func TestFirmwareVersionLookup(t *testing.T) {
 			t.Errorf("%s = %q, want %q", c.name, c.got, c.want)
 		}
 	}
-	if len(firmwareVersions) != 1 {
-		t.Errorf("firmwareVersions has %d builds, want only the verified 22G100", len(firmwareVersions))
+	if len(firmwareVersions) != 2 {
+		t.Errorf("firmwareVersions has %d builds, want D27 and D93 verified 22G100 entries", len(firmwareVersions))
 	}
-	if _, ok := firmwareVersions["22G100"]; !ok {
-		t.Error("22G100 missing from firmwareVersions")
+	for _, k := range []firmwareKey{{model: "iPhone14,7", build: "22G100"}, {model: "iPhone17,1", build: "22G100"}} {
+		if _, ok := firmwareVersions[k]; !ok {
+			t.Errorf("%+v missing from firmwareVersions", k)
+		}
 	}
-	// Profile expectations (R61): only iPhone14,7-ios18 pinned to 18.6.2/22G100; the legacy
-	// iOS 27 default profile was removed.
-	if e, ok := expectedForProfile("iPhone14,7-ios18"); !ok || e.state != versionTarget || e.version != testIOS18Version || e.build != testIOS18Build {
-		t.Errorf("iPhone14,7-ios18 expectation = %+v, ok=%v", e, ok)
+	// Profile expectations: iPhone14,7-ios18 and iPhone17,1-ios18 are pinned to 18.6.2/22G100;
+	// the legacy iOS 27 default profile was removed.
+	for _, profile := range []string{"iPhone14,7-ios18", "iPhone17,1-ios18"} {
+		if e, ok := expectedForProfile(profile); !ok || e.state != versionTarget || e.version != testIOS18Version || e.build != testIOS18Build {
+			t.Errorf("%s expectation = %+v, ok=%v", profile, e, ok)
+		}
 	}
 	if _, ok := expectedForProfile("iPhone14,7"); ok {
 		t.Error("legacy iOS27 profile iPhone14,7 is still accepted")

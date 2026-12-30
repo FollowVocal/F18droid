@@ -17,14 +17,14 @@
 #include <cstring>
 #include <string>
 
+#include "device_profile.h"
+#include "identity.h"
 #include "log.h"
 #include "path.h"
 
 namespace idroid::device_id {
 namespace {
 
-constexpr char kRelPath[] = "/private/var/db/idroid/device-identity";
-constexpr char kLockRelPath[] = "/private/var/db/idroid/.device-identity.lock";
 constexpr char kSerialFirst[] = "CDFGHJKMNP";
 constexpr char kSerialChars[] = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
 
@@ -41,10 +41,35 @@ constexpr char kFallbackMacUuidStr[] = "6B0E3C9A-DAC0-4F2A-9C11-DAC000000001";
 constexpr uint8_t kFallbackMacWifi[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
 constexpr uint8_t kFallbackMacBt[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02};
 constexpr uint8_t kFallbackMacEth[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03};
+constexpr uint8_t kZeroUuid[16] = {};
+constexpr uint8_t kZeroMac[6] = {};
 
 Data g_data;
 bool g_active = false;
 bool g_read_failed = false;
+
+const device_profile::Profile* active_profile() {
+  return device_profile::for_model(identity::get().machine);
+}
+
+bool legacy_d27_profile() {
+  const auto* p = active_profile();
+  return p && strcmp(p->id, "D27") == 0;
+}
+
+bool identity_paths(const device_profile::Profile* profile, char* data_path, char* lock_path) {
+  if (!profile) return false;
+  const char* rel = device_profile::identity_scope_relpath(*profile);
+  if (!rel || rel[0] != '/') return false;
+  if (path::resolve(rel, true, data_path) != 0) return false;
+  const char* slash = strrchr(rel, '/');
+  if (!slash || !slash[1]) return false;
+  char lock_rel[path::kMax];
+  int n = snprintf(lock_rel, sizeof lock_rel, "%.*s/.%s.lock",
+                   static_cast<int>(slash - rel), rel, slash + 1);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof lock_rel) return false;
+  return path::resolve(lock_rel, true, lock_path) == 0;
+}
 
 bool fill_random(uint8_t* dst, size_t len) {
 #ifdef __APPLE__
@@ -416,8 +441,14 @@ void init(bool* created) {
   g_read_failed = false;
   g_data = Data{};
 
+  const auto* profile = active_profile();
+  if (!profile) {
+    logf("ikernel: unknown device identity model %s; refusing D27 fallback", identity::get().machine);
+    return;
+  }
   char hp[path::kMax];
-  if (path::resolve(kRelPath, true, hp) != 0) return;
+  char lock_path[path::kMax];
+  if (!identity_paths(profile, hp, lock_path)) return;
 
   Data loaded{};
   LoadStatus st = load_file(hp, &loaded);
@@ -442,10 +473,8 @@ void init(bool* created) {
 
   char db_dir[path::kMax];
   char idroid_dir[path::kMax];
-  char lock_path[path::kMax];
   if (path::resolve("/private/var/db", true, db_dir) != 0 ||
       path::resolve("/private/var/db/idroid", true, idroid_dir) != 0 ||
-      path::resolve(kLockRelPath, true, lock_path) != 0 ||
       !ensure_dir(db_dir) || !ensure_dir(idroid_dir)) {
     logf("ikernel: cannot prepare device identity directory under %s; keeping legacy identity", var_dir);
     return;
@@ -532,22 +561,40 @@ bool read_failed() { return g_read_failed; }
 const Data& get() { return g_data; }
 const char* serial(bool is_mac, bool is_pad) {
   if (g_active) return g_data.serial;
+  if (!legacy_d27_profile()) return "";
   if (is_mac) return "C02MAC00IDRD";
   if (is_pad) return "F2LXJ0NN0J31";
   return "F2LXJ0NN0D27";
 }
-const char* mlb() { return g_active ? g_data.mlb : "C07D27000000000AB"; }
+const char* mlb() {
+  if (g_active) return g_data.mlb;
+  return legacy_d27_profile() ? "C07D27000000000AB" : "";
+}
 const char* uuid_str(bool is_mac) {
   if (g_active) return g_data.uuid_str;
+  if (!legacy_d27_profile()) return "";
   return is_mac ? kFallbackMacUuidStr : kFallbackUuidStr;
 }
 const uint8_t* uuid_bytes(bool is_mac) {
   if (g_active) return g_data.uuid_bytes;
+  if (!legacy_d27_profile()) return kZeroUuid;
   return is_mac ? kFallbackMacUuid : kFallbackUuid;
 }
-uint64_t ecid() { return g_active ? g_data.ecid : 0x001A2B3C4D5E6F70ULL; }
-const uint8_t* mac_wifi() { return g_active ? g_data.mac_wifi : kFallbackMacWifi; }
-const uint8_t* mac_bt() { return g_active ? g_data.mac_bt : kFallbackMacBt; }
-const uint8_t* mac_eth() { return g_active ? g_data.mac_eth : kFallbackMacEth; }
+uint64_t ecid() {
+  if (g_active) return g_data.ecid;
+  return legacy_d27_profile() ? 0x001A2B3C4D5E6F70ULL : 0;
+}
+const uint8_t* mac_wifi() {
+  if (g_active) return g_data.mac_wifi;
+  return legacy_d27_profile() ? kFallbackMacWifi : kZeroMac;
+}
+const uint8_t* mac_bt() {
+  if (g_active) return g_data.mac_bt;
+  return legacy_d27_profile() ? kFallbackMacBt : kZeroMac;
+}
+const uint8_t* mac_eth() {
+  if (g_active) return g_data.mac_eth;
+  return legacy_d27_profile() ? kFallbackMacEth : kZeroMac;
+}
 
 }  // namespace idroid::device_id

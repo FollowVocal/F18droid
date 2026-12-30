@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "proc.h"
 #include "log.h"
 #include "pidfd.h"
 #include "shm.h"

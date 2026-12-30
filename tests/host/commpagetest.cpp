@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
@@ -19,8 +20,15 @@
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/log.h"
+#include "../../kernel/path.h"
 #include "../../kernel/quiescent.h"
 #include "../../kernel/vm.h"
+
+// commpage.cpp resolves the active Device Profile through identity::get(); this host
+// test supplies path::resolve (identity falls back to the D27 defaults).
+namespace idroid::path {
+int resolve(const char*, bool, char*, char*, const char*, bool) { return ENOENT; }
+}  // namespace idroid::path
 
 // What commpage.cpp needs of the rest of ikernel.
 namespace idroid {

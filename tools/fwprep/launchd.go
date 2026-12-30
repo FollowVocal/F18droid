@@ -514,11 +514,23 @@ func pruneLaunchdDoc(doc map[string]any) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+const photoimportJobKey = "/System/Library/LaunchDaemons/dev.idroid.photoimportd.plist"
 
 func installerJob() map[string]any {
 	return map[string]any{
 		"Label":            "dev.idroid.installd",
 		"ProgramArguments": []any{"/usr/libexec/idroid-installd"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+		"ProcessType":      "Background",
+	}
+}
+
+func photoImportJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.photoimportd",
+		"ProgramArguments": []any{"/usr/libexec/idroid-photoimportd"},
 		"UserName":         "root",
 		"RunAtLoad":        true,
 		"KeepAlive":        true,
@@ -590,15 +602,33 @@ func ownJobs(root string, lds map[string]any) bool {
 		services[service] = true
 		changed = true
 	}
+	if _, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-photoimportd")); err == nil {
+		want := photoImportJob()
+		if !reflect.DeepEqual(lds[photoimportJobKey], want) {
+			lds[photoimportJobKey] = want
+			changed = true
+		}
+	} else if lds[photoimportJobKey] != nil {
+		delete(lds, photoimportJobKey)
+		changed = true
+	}
 	return changed
 }
 
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	islandFill := fl.String("island-fill", "keep", "yes, no, or keep the SpringBoard idle fill")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if *islandFill != "yes" && *islandFill != "no" && *islandFill != "keep" {
+		return fmt.Errorf("invalid -island-fill %q", *islandFill)
+	}
+	if err := syncSpringBoardPrefs(*root, *islandFill, false, false, writeFileAtomicPreserve); err != nil {
+		// A damaged preference is left untouched and should not block boot.
+		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig

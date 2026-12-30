@@ -61,7 +61,9 @@ inline unsigned mac_codecs(const char* exe) {
 }
 
 inline bool is_service(const char* exe) {
-  return exe && (!strcmp(exe, kService) || mac_codecs(exe));
+  // AVPlayer (AVPlayerItem/AVPlayerLayer) decodes inside mediaplaybackd on iOS 18, not in
+  // videocodecd; both load VideoToolbox in-process and register their own avc1 factory.
+  return exe && (!strcmp(exe, kService) || !strcmp(exe, "/usr/libexec/mediaplaybackd") || mac_codecs(exe));
 }
 
 struct Target {
@@ -85,8 +87,12 @@ struct Target {
 // The avc1 factory pointer is captured from the guest registration call at runtime
 // (factory_fallback), so no hard-coded factory argument is required on 22G100.
 // Never assume the same entry points or decoder ABI on another release or device.
+// iPhone17,1 22G100 (the D93 Guest): same build, different device dyld cache
+// (UUID 62a1b003-b9c4-3550-a2ba-6f731b533441). _VTRegisterVideoDecoderWithInfo
+// and _dlsym resolve via its export tries to 0x193b36e6c and 0x1ad433a34.
 inline constexpr Target kTargets[] = {
     {false, 0xa39ea5c52a0175fdull, 0x193b32e6c, 0x1ad42fa34, 0, 0, 0},
+    {false, 0xbbab7be15e9caf16ull, 0x193b36e6c, 0x1ad433a34, 0, 0, 0},
     {false, 0x8f9fb4f80a791a26ull, 0x18e93db08, 0x18046058c, 0x245fc5234, 0x246181c98, 0},
     {true, 0x26908b8edcb12448ull, 0x196e24f9c, 0x180461bcc, 0, 0, 0x196c23444},
 };

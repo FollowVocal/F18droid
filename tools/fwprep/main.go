@@ -9,8 +9,10 @@
 //	fwprep registry DEVICETREE OUT.bin                       the IOKit registry (registry.go)
 //	fwprep registry -root DIR [-device MODEL] [DEVICETREE]   the root's, again if an older fwprep
 //	                                                         made it (what the app runs at boot)
-//	fwprep verify -root DIR [-device MODEL]                  validate the root's version metadata
+//	fwprep verify -root DIR [-device MODEL] [-exclaveos]  validate the root's version metadata
 //	                                                         and registry structure (the boot guard)
+//	fwprep exclaveos -firmware DIR -root DIR [-device MODEL] verify/restore D93 ExclaveOS assets
+//	                                                         in an existing root without repacking
 //	fwprep data -root DIR -ikernel PATH [-lockscreen]        the Data volume's restore leftovers
 //	                                                         (data.go; scripts/prepare-data.sh)
 //	fwprep job -root DIR                                      iDroid's own daemons into launchd's
@@ -44,12 +46,16 @@ func main() {
 		err = extractCmd(os.Args[2:])
 	case "cache":
 		err = cacheCmd(os.Args[2:])
+	case "cache-manifest":
+		err = cacheManifestCmd(os.Args[2:])
 	case "camera":
 		err = cameraCmd(os.Args[2:])
 	case "registry":
 		err = registryCmd(os.Args[2:])
 	case "verify":
 		err = verifyCmd(os.Args[2:])
+	case "exclaveos":
+		err = exclaveosCmd(os.Args[2:])
 	case "data":
 		err = dataCmd(os.Args[2:])
 	case "decrypt":
@@ -76,10 +82,12 @@ func usage() {
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
+       fwprep cache-manifest DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [-device MODEL] [DEVICETREE]
-       fwprep verify -root DIR [-device MODEL]
+       fwprep verify -root DIR [-device MODEL] [-exclaveos]
+       fwprep exclaveos -firmware DIR -root DIR [-device MODEL]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
